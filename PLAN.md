@@ -61,3 +61,24 @@
 - Real-time-first (Jamulus/JackTrip core): physics wall (<25 ms RTT), device hell as MVP.
   Later Jamulus-interop mode gives us tight play without us re-living that first.
 - Hosting plugins inside jamjar: multi-year DAW treadmill, not the product.
+
+## Progress
+- **P0 done (server-side) 2026-12-22**: crates/engine (Grid math, JSON
+  protocol + base64 PCM, StemWriter, click gen — 8 unit tests green),
+  crates/hub (tokio WS relay, records stems by construction), crates/sim
+  (2 sine players over live WS). Hub stems verified: 6 WAVs, exactly
+  96000 frames each, peak freq 440/330 Hz (tools/verify_session.py).
+  Commit b1287f1, pushed to github.com/spidertje/jamjar (private, MIT).
+  **Remaining P0 gate:** audible self-jam on real audio devices — the
+  Hermes container has no sound I/O; run hub+app on Filip's machines.
+- macOS lane (Markus, .179 Mac mini x86_64, macOS 15.7.7): CLT present,
+  no cargo, no brew, his agent blocks unattended remote-code installs.
+  Needs manual rustup by Filip at that machine (or his
+  approvals.unattended_mode) — not blocking before P2.
+
+## P0 commands
+    export PATH=$PATH:~/.cargo/bin
+    cargo test
+    ./target/debug/jamjar-hub   # ws://127.0.0.1:9443 -> /tmp/jamjar-session
+    ./target/debug/jamjar-sim   # 2 players x 3 intervals
+    python3 tools/verify_session.py /tmp/jamjar-session
