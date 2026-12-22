@@ -1,0 +1,63 @@
+# jamjar — network interval-jam with automatic multitrack recording
+
+> jamjar. Jam with friends whether they're 20 km or 8000 km away,
+> and walk away with a multitrack recording of every session.
+
+## Decisions (locked 2026-12-08)
+- Paradigm: interval loop jamming (NINJAM lineage) — latency measured in bars, works globally. Real-time mode is a later add-on on the same client.
+- Integration model: app-as-plugin (VST3 first, then CLAP, then AU) + a standalone app. jamjar never hosts other plugins and never edits audio.
+- Primary DAW target: REAPER (free eval, VST3-first). Others follow.
+- OS matrix: Windows + macOS + Linux.
+- License: fully open source, MIT (engine, client, hub). VST3 SDK used under Steinberg's license (cannot relicense SDK itself; plugin code stays MIT).
+- Time budget: 10-15 h/week (weekends), Hermes does heavy engine coding.
+
+## Architecture
+    DAW └─ jamjar plugin (VST3/CLAP/AU) ─┐
+    standalone jamjar app ───────────────┤─ shared core: jamjar-engine (Rust cdylib)
+                                        │    audio I/O via cpal (WASAPI/CoreAudio/ALSA)
+                                        │    interval grid clock, Opus, WS client
+                                        └─► WebSocket/TLS (WSS)
+    HUB (Rust axum + tokio-tungstenite, VPS Stockholm)
+      • rooms + invite tokens (email-free)
+      • interval relay: play interval N while hearing N-1
+      • per-player stem recorder (WAV segments + session.json)
+      • session bundler: stems + click + manifest (zip)
+
+### Protocol (WSS JSON + binary frames)
+- session params: BPM, BPI (beats per interval; e.g. 16@120 = 8 s), SR fixed 48 kHz.
+- messages: join{room,token,name} / session{bpm,bpi} / interval_up{N,opus[]} /
+  interval_down{N,player,opus[]} / chat / state{levels,mutes} / rec{start,stop}
+- late-tolerant: interval deadline = end + 20% margin; missed interval = click fill, never stall.
+- drift: server broadcasts bar phase; client resamples <= 0.1% correction.
+- codec: Opus music mode, 96 kbps stereo, 20 ms frames.
+
+## Phases + gates
+- P0 (wknd 1-2): 2 instances one machine, 8-beat intervals, click, stems to disk.
+  GATE: self-jam feels musical.
+- P1 (wknd 3-6): engine lib + hub on VPS + standalone client (mixer, join code, ping).
+  GATE: 3 people / 3 networks, 30 min jam; stems aligned within +/-1 ms (click test).
+- P2 (wknd 7-9): VST3 plugin (join, fader, mute, rec light, host tempo sync), then CLAP.
+  GATE: friend jams through real pedalboard+rig in Reaper; native DAW stem + hub stem both good.
+- P3 (wknd 10-11): session browser, zip bundles, mixdown preview, DAW import docs.
+  GATE: post-session link lands all stems aligned in Reaper, zero manual work.
+- P4 (wknd 12-14): installers Win/mac(+notarize €99/yr)/Linux AppImage; CPU meter,
+  late-upload warnings, rejoin, docs. GATE: unassisted installs across the band.
+- P5 (later): browser participant (interval mode fits WebAudio), real-time Jamulus-compat
+  UDP mode, mobile.
+
+## Stack
+- Rust everywhere: jamjar-engine (cpal, opus, rubato/resampler, tokio-tungstenite),
+  egui standalone UI, minimal plugin UI.
+- Repo layout: crates/engine, crates/hub, crates/standalone, crates/plugin-{vst3,clap,au}, docs/protocol.md.
+- CI: GitHub Actions (audio-core unit tests: grid math, Opus roundtrip, alignment).
+- Ops: VPS Stockholm ~EUR 6/mo; Docker; recordings owned by players (stated in UI); GDPR-lite.
+
+## Top risks
+1. Per-DAW VST3 transport sync quirks -> test vs Reaper demo every commit.
+2. Audio device diversity -> in-app device test button; shared-mode fallback.
+3. Scope creep toward DAW-land -> hard rule: engine + plugin + hub, period.
+
+## Why not the alternatives (kept for the README)
+- Real-time-first (Jamulus/JackTrip core): physics wall (<25 ms RTT), device hell as MVP.
+  Later Jamulus-interop mode gives us tight play without us re-living that first.
+- Hosting plugins inside jamjar: multi-year DAW treadmill, not the product.
