@@ -1,14 +1,18 @@
-//! P0 end-to-end demo: two simulated players (sine "instruments") trade
-//! intervals with a live hub over a real WebSocket; hub records stems.
-//! Run the hub first (cargo run -p jamjar-hub), then this.
+//! P1 end-to-end demo: three simulated players sync their clocks via
+//! ping/pong, trade Opus-compressed intervals as binary WS frames, and
+//! the hub records a stem per player. Run the hub first, then this.
 
 use futures_util::{SinkExt, StreamExt};
 use jamjar_engine::{
-    proto::{b64_encode_pcm, Msg, SR},
+    clocksync::{estimate, Sample},
+    codec::Codec,
+    frame,
+    proto::Msg,
     stems::StemWriter,
     Grid,
 };
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 
 const GRID: Grid = Grid {
     bpm: 120.0,
@@ -16,83 +20,110 @@ const GRID: Grid = Grid {
     sample_rate: 48000,
 };
 
-fn tone(freq: f32, phase_beats_start: f32, n: u64) -> Vec<f32> {
+fn tone(freq: f32, n: u64) -> Vec<f32> {
     let fpi = GRID.frames_per_interval() as usize;
-    let start = n as f32 * GRID.beat_frames() as f32 * (GRID.bpi as f32).floor(); // beats elapsed
+    let start = n as f32 * GRID.beat_frames() as f32 * GRID.bpi as f32;
     (0..fpi)
         .map(|i| {
-            let t = (start + i as f32) / SR as f32;
-            0.4 * (2.0 * std::f32::consts::PI * freq * t + phase_beats_start).sin()
+            let t = (start + i as f32) / GRID.sample_rate as f32;
+            0.4 * (2.0 * std::f32::consts::PI * freq * t).sin()
         })
         .collect()
 }
 
+fn unix_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as f64
+        / 1e6
+}
+
 async fn player(name: String, freq: f32, intervals: u64) {
-    let url = "ws://127.0.0.1:9443";
-    let (ws, _) = connect_async(url).await.expect("connect");
+    let (ws, _) = connect_async("ws://127.0.0.1:9443").await.expect("connect");
     let (mut sink, mut src) = ws.split();
+    let token = std::env::var("JJ_TOKEN").unwrap_or_else(|_| "letmein".into());
     let join = Msg::Join {
-        room: "demo".into(),
-        token: "letmein".into(),
+        room: "session".into(),
+        token,
         name: name.clone(),
     };
-    sink
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            serde_json::to_string(&join).unwrap().into(),
-        ))
+    sink.send(Message::text(serde_json::to_string(&join).unwrap()))
         .await
         .unwrap();
 
     let welcome = match src.next().await {
-        Some(Ok(t)) => t.to_string(),
+        Some(Ok(Message::Text(t))) => t.to_string(),
         _ => panic!("no welcome"),
     };
     println!("[{name}] {welcome}");
 
-    let local = StemWriter::new(format!("/tmp/jamjar-local-{name}")).unwrap();
-    for n in 0..intervals {
-        let s = tone(freq, 0.0, n);
-        // local capture of our OWN interval (what the hub will also store)
-        local.write_interval(&name, &GRID, n, &s).unwrap();
-        let up = Msg::IntervalUp {
-            n,
-            pcm: b64_encode_pcm(&s),
-        };
-        sink
-            .send(tokio_tungstenite::tungstenite::Message::Text(
-                serde_json::to_string(&up).unwrap().into(),
-            ))
-            .await
-            .unwrap();
-        println!("[{name}] uploaded interval {n} ({} frames)", s.len());
+    // --- clock sync: 4 pings, keep lowest-delay estimate ---
+    let mut samples = Vec::new();
+    for _ in 0..4 {
+        let t0 = unix_secs();
+        let ping = serde_json::to_string(&Msg::Ping { t0 }).unwrap();
+        sink.send(Message::text(ping)).await.unwrap();
+        if let Some(Ok(Message::Text(t))) = src.next().await {
+            if let Ok(Msg::Pong { t0, t1, t2 }) = serde_json::from_str::<Msg>(&t) {
+                let t3 = unix_secs();
+                samples.push(Sample { t0, t1, t2, t3 });
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    if let Some(sync) = estimate(&samples) {
+        println!(
+            "[{name}] clock sync: offset={:+.4}s rtt={:.4}s (hub grid t0 known)",
+            sync.offset, sync.delay
+        );
     }
 
-    // drain everything the hub relayed (other players' intervals)
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    while let Ok(Some(Ok(t))) = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        src.next(),
-    )
-    .await
+    // --- upload intervals (Opus, binary frames) ---
+    let mut codec = Codec::new().unwrap();
+    let local = StemWriter::new(format!("/tmp/jamjar-local-{name}")).unwrap();
+    for n in 0..intervals {
+        let s = tone(freq, n);
+        local.write_interval(&name, &GRID, n, &s).unwrap(); // our raw capture
+        let payload = codec.encode_interval(&s).unwrap();
+        let bytes = frame::build_up(n, &payload);
+        let ratio = payload.len() as f64 / (s.len() * 4) as f64;
+        sink.send(Message::binary(bytes)).await.unwrap();
+        println!(
+            "[{name}] uploaded interval {n}: {} KB PCM -> {} KB Opus ({:.1}%)",
+            s.len() * 4 / 1024,
+            payload.len() / 1024,
+            ratio * 100.0
+        );
+    }
+
+    // --- drain relays, decode, store what we "heard" ---
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let mut heard = 0usize;
+    while let Ok(Some(Ok(m))) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), src.next()).await
     {
-        if let Ok(Msg::IntervalDown { n, player, pcm }) =
-            serde_json::from_str::<Msg>(&t.to_string())
-        {
-            if player != name {
-                local.write_interval(&player, &GRID, n, &jamjar_engine::proto::b64_decode_pcm(&pcm))
-                    .unwrap();
-                println!("[{name}] heard {player} interval {n}");
+        if let Message::Binary(b) = m {
+            if let Ok(f) = frame::parse(&b) {
+                if let Some(other) = f.player {
+                    if other != name {
+                        let samples = codec.decode_interval(&f.payload, GRID.frames_per_interval() as usize).unwrap();
+                        local.write_interval(other, &GRID, f.n, &samples).unwrap();
+                        heard += 1;
+                    }
+                }
             }
         }
     }
+    println!("[{name}] heard {heard} intervals from others");
 }
 
 #[tokio::main]
 async fn main() {
-    // both players concurrently, 3 intervals each
     tokio::join!(
-        player("alice".into(), 440.0, 3),
-        player("bob".into(), 330.0, 3)
+        player("alice".into(), 440.0, 4),
+        player("bob".into(), 330.0, 4),
+        player("carol".into(), 220.0, 4)
     );
-    println!("demo done — check /tmp/jamjar-session (hub) and /tmp/jamjar-local-* (players)");
+    println!("demo done — /tmp/jamjar-session (hub stems), /tmp/jamjar-local-* (players)");
 }

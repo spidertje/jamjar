@@ -18,6 +18,18 @@ pub enum Msg {
         players: Vec<String>,
         bpm: f64,
         bpi: u32,
+        t0_millis: u64, // unix ms of grid frame 0
+    },
+    Ping {
+        t0: f64, // client local clock (s)
+    },
+    Pong {
+        t0: f64,
+        t1: f64, // hub recv (s)
+        t2: f64, // hub send (s)
+    },
+    Error {
+        why: String,
     },
     IntervalUp {
         n: u64,
