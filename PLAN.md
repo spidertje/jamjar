@@ -63,6 +63,16 @@
 - Hosting plugins inside jamjar: multi-year DAW treadmill, not the product.
 
 ## Progress
+- **P1 core done 2026-12-22** (`d491f77`): Opus codec (music 96k mono,
+  exact-length interval round-trip, tail zero-pad), binary v2 frames,
+  hub v2 (token auth, grid t0, NTP-style ping/pong, session.json),
+  sim now 3 players e2e: payload 6.4% of PCM, offsets ±0.2 ms (loopback),
+  12/12 hub stems verified exact frames + correct peak freq through the
+  lossy codec. cpal client (`crates/client`) joins + clock-syncs + opens
+  devices (compiles/links: alsa-lib 1.2.10 + libopus 1.5.2 built into
+  ~/.local via tools/build_local_deps.sh; source tools/env.sh first).
+  **Next commit:** client capture/upload/playback callbacks, then the
+  audible self-jam on Filip's machines (container has no sound I/O).
 - **P0 done (server-side) 2026-12-22**: crates/engine (Grid math, JSON
   protocol + base64 PCM, StemWriter, click gen — 8 unit tests green),
   crates/hub (tokio WS relay, records stems by construction), crates/sim
