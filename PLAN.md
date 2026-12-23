@@ -73,6 +73,16 @@
   ~/.local via tools/build_local_deps.sh; source tools/env.sh first).
   **Next commit:** client capture/upload/playback callbacks, then the
   audible self-jam on Filip's machines (container has no sound I/O).
+- **P2 first milestone 2026-12-23** (`d8c65da`): CLAP plugin (clack-plugin
+  0.2) + `clapcheck` headless CLAP host. Verified in-container: plugin
+  loaded from .so, fed 880 Hz sine at realtime pace, output analysis found
+  click + other players' tones (PASS); hub stems for the plugin player are
+  exact 96000 frames with 880 Hz content. Decision: **CLAP-first instead
+  of VST3** — Reaper 7+ loads CLAP natively, and the Rust binding allows
+  the headless host test; VST3 (Steinberg C++ SDK) only if a non-CLAP DAW
+  is needed. Remaining P2: CLAP string params for config (today: env
+  vars), host-tempo re-anchoring, Windows .dll / macOS .dylib builds,
+  and the real-DAW gate.
 - **P1 client done (code-side) 2026-12-23** (`9f46eea`): full streaming
   client — capture + interval-boundary shipping, render builder
   (click[M]+others[M-1], dropout counting, soft clip, first-partial
