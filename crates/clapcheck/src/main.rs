@@ -282,7 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("[clapcheck] FAIL: click downbeat not aligned to host bar grid after seek");
         fail = 1;
     }
-    if self_leak > 1e-3 {
+    if self_leak > thd_ceiling {
         println!("[clapcheck] WARN: input appearing in output (loopback risk)");
     }
     if fail == 0 {
