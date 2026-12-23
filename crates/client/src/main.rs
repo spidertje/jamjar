@@ -1,25 +1,30 @@
-//! jamjar standalone client (P1): real audio in/out via cpal, interval
-//! loop jamming against the hub. CLI for now (GUI in P3/P4).
+//! jamjar standalone client (P1): live interval loop jamming, NINJAM
+//! semantics over cpal audio.
 //!
 //!   jamjar-client --name alice --url ws://HOST:9443 --token ***
-//!       [--in "Device Name"] [--out "Device Name"] [--monitor]
+//!       [--in "dev name"] [--out "dev name"]
 //!
-//! Model (NINJAM semantics): you hear click + everyone else's PREVIOUS
-//! interval; your own voice reaches you physically through the cans.
-//! Capture for interval N is Opus-encoded and uploaded as soon as N ends.
+//! You hear click + everyone else's PREVIOUS interval; your own playing
+//! reaches you physically through the cans. Capture for interval N is
+//! uploaded the moment N ends; the hub relays it and records the stem.
+//! P1 requires 48 kHz devices (resampling is a later phase).
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::SampleFormat;
 use futures_util::{SinkExt, StreamExt};
 use jamjar_engine::{
-    clocksync::{estimate, Sample},
+    clocksync::{estimate, Sample as PingSample},
     click::render_click,
+    codec::Codec,
+    frame,
     proto::Msg,
     Grid,
 };
 use std::collections::HashMap;
-use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc::UnboundedSender;
 
 struct Args {
     name: String,
@@ -27,7 +32,6 @@ struct Args {
     token: String,
     input: Option<String>,
     output: Option<String>,
-    monitor: bool,
 }
 
 fn parse_args() -> Args {
@@ -37,7 +41,6 @@ fn parse_args() -> Args {
         token: std::env::var("JJ_TOKEN").unwrap_or_else(|_| "letmein".into()),
         input: None,
         output: None,
-        monitor: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -47,7 +50,6 @@ fn parse_args() -> Args {
             "--token" => a.token = it.next().expect("--token"),
             "--in" => a.input = it.next(),
             "--out" => a.output = it.next(),
-            "--monitor" => a.monitor = true,
             other => eprintln!("unknown arg: {other}"),
         }
     }
@@ -58,15 +60,164 @@ fn unix_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as f64 / 1e6
 }
 
-/// Playback state shared by network thread and audio callbacks.
-struct Shared {
+/// Session audio state, shared between the two cpal threads and the
+/// net loop. One mutex; blocks are small (P1 correctness first).
+struct AudioState {
     grid: Grid,
     click: Vec<f32>,
-    /// (player, interval) -> decoded PCM of what others played
-    received: HashMap<(String, u64), Vec<f32>>,
-    players: Vec<String>,
+    uploads: Option<UnboundedSender<(u64, Vec<f32>)>>,
+
+    // capture side
+    in_anchor: u64, // global grid frame at first input sample
+    in_counter: u64,
+    cap_n: u64,     // interval index the current buffer belongs to
+    cap_buf: Vec<f32>,
+    sent: u64,
+
+    // playback side
+    out_anchor: u64, // global grid frame at first output sample
+    out_next: u64,   // next global frame to render
+    out_started: bool,
+    render: Vec<f32>,
+    render_pos: usize,
+    heard: u64,
     dropouts: u64,
-    interval_tx: Option<SyncSender<(u64, Vec<f32>)>>,
+
+    received: HashMap<(String, u64), Vec<f32>>,
+}
+
+impl AudioState {
+    fn capture(&mut self, mono: &[f32]) {
+        let fpi = self.grid.frames_per_interval();
+        for &s in mono {
+            let n = self.grid.interval_at(self.in_anchor + self.in_counter);
+            self.in_counter += 1;
+            if self.cap_buf.is_empty() {
+                self.cap_n = n;
+                self.cap_buf.reserve(fpi as usize);
+            } else if n != self.cap_n {
+                if self.cap_buf.len() as u64 == fpi {
+                    if let Some(tx) = &self.uploads {
+                        let _ = tx.send((self.cap_n, std::mem::take(&mut self.cap_buf)));
+                        self.sent += 1;
+                    }
+                }
+                // else: partial interval (session edge) — dropped
+                self.cap_n = n;
+                self.cap_buf.clear();
+                self.cap_buf.reserve(fpi as usize);
+            }
+            self.cap_buf.push(s);
+        }
+    }
+
+    fn play(&mut self, out: &mut [f32]) {
+        let mut i = 0;
+        while i < out.len() {
+            if self.render_pos >= self.render.len() {
+                self.build_render();
+            }
+            let take = (self.render.len() - self.render_pos).min(out.len() - i);
+            out[i..i + take].copy_from_slice(&self.render[self.render_pos..self.render_pos + take]);
+            self.render_pos += take;
+            i += take;
+        }
+    }
+
+    fn build_render(&mut self) {
+        let m = self.grid.interval_at(self.out_next);
+
+        if !self.out_started {
+            // FIRST render after start: continue the in-progress interval's
+            // click from its current phase, then align to grid boundaries.
+            self.out_started = true;
+            let phase = self.grid.phase_at(self.out_next) as usize;
+            self.render = self.click[phase..].to_vec();
+            self.out_next = self.grid.start_frame(m + 1);
+            self.render_pos = 0;
+            return;
+        }
+
+        self.out_next = self.grid.start_frame(m + 1);
+        self.render = self.click.clone();
+        self.render_pos = 0;
+        if m == 0 {
+            return; // session start: nothing precedes interval 0
+        }
+        let prev = m - 1;
+        let keys: Vec<(String, u64)> = self.received.keys().cloned().collect();
+        let mut any = false;
+        for (player, n) in keys {
+            if n != prev {
+                continue;
+            }
+            if let Some(pcm) = self.received.remove(&(player, n)) {
+                for (a, b) in self.render.iter_mut().zip(pcm.iter()) {
+                    *a += b;
+                }
+                any = true;
+            }
+        }
+        if any {
+            self.heard += 1;
+        } else {
+            self.dropouts += 1;
+        }
+        for s in self.render.iter_mut() {
+            *s = s.clamp(-0.99, 0.99);
+        }
+    }
+}
+
+fn pick_config(
+    device: &cpal::Device,
+    input: bool,
+) -> Result<(cpal::SupportedStreamConfig, SampleFormat), String> {
+    let ranges: Vec<cpal::SupportedStreamConfigRange> =
+        device.supported_input_configs().map_err(|e| e.to_string())?.collect();
+    let ranges2: Vec<cpal::SupportedStreamConfigRange> =
+        device.supported_output_configs().map_err(|e| e.to_string())?.collect();
+    let mut ranges = if input { ranges } else { ranges2 };
+    // 48 kHz must be inside the range; prefer F32/I16 with 1-2 channels
+    let fits = |r: &cpal::SupportedStreamConfigRange| {
+        r.min_sample_rate().0 <= 48000 && r.max_sample_rate().0 >= 48000
+    };
+    let mut best: Option<(usize, u16)> = None; // (index, channels)
+    for (i, r) in ranges.iter().enumerate() {
+        if !fits(r) {
+            continue;
+        }
+        let fmt = r.sample_format();
+        let ch = r.channels();
+        let good_fmt = fmt == SampleFormat::F32 || fmt == SampleFormat::I16;
+        if !(good_fmt && (ch == 1 || ch == 2)) {
+            continue;
+        }
+        if best.map(|(_, bc)| ch > bc).unwrap_or(true) {
+            best = Some((i, ch));
+        }
+    }
+    let idx = match best {
+        Some((i, _)) => i,
+        None => ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| fits(r))
+            .max_by_key(|(_, r)| r.channels())
+            .map(|(i, _)| i)
+            .ok_or_else(|| {
+                format!(
+                    "{} device offers no 48 kHz config — jamjar P1 requires 48 kHz",
+                    if input { "input" } else { "output" }
+                )
+            })?,
+    };
+    let fmt = ranges[idx].sample_format();
+    let cfg = ranges
+        .remove(idx)
+        .try_with_sample_rate(cpal::SampleRate(48000))
+        .ok_or("failed to pin 48 kHz")?;
+    Ok((cfg, fmt))
 }
 
 fn open_device(wanted: &Option<String>, input: bool) -> Result<cpal::Device, String> {
@@ -92,66 +243,38 @@ fn open_device(wanted: &Option<String>, input: bool) -> Result<cpal::Device, Str
     }
 }
 
-fn main() -> Result<(), String> {
-    let args = parse_args();
-    eprintln!("[{}] connecting {}", args.name, args.url);
-
-    // ---- connect + join + sync on a blocking thread ----
-    let url = args.url.clone();
-    let token = args.token.clone();
-    let name = args.name.clone();
-    let net = std::thread::spawn(move || net_task(url, token, name));
-
-    let (grid, t0_millis, click) = match net.join() {
-        Ok(Ok(ctx)) => ctx,
-        Ok(Err(e)) => return Err(format!("network: {e}")),
-        Err(_) => return Err("net thread panicked".into()),
-    };
-    eprintln!(
-        "grid: bpm={} bpi={} fpi={} t0_ms={} — press Ctrl+C to stop",
-        grid.bpm, grid.bpi, grid.frames_per_interval(), t0_millis
-    );
-    let _ = Instant::now();
-
-    let shared = Arc::new(Mutex::new(Shared {
-        grid,
-        click,
-        received: HashMap::new(),
-        players: Vec::new(),
-        dropouts: 0,
-        interval_tx: None,
-    }));
-
-    // NOTE: full audio wiring lands with the device test in the next commit;
-    // this P1 build verifies cpal compiles/links per-OS and prints the plan.
-    let in_dev = open_device(&args.input, true)?;
-    let out_dev = open_device(&args.output, false)?;
-    eprintln!(
-        "audio ready: in='{}' out='{}' monitor={}",
-        in_dev.name().map_err(|e| e.to_string())?, out_dev.name().map_err(|e| e.to_string())?, args.monitor
-    );
-    let _ = shared;
-    Ok(())
+/// downmix device frames -> mono
+fn downmix<T>(data: &[T], ch: usize) -> Vec<f32>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    data.chunks(ch)
+        .map(|f| {
+            let sum: f32 = f.iter().map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s)).sum();
+            sum / ch as f32
+        })
+        .collect()
 }
 
-/// Connect, join, ping-sync; returns (grid, t0_ms, rendered click).
-/// The audio loop will be fed from this in the streaming commit.
-fn net_task(
-    url: String,
-    token: String,
-    name: String,
-) -> Result<(Grid, u64, Vec<f32>), String> {
+fn main() -> Result<(), String> {
+    let args = parse_args();
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    rt.block_on(async move {
+
+    // ---------- connect + join + clock-sync ----------
+    let (bpm, bpi, t0_millis, sync, mut sink, mut src) = rt.block_on(async {
         use tokio_tungstenite::connect_async;
         use tokio_tungstenite::tungstenite::Message;
-        let (ws, _) = connect_async(&url).await.map_err(|e| e.to_string())?;
+        let (ws, _) = connect_async(&args.url).await.map_err(|e| e.to_string())?;
         let (mut sink, mut src) = ws.split();
-        let join = Msg::Join { room: "session".into(), token, name };
+        let join = Msg::Join {
+            room: "session".into(),
+            token: args.token.clone(),
+            name: args.name.clone(),
+        };
         sink.send(Message::text(serde_json::to_string(&join).unwrap()))
             .await
             .map_err(|e| e.to_string())?;
-
         let (bpm, bpi, t0_millis) = match src.next().await {
             Some(Ok(Message::Text(t))) => match serde_json::from_str::<Msg>(&t) {
                 Ok(Msg::Welcome { bpm, bpi, t0_millis, .. }) => (bpm, bpi, t0_millis),
@@ -160,8 +283,6 @@ fn net_task(
             },
             _ => return Err("no welcome".into()),
         };
-        let grid = Grid { bpm, bpi, sample_rate: 48000 };
-
         let mut samples = Vec::new();
         for _ in 0..4 {
             let t0 = unix_secs();
@@ -170,14 +291,214 @@ fn net_task(
                 .map_err(|e| e.to_string())?;
             if let Some(Ok(Message::Text(t))) = src.next().await {
                 if let Ok(Msg::Pong { t0, t1, t2 }) = serde_json::from_str::<Msg>(&t) {
-                    samples.push(Sample { t0, t1, t2, t3: unix_secs() });
+                    samples.push(PingSample { t0, t1, t2, t3: unix_secs() });
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if let Some(s) = estimate(&samples) {
-            eprintln!("clock sync: offset={:+.4}s rtt={:.4}s", s.offset, s.delay);
+        let sync = estimate(&samples).ok_or("no pong samples")?;
+        Ok::<_, String>((bpm, bpi, t0_millis, sync, sink, src))
+    })?;
+
+    let grid = Grid { bpm, bpi, sample_rate: 48000 };
+    eprintln!(
+        "[{}] joined: bpm={} bpi={} fpi={} t0_ms={} offset={:+.4}s rtt={:.4}s",
+        args.name, bpm, bpi, grid.frames_per_interval(), t0_millis, sync.offset, sync.delay
+    );
+
+    // grid frame at "now" (hub clock = local + offset; 48 frames per ms)
+    let now_frame = |offset: f64| -> u64 {
+        let ms = (unix_secs() + offset) * 1000.0 - t0_millis as f64;
+        (ms.max(0.0) * 48.0) as u64
+    };
+
+    let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<f32>)>();
+    let shared = Arc::new(Mutex::new(AudioState {
+        grid,
+        click: render_click(&grid),
+        uploads: Some(up_tx),
+        in_anchor: now_frame(sync.offset),
+        in_counter: 0,
+        cap_n: u64::MAX,
+        cap_buf: Vec::new(),
+        sent: 0,
+        out_anchor: now_frame(sync.offset),
+        out_next: 0,
+        out_started: false,
+        render: Vec::new(),
+        render_pos: 0,
+        heard: 0,
+        dropouts: 0,
+        received: HashMap::new(),
+    }));
+    // init playback cursor
+    {
+        let mut st = shared.lock().unwrap();
+        st.out_next = st.out_anchor;
+        if st.cap_n == u64::MAX {
+            st.cap_n = st.grid.interval_at(st.in_anchor);
         }
-        Ok((grid, t0_millis, render_click(&grid)))
+    }
+
+    // ---------- devices ----------
+    let in_dev = open_device(&args.input, true)?;
+    let out_dev = open_device(&args.output, false)?;
+    let (in_cfg, in_fmt) = pick_config(&in_dev, true)?;
+    let (out_cfg, out_fmt) = pick_config(&out_dev, false)?;
+    eprintln!(
+        "audio: in='{}' {}Hz/{:?} ch={} | out='{}' {}Hz/{:?} ch={}",
+        in_dev.name().map_err(|e| e.to_string())?, in_cfg.sample_rate().0, in_fmt, in_cfg.channels(),
+        out_dev.name().map_err(|e| e.to_string())?, out_cfg.sample_rate().0, out_fmt, out_cfg.channels(),
+    );
+
+    let err_fn = |e| eprintln!("audio stream error: {e}");
+
+    // ---------- input ----------
+    let s_in = shared.clone();
+    let in_ch = in_cfg.channels() as usize;
+    let _in_stream = match in_fmt {
+        SampleFormat::F32 => in_dev
+            .build_input_stream(
+                &in_cfg.config(),
+                move |data: &[f32], _| {
+                    let mono = if in_ch == 1 {
+                        data.to_vec()
+                    } else {
+                        data.chunks(in_ch).map(|f| f.iter().sum::<f32>() / in_ch as f32).collect()
+                    };
+                    s_in.lock().unwrap().capture(&mono);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        SampleFormat::I16 => in_dev
+            .build_input_stream(
+                &in_cfg.config(),
+                move |data: &[i16], _| {
+                    let mono = downmix(data, in_ch);
+                    s_in.lock().unwrap().capture(&mono);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        f => return Err(format!("input sample format {f:?} unsupported in P1")),
+    };
+
+    // ---------- output ----------
+    let s_out = shared.clone();
+    let out_ch = out_cfg.channels() as usize;
+    let _out_stream = match out_fmt {
+        SampleFormat::F32 => out_dev
+            .build_output_stream(
+                &out_cfg.config(),
+                move |data: &mut [f32], _| {
+                    let mut st = s_out.lock().unwrap();
+                    let n = data.len() / out_ch;
+                    let mut mono = vec![0.0f32; n];
+                    st.play(&mut mono);
+                    for (i, m) in mono.iter().enumerate() {
+                        for c in 0..out_ch {
+                            data[i * out_ch + c] = *m;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        SampleFormat::I16 => out_dev
+            .build_output_stream(
+                &out_cfg.config(),
+                move |data: &mut [i16], _| {
+                    let mut st = s_out.lock().unwrap();
+                    let n = data.len() / out_ch;
+                    let mut mono = vec![0.0f32; n];
+                    st.play(&mut mono);
+                    let mut pos = 0usize;
+                    for m in mono.iter() {
+                        let v = <i16 as cpal::FromSample<f32>>::from_sample_(*m);
+                        for _ in 0..out_ch {
+                            data[pos] = v;
+                            pos += 1;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        f => return Err(format!("output sample format {f:?} unsupported in P1")),
+    };
+    _in_stream.play().map_err(|e| e.to_string())?;
+    _out_stream.play().map_err(|e| e.to_string())?;
+    eprintln!("jamming — Ctrl+C to stop");
+
+    // ---------- net loop ----------
+    rt.block_on(async move {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut codec = Codec::new().expect("opus");
+        let started = std::time::Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tokio::select! {
+                up = up_rx.recv() => {
+                    if let Some((n, pcm)) = up {
+                        match codec.encode_interval(&pcm) {
+                            Ok(payload) => {
+                                let bytes = frame::build_up(n, &payload);
+                                if sink.send(Message::binary(bytes)).await.is_err() {
+                                    eprintln!("upload failed: connection closed");
+                                    return Ok(());
+                                }
+                            }
+                            Err(e) => eprintln!("encode: {e}"),
+                        }
+                    }
+                }
+                msg = src.next() => {
+                    match msg {
+                        Some(Ok(Message::Binary(b))) => {
+                            if let Ok(f) = frame::parse(&b) {
+                                if f.kind == frame::KIND_DOWN {
+                                    if let Some(other) = f.player {
+                                        if other != args.name {
+                                            let fpi = grid.frames_per_interval() as usize;
+                                            match codec.decode_interval(&f.payload, fpi) {
+                                                Ok(pcm) => {
+                                                    shared.lock().unwrap().received.insert((other.to_string(), f.n), pcm);
+                                                }
+                                                Err(e) => eprintln!("decode: {e}"),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Text(t))) => {
+                            if let Ok(m) = serde_json::from_str::<Msg>(&t) {
+                                match m {
+                                    Msg::PlayerJoined { player } => eprintln!("+ {player} joined"),
+                                    Msg::PlayerLeft { player } => eprintln!("- {player} left"),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(Err(e)) => return Err(format!("ws: {e}")),
+                        None => return Err("hub closed the connection".into()),
+                        _ => {}
+                    }
+                }
+                _ = ticker.tick() => {
+                    let st = shared.lock().unwrap();
+                    eprintln!(
+                        "[{} {:>4.1}min] sent {} intervals, heard {}, dropouts {}",
+                        args.name, started.elapsed().as_secs_f64() / 60.0,
+                        st.sent, st.heard, st.dropouts
+                    );
+                }
+            }
+        }
     })
 }
