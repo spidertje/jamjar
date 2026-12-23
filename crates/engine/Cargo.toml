@@ -8,6 +8,3 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hound = "3.5"
 opus = "0.3"
-# force opus's backend to compile bundled libopus sources (cc), so no
-# system libopus / pkg-config is required on build hosts
-audiopus_sys = { version = "0.2", features = ["static"] }

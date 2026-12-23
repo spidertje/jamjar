@@ -1,0 +1,23 @@
+#!/bin/sh
+# minimal pkg-config shim (host has no pkg-config) - only knows local opus
+found=0
+for a in "$@"; do
+  if [ "$a" = "opus" ]; then found=1; fi
+done
+if [ "$found" = "0" ]; then exit 1; fi
+case " $* " in
+  *" --exists "*|*" --print-errors "*|*" --validate "*) exit 0 ;;
+esac
+case " $* " in
+  *" --modversion "*) echo 1.5.2; exit 0 ;;
+esac
+out=""
+case " $* " in
+  *" --cflags "*) out="$out -I$HOME/.local/include" ;;
+esac
+case " $* " in
+  *" --libs "*) out="$out -L$HOME/.local/lib -lopus" ;;
+esac
+if [ -z "$out" ]; then out="-L$HOME/.local/lib -lopus"; fi
+echo "$out"
+exit 0
