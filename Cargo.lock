@@ -512,6 +512,7 @@ dependencies = [
 name = "jamjar-engine"
 version = "0.1.0"
 dependencies = [
+ "audiopus_sys",
  "hound",
  "opus",
  "serde",
