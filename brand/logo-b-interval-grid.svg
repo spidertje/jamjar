@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="jam2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#E85D3A"/>
+      <stop offset="1" stop-color="#B8336A"/>
+    </linearGradient>
+  </defs>
+
+  <!-- open jar, jam poured as 4 interval blocks (the grid) -->
+  <path d="M148 176 h216 v196 q0 46 -46 46 h-124 q-46 0 -46 -46 z"
+        fill="#171923" stroke="#F7F1E5" stroke-width="10" stroke-linejoin="round"/>
+
+  <!-- interval grid inside the jar: 2x2, current block glowing -->
+  <g>
+    <rect x="180" y="230" width="70" height="70" rx="10" fill="url(#jam2)"/>
+    <rect x="262" y="230" width="70" height="70" rx="10" fill="url(#jam2)" opacity="0.55"/>
+    <rect x="180" y="312" width="70" height="70" rx="10" fill="url(#jam2)" opacity="0.55"/>
+    <rect x="262" y="312" width="70" height="70" rx="10" fill="none" stroke="#F7F1E5" stroke-width="6" stroke-dasharray="10 8" opacity="0.7"/>
+  </g>
+
+  <!-- note rising out of the open jar -->
+  <g fill="url(#jam2)">
+    <ellipse cx="322" cy="134" rx="18" ry="13" transform="rotate(-18 322 134)"/>
+    <rect x="336" y="66" width="7" height="68" rx="3"/>
+    <path d="M343 66 q36 8 31 30 q-7 -13 -31 -11 z"/>
+  </g>
+
+  <!-- lid leaning at the jar foot -->
+  <path d="M320 402 l84 -22 q12 -3 15 9 t-9 15 l-76 22 q-12 3 -15 -9 t1 -15 z" fill="url(#jam2)" opacity="0.85"/>
+
+  <!-- wordmark -->
+  <text x="256" y="474" text-anchor="middle" font-family="Verdana, 'DejaVu Sans', sans-serif"
+        font-size="56" font-weight="700" letter-spacing="2" fill="#F7F1E5">jamjar</text>
+  <text x="256" y="502" text-anchor="middle" font-family="Verdana, 'DejaVu Sans', sans-serif"
+        font-size="15" letter-spacing="5" fill="#8A93A6">JAM OVER THE INTERNET</text>
+</svg>

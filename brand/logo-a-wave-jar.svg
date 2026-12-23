@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="berry" gradientUnits="userSpaceOnUse" x1="256" y1="70" x2="256" y2="430">
+      <stop offset="0" stop-color="#F5A623"/>
+      <stop offset="0.45" stop-color="#E0447C"/>
+      <stop offset="1" stop-color="#8E2C6E"/>
+    </linearGradient>
+    <clipPath id="jarclip">
+      <path d="M150 150 h212 v18 q0 10 -10 12 l-14 4 q-14 4 -14 20 v180 q0 42 -42 42 h-64 q-42 0 -42 -42 v-216 q0 -16 -14 -20 l-14 -4 q-10 -2 -10 -12 z"/>
+    </clipPath>
+  </defs>
+
+  <!-- jar body outline -->
+  <path d="M150 150 h212 v18 q0 10 -10 12 l-14 4 q-14 4 -14 20 v180 q0 42 -42 42 h-64 q-42 0 -42 -42 v-216 q0 -16 -14 -20 l-14 -4 q-10 -2 -10 -12 z"
+        fill="#171923" stroke="#F7F1E5" stroke-width="10" stroke-linejoin="round"/>
+
+  <!-- waveform 'jam' filling the jar -->
+  <g clip-path="url(#jarclip)">
+    <g stroke="url(#berry)" stroke-width="14" stroke-linecap="round">
+      <line x1="204" y1="296" x2="204" y2="324"/>
+      <line x1="224" y1="268" x2="224" y2="352"/>
+      <line x1="242" y1="240" x2="242" y2="380"/>
+      <line x1="256" y1="220" x2="256" y2="400"/>
+      <line x1="270" y1="240" x2="270" y2="380"/>
+      <line x1="288" y1="268" x2="288" y2="352"/>
+      <line x1="308" y1="296" x2="308" y2="324"/>
+    </g>
+    <!-- jam level line -->
+    <path d="M150 208 q26 -16 53 0 t53 0 t53 0 t53 0" fill="none" stroke="#F7F1E5" stroke-width="8" stroke-linecap="round" opacity="0.9"/>
+  </g>
+
+  <!-- lid -->
+  <path d="M138 96 q0 -14 14 -14 h208 q14 0 14 14 v22 q0 10 -10 10 h-216 q-10 0 -10 -10 z"
+        fill="url(#berry)"/>
+  <rect x="152" y="70" width="208" height="10" rx="5" fill="#F7F1E5" opacity="0.55"/>
+
+  <!-- wordmark -->
+  <text x="256" y="478" text-anchor="middle" font-family="Verdana, 'DejaVu Sans', sans-serif"
+        font-size="58" font-weight="700" letter-spacing="2" fill="#F7F1E5">jamjar</text>
+  <circle cx="376" cy="455" r="7" fill="#E0447C"/>
+</svg>
