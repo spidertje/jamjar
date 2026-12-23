@@ -1,5 +1,7 @@
 # jamjar
 
+![jamjar](brand/logo.svg)
+
 Internet jam sessions with per-player multitrack recording. Interval
 loop jamming (NINJAM lineage): you play interval N while hearing
 everyone's interval N−1 over a shared click grid. Latency stops mattering —
