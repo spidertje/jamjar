@@ -5,8 +5,9 @@
 
 ## Decisions (locked 2026-12-08)
 - Paradigm: interval loop jamming (NINJAM lineage) — latency measured in bars, works globally. Real-time mode is a later add-on on the same client.
-- Integration model: app-as-plugin (VST3 first, then CLAP, then AU) + a standalone app. jamjar never hosts other plugins and never edits audio.
-- Primary DAW target: REAPER (free eval, VST3-first). Others follow.
+- Integration model: app-as-plugin (CLAP first — 2026-12-23 revision; VST3 only if a non-CLAP DAW demands it) + a standalone app. jamjar never hosts other plugins and never edits audio.
+- Sample rate (locked 2026-12-23): the wire/grid is **always 48 kHz** — the shared clock every interval is cut along, never changed. Devices may run any rate: a single high-quality resampler sits at the DEVICE edge (standalone app, and engine buffers in plugin mode when the DAW context rate differs). Resampler delay is compensated in clock sync; drift handled with adaptive ratio, not by forcing the soundcard. Rationale: the codec (Opus 96k) loses far more than a good resampler ever will; what must be protected is grid alignment and drift, not sample-exact device passthrough.
+- Primary DAW target: REAPER (free eval, CLAP-native). Others follow.
 - OS matrix: Windows + macOS + Linux.
 - License: fully open source, MIT (engine, client, hub). VST3 SDK used under Steinberg's license (cannot relicense SDK itself; plugin code stays MIT).
 - Time budget: 10-15 h/week (weekends), Hermes does heavy engine coding.
