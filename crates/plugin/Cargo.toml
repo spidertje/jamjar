@@ -12,3 +12,4 @@ jamjar-engine = { path = "../engine" }
 clack-plugin = "0.2"
 tungstenite = "0.24"
 serde_json = "1"
+clack-extensions = { version = "0.2", features = ["clack-plugin", "params"] }

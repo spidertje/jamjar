@@ -5,4 +5,5 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+clack-extensions = { version = "0.2", features = ["params", "clack-host"] }
 clack-host = "0.2"

@@ -33,7 +33,11 @@ if __name__ == '__main__':
     session = sys.argv[1] if len(sys.argv) > 1 else '/tmp/jamjar-session'
     fpi_expected = 4 * 60 / 120 * 48000  # bpi=4 bpm=120 demo grid
     ok = True
-    for fn in sorted(glob.glob(os.path.join(session, '*', '*.wav'))):
+    stem_files = sorted(glob.glob(os.path.join(session, '*', '*.wav')))
+    if not stem_files:
+        print(f"BAD: no stems found under {session}")
+        sys.exit(1)
+    for fn in stem_files:
         fmt, xs = read_f32_wav(fn)
         sr, nch = fmt[2], fmt[1]
         pf = peak_freq(xs, sr)

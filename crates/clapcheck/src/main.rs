@@ -3,6 +3,8 @@
 // both the hub click and the other players' tones (fed by jamjar-sim).
 // Pass/fail via exit code; pairs with tools/verify_session.py for stems.
 use clack_host::prelude::*;
+use clack_extensions::params::{ParamInfoBuffer, PluginParams};
+use clack_host::events::event_types::ParamValueEvent;
 use std::time::{Duration, Instant};
 
 struct MyHostShared;
@@ -62,23 +64,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let stopped = instance.activate(|_, _| (), audio_configuration)?;
 
-    // ~6.4 s of paced processing
-    let blocks = 600usize;
+    // ---- params extension: discover + read ----
+    let mut ph = instance.plugin_handle();
+    let params = ph.get_extension::<PluginParams>().ok_or("params extension not exposed")?;
+    let pcount = params.count(&ph);
+    println!("[clapcheck] params: count={pcount}");
+    if pcount != 2 {
+        println!("[clapcheck] FAIL: expected 2 params");
+        std::process::exit(1);
+    }
+    for i in 0..pcount {
+        let mut buf = ParamInfoBuffer::new();
+        if let Some(pi) = params.get_info(&ph, i, &mut buf) {
+            println!(
+                "[clapcheck] param {}: id={} name={:?} range=[{},{}] default={}",
+                i,
+                pi.id.get(),
+                String::from_utf8_lossy(pi.name),
+                pi.min_value,
+                pi.max_value,
+                pi.default_value
+            );
+        }
+    }
+    let others_id = ClapId::new(2);
+    let v0 = params.get_value(&ph, others_id).ok_or("no value for param 2")?;
+    println!("[clapcheck] Others Level initial = {v0}");
 
-    let mut captured: Vec<f32> = Vec::with_capacity(SR as usize * 7);
+    // ~6.4 s of paced processing
+    let blocks = 1350usize;
+
+    let mut captured: Vec<f32> = Vec::with_capacity(SR as usize * 12);
     let started = Instant::now();
 
     let mut input_audio_buffers = [[0.0f32; BLOCK]; 2];
     let mut output_audio_buffers = [[0.0f32; BLOCK]; 2];
     let mut input_ports = AudioPorts::with_capacity(2, 1);
     let mut output_ports = AudioPorts::with_capacity(2, 1);
-    let input_events_buffer = EventBuffer::new();
+    let mut input_events_buffer = EventBuffer::new();
     let mut output_events_buffer = EventBuffer::new();
+
+    let any = || Pckn::new(clack_host::events::Match::All, clack_host::events::Match::All, clack_host::events::Match::All, clack_host::events::Match::All);
+    let click_id = ClapId::new(1);
 
     let mut phase = 0.0f64;
     let mut audio = stopped.start_processing()?;
 
     for b in 0..blocks {
+        // automation schedule (render rebuilds at grid edges, so effects
+        // land between event-time and event-time + one interval):
+        //   b=550 (~5.9s): Others Level -> 0
+        //   b=850 (~9.1s): Others Level -> 1 AND Click Level -> 0
+        input_events_buffer.clear();
+        if b == 550 {
+            input_events_buffer.push(&ParamValueEvent::new(0, others_id, any(), 0.0));
+        } else if b == 850 {
+            input_events_buffer.push(&ParamValueEvent::new(0, others_id, any(), 1.0));
+            input_events_buffer.push(&ParamValueEvent::new(0, click_id, any(), 0.0));
+        }
         // generate 440 Hz at realtime pace
         for i in 0..BLOCK {
             let s = (2.0 * std::f64::consts::PI * 880.0 * phase / SR).sin() as f32 * 0.5;
@@ -127,25 +170,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let audio = audio.stop_processing();
+
+    // restored value must be visible on the main thread afterwards
+    let v1 = params.get_value(&ph, others_id).unwrap_or(-1.0);
+    println!("[clapcheck] Others Level after automation = {v1}");
+
     instance.deactivate(audio);
 
-    // ---- analysis: only look after the first ~1.5 s (join+sync+anchor) ----
-    let skip = (SR as usize) * 15 / 10;
-    let tail = &captured[skip..];
-    let click = goertzel(tail, 1000.0, SR) + goertzel(tail, 1500.0, SR);
-    let others = goertzel(tail, 330.0, SR) + goertzel(tail, 220.0, SR);
-    let self_leak = goertzel(tail, 880.0, SR);
+    // ---- analysis: three windows around the automation schedule ----
+    // render rebuilds at grid edges: an event at time e lands in (e, e+2s].
+    // others only start rendering from the first FULL post-join interval
+    // (live relay, no backfill): by ~4 s in. mute @5.9 -> landed by 7.9;
+    // restore+clickoff @9.1 -> landed by 11.1.
+    //   A [4.6,5.6]   click ON  + others ON
+    //   B [8.3,9.0]   click ON  + others MUTED
+    //   C [11.4,12.8] click OFF + others restored (bleed-free)
+    let seg = |a: f64, b: f64| -> &[f32] {
+        let i = (a * 10.0) as usize * SR as usize / 10;
+        let j = (b * 10.0) as usize * SR as usize / 10;
+        &captured[i..j]
+    };
+    let others_of = |s: &[f32]| goertzel(s, 440.0, SR) + goertzel(s, 330.0, SR) + goertzel(s, 220.0, SR);
+    let click_of = |s: &[f32]| goertzel(s, 1000.0, SR) + goertzel(s, 1500.0, SR);
+
+    let a = seg(4.6, 5.6);
+    let b = seg(8.3, 9.0);
+    let c = seg(11.4, 12.8);
+    let (click_a, others_a) = (click_of(a), others_of(a));
+    let (click_b, others_b) = (click_of(b), others_of(b));
+    let (click_c, others_c) = (click_of(c), others_of(c));
+    // loopback check in C: others are bleed-free pure tones there, so any
+    // 880 Hz (clapcheck's own input tone) is genuine self-leak
+    let self_leak = goertzel(c, 880.0, SR);
     println!(
-        "[clapcheck] click={click:.5} others={others:.5} self880={self_leak:.5} (norm per-sample)"
+        "[clapcheck] A: click={click_a:.5} others={others_a:.5} | B(muted): click={click_b:.5} others={others_b:.5} | C(restored): click={click_c:.5} others={others_c:.5} | self880={self_leak:.5}"
     );
 
     let mut fail = 0;
-    if click < 1e-4 {
-        println!("[clapcheck] FAIL: no hub click in plugin output");
+    if click_a < 1e-4 || click_b < 1e-4 {
+        println!("[clapcheck] FAIL: hub click missing in windows A/B");
         fail = 1;
     }
-    if others < 1e-4 {
-        println!("[clapcheck] FAIL: no other players' audio in plugin output");
+    if others_a < 1e-4 {
+        println!("[clapcheck] FAIL: no other players' audio in window A");
+        fail = 1;
+    }
+    if others_b > others_a * 0.5 {
+        println!("[clapcheck] FAIL: Others Level=0 did not remove others' audio in window B");
+        fail = 1;
+    }
+    if click_c > click_a * 0.1 {
+        println!("[clapcheck] FAIL: Click Level=0 did not remove click in window C");
+        fail = 1;
+    }
+    if others_c < 1e-4 {
+        println!("[clapcheck] FAIL: Others Level restore did not bring others back in window C");
+        fail = 1;
+    }
+    if (v1 - 1.0).abs() > f64::EPSILON {
+        println!("[clapcheck] FAIL: restored param value not visible on main thread");
         fail = 1;
     }
     if self_leak > 1e-3 {

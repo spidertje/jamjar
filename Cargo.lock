@@ -160,6 +160,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "clack-extensions"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "733d43b7ebd76a65931e8de2aa077200add4902514f4bda941c99326c14937dd"
+dependencies = [
+ "bitflags 2.13.2",
+ "clack-common",
+ "clack-host",
+ "clack-plugin",
+ "clap-sys",
+]
+
+[[package]]
 name = "clack-host"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -483,6 +496,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "jamjar-clap"
 version = "0.1.0"
 dependencies = [
+ "clack-extensions",
  "clack-plugin",
  "jamjar-engine",
  "serde_json",
@@ -493,6 +507,7 @@ dependencies = [
 name = "jamjar-clapcheck"
 version = "0.1.0"
 dependencies = [
+ "clack-extensions",
  "clack-host",
 ]
 

@@ -22,11 +22,11 @@ const GRID: Grid = Grid {
 
 fn tone(freq: f32, n: u64) -> Vec<f32> {
     let fpi = GRID.frames_per_interval() as usize;
-    let start = n as f32 * GRID.beat_frames() as f32 * GRID.bpi as f32;
+    let start = n as f64 * GRID.beat_frames() as f64 * GRID.bpi as f64;
     (0..fpi)
         .map(|i| {
-            let t = (start + i as f32) / GRID.sample_rate as f32;
-            0.4 * (2.0 * std::f32::consts::PI * freq * t).sin()
+            let t = (start + i as f64) / GRID.sample_rate as f64;
+            0.4 * (2.0 * std::f64::consts::PI * freq as f64 * t).sin() as f32
         })
         .collect()
 }
@@ -57,6 +57,11 @@ async fn player(name: String, freq: f32, intervals: u64) {
         _ => panic!("no welcome"),
     };
     println!("[{name}] {welcome}");
+    // grid anchor from the hub: uploads must carry ABSOLUTE interval numbers
+    let t0_ms: f64 = serde_json::from_str::<serde_json::Value>(&welcome)
+        .ok()
+        .and_then(|v| v.get("t0_millis").and_then(|x| x.as_f64()))
+        .unwrap_or(0.0);
 
     // --- clock sync: 4 pings, keep lowest-delay estimate ---
     let mut samples = Vec::new();
@@ -72,17 +77,29 @@ async fn player(name: String, freq: f32, intervals: u64) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    let mut offset = 0.0f64;
     if let Some(sync) = estimate(&samples) {
+        offset = sync.offset;
         println!(
             "[{name}] clock sync: offset={:+.4}s rtt={:.4}s (hub grid t0 known)",
             sync.offset, sync.delay
         );
     }
 
-    // --- upload intervals (Opus, binary frames) ---
+    // --- upload intervals (Opus, binary frames), keyed to the ABSOLUTE grid ---
+    let interval_secs = GRID.frames_per_interval() as f64 / GRID.sample_rate as f64;
+    let base = ((((unix_secs() + offset) - t0_ms / 1000.0) / interval_secs).floor() as i64).max(0) as u64;
     let mut codec = Codec::new().unwrap();
     let local = StemWriter::new(format!("/tmp/jamjar-local-{name}")).unwrap();
-    for n in 0..intervals {
+    for k in 0..intervals {
+        let n = base + k;
+        // realistic pacing: an interval can only be uploaded once the grid
+        // moment it ENDS has passed (live relay, no burst ahead of the wall clock)
+        let due = t0_ms / 1000.0 + (n as f64 + 1.0) * interval_secs;
+        let wait = due - (unix_secs() + offset);
+        if wait > 0.0 {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+        }
         let s = tone(freq, n);
         local.write_interval(&name, &GRID, n, &s).unwrap(); // our raw capture
         let payload = codec.encode_interval(&s).unwrap();
@@ -121,9 +138,9 @@ async fn player(name: String, freq: f32, intervals: u64) {
 #[tokio::main]
 async fn main() {
     tokio::join!(
-        player("alice".into(), 440.0, 4),
-        player("bob".into(), 330.0, 4),
-        player("carol".into(), 220.0, 4)
+        player("alice".into(), 440.0, 24),
+        player("bob".into(), 330.0, 24),
+        player("carol".into(), 220.0, 24)
     );
     println!("demo done — /tmp/jamjar-session (hub stems), /tmp/jamjar-local-* (players)");
 }

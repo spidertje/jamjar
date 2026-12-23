@@ -15,6 +15,11 @@
 //! session bpm); host-tempo re-anchoring is the next P2 step. Audio
 //! assumes a realtime host (live playback), not offline bounce renders.
 use clack_plugin::prelude::*;
+use clack_extensions::params::{
+    ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter,
+    PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
+};
+use clack_plugin::events::event_types::ParamValueEvent;
 use jamjar_engine::{
     clock::Grid,
     clocksync::{estimate, Sample},
@@ -24,11 +29,17 @@ use jamjar_engine::{
     proto::Msg,
 };
 use std::collections::HashMap;
+use std::ffi::CStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::{connect, stream::MaybeTlsStream, Error as WsError, Message as WsMsg};
 
 const FRAMES_PER_MS: f64 = 48.0; // 48 kHz
+
+// CLAP parameter ids (stable; never reuse once shipped)
+const PID_CLICK_LEVEL: u32 = 1;
+const PID_OTHERS_LEVEL: u32 = 2;
 
 pub struct JamJarPlugin;
 
@@ -36,6 +47,13 @@ impl Plugin for JamJarPlugin {
     type AudioProcessor<'a> = JamJarAudio;
     type Shared<'a> = SharedCfg;
     type MainThread<'a> = MainSess;
+
+    fn declare_extensions(
+        builder: &mut PluginExtensions<Self>,
+        _shared: Option<&Self::Shared<'_>>,
+    ) {
+        builder.register::<PluginParams>();
+    }
 }
 
 impl DefaultPluginFactory for JamJarPlugin {
@@ -71,6 +89,64 @@ pub struct MainSess(pub Arc<Session>);
 impl PluginShared<'_> for SharedCfg {}
 impl<'a> PluginMainThread<'a, SharedCfg> for MainSess {}
 
+impl PluginMainThreadParams for MainSess {
+    fn count(&self) -> u32 {
+        2
+    }
+
+    fn get_info(&self, param_index: u32, info: &mut ParamInfoWriter) {
+        let flags = ParamInfoFlags::IS_AUTOMATABLE;
+        let (id, name, module, def): (ClapId, &[u8], &[u8], f64) = match param_index {
+            0 => (ClapId::new(PID_CLICK_LEVEL), b"Click Level", b"jamjar", 1.0),
+            1 => (ClapId::new(PID_OTHERS_LEVEL), b"Others Level", b"jamjar", 1.0),
+            _ => return,
+        };
+        info.set(&ParamInfo {
+            id,
+            flags,
+            cookie: Default::default(),
+            name,
+            module,
+            min_value: 0.0,
+            max_value: 1.0,
+            default_value: def,
+        });
+    }
+
+    fn get_value(&self, param_id: ClapId) -> Option<f64> {
+        self.0.level(param_id.get())
+    }
+
+    fn value_to_text(
+        &self,
+        _param_id: ClapId,
+        value: f64,
+        writer: &mut ParamDisplayWriter,
+    ) -> core::fmt::Result {
+        use std::fmt::Write as _;
+        write!(writer, "{:.0}%", value * 100.0)
+    }
+
+    fn text_to_value(&self, param_id: ClapId, text: &CStr) -> Option<f64> {
+        let s = text.to_str().ok()?.trim().trim_end_matches('%');
+        let v: f64 = s.parse().ok()?;
+        let v = if s.ends_with('%') || v > 1.0 { v / 100.0 } else { v };
+        if self.0.level(param_id.get()).is_some() {
+            Some(v.clamp(0.0, 1.0))
+        } else {
+            None
+        }
+    }
+
+    fn flush(
+        &self,
+        input_parameter_changes: &clack_plugin::events::io::InputEvents,
+        _output_parameter_changes: &mut clack_plugin::events::io::OutputEvents,
+    ) {
+        self.0.apply_param_events(input_parameter_changes);
+    }
+}
+
 impl Config {
     fn from_env() -> Config {
         Config {
@@ -90,6 +166,38 @@ fn unix_secs() -> f64 {
 pub struct Session {
     cfg: Arc<Config>,
     inner: Mutex<Inner>,
+    // CLAP parameter values as f64 bit patterns (audio<->main thread safe)
+    click_level: AtomicU64,
+    others_level: AtomicU64,
+}
+
+impl Session {
+    fn level(&self, pid: u32) -> Option<f64> {
+        let bits = match pid {
+            PID_CLICK_LEVEL => self.click_level.load(Ordering::Relaxed),
+            PID_OTHERS_LEVEL => self.others_level.load(Ordering::Relaxed),
+            _ => return None,
+        };
+        Some(f64::from_bits(bits))
+    }
+    fn set_level(&self, pid: u32, v: f64) {
+        let v = v.clamp(0.0, 1.0);
+        let bits = v.to_bits();
+        match pid {
+            PID_CLICK_LEVEL => self.click_level.store(bits, Ordering::Relaxed),
+            PID_OTHERS_LEVEL => self.others_level.store(bits, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+    fn apply_param_events(&self, input: &clack_plugin::events::io::InputEvents) {
+        for ev in input.iter() {
+            if let Some(pv) = ev.as_event::<ParamValueEvent>() {
+                if let Some(id) = pv.param_id() {
+                    self.set_level(id.get(), pv.value());
+                }
+            }
+        }
+    }
 }
 
 struct Inner {
@@ -118,6 +226,8 @@ struct Inner {
 impl Session {
     fn new(cfg: Arc<Config>) -> Session {
         Session {
+            click_level: AtomicU64::new(1.0f64.to_bits()),
+            others_level: AtomicU64::new(1.0f64.to_bits()),
             cfg,
             inner: Mutex::new(Inner {
                 ready: false,
@@ -268,6 +378,9 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
                             }
                         }
                         st.heard += 1;
+                        if std::env::var("JJ_DEBUG").is_ok() {
+                            eprintln!("[jamjar-clap] down n={} from={:?}", f.n, f.player);
+                        }
                     }
                 }
             }
@@ -305,6 +418,16 @@ pub struct JamJarAudio {
     session: Arc<Session>,
 }
 
+impl PluginAudioProcessorParams for JamJarAudio {
+    fn flush(
+        &mut self,
+        input_parameter_changes: &clack_plugin::events::io::InputEvents,
+        _output_parameter_changes: &mut clack_plugin::events::io::OutputEvents,
+    ) {
+        self.session.apply_param_events(input_parameter_changes);
+    }
+}
+
 impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
     fn activate(
         _host: HostAudioProcessorHandle<'a>,
@@ -319,9 +442,12 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
         &mut self,
         _process: Process,
         mut audio: Audio,
-        _events: Events,
+        events: Events,
     ) -> Result<ProcessStatus, PluginError> {
         let session = &self.session;
+
+        // apply host automation of our parameters
+        session.apply_param_events(events.input);
 
         // ---- pass 1: sum all input channels into a mono block ----
         let mut mono: Vec<f32> = Vec::new();
@@ -398,22 +524,43 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
             if st.ready && st.anchored {
                 let fpi = st.grid.frames_per_interval() as usize;
                 let no_click = session.cfg.no_click;
+                let others_gain = session.level(PID_OTHERS_LEVEL).unwrap_or(1.0) as f32;
+                let click_gain = session.level(PID_CLICK_LEVEL).unwrap_or(1.0) as f32;
                 let mut i = 0usize;
                 while i < n {
                     if st.render_pos >= st.render.len() {
                         st.out_next += 1;
                         let prev = st.out_next - 1;
                         let mut r = vec![0.0f32; fpi];
-                        if let Some(src) = st.others.get(&prev) {
-                            for (d, s) in r.iter_mut().zip(src) {
-                                *d += *s;
+                        // if the freshest interval hasn't landed yet (upload
+                        // races the render edge by tens of ms), fall back one
+                        // interval instead of rendering silence
+                        let use_n = if st.others.contains_key(&prev) {
+                            prev
+                        } else {
+                            prev.saturating_sub(1)
+                        };
+                        if std::env::var("JJ_DEBUG").is_ok() {
+                            eprintln!(
+                                "[jamjar-clap] rebuild prev={prev} use={use_n} others?={} others_gain={others_gain} click_gain={click_gain}",
+                                st.others.contains_key(&use_n)
+                            );
+                        }
+                        if use_n != prev {
+                            st.dropouts += 1;
+                        }
+                        if let Some(src) = st.others.get(&use_n) {
+                            if others_gain > 0.0 {
+                                for (d, s) in r.iter_mut().zip(src) {
+                                    *d += *s * others_gain;
+                                }
                             }
                         } else if st.out_next > 1 {
                             st.dropouts += 1;
                         }
-                        if !no_click && st.click.len() == fpi {
+                        if !no_click && click_gain > 0.0 && st.click.len() == fpi {
                             for (d, s) in r.iter_mut().zip(st.click.iter()) {
-                                *d += *s;
+                                *d += *s * click_gain;
                             }
                         }
                         st.render = r;
