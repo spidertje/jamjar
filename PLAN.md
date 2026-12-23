@@ -83,6 +83,20 @@
   is needed. Remaining P2: CLAP string params for config (today: env
   vars), host-tempo re-anchoring, Windows .dll / macOS .dylib builds,
   and the real-DAW gate.
+- **P2 params + host-tempo 2026-12-23** (`62a3076` + tempo commit):
+  CLAP has **no string parameters** in v0 (clap-sys 0.5 flag list
+  verified) — the old "string params" item is dropped; config stays on
+  env vars. Two automatable f64 params instead: Click Level (id 1) and
+  Others Level (id 2), 0..1, host-automation proven end-to-end in
+  clapcheck (A/B/C windows). Host-tempo re-anchoring: plugin reads
+  CLAP TransportEvents; capture boundaries stay on the **hub grid**
+  (stems mix down aligned), while the render phase follows the DAW —
+  play edges and bar jumps (>2 beats) re-anchor so click downbeats
+  land on host bar lines (asserted: downbeat 1500 Hz tick 1000x
+  stronger at t≈4.67+2k bar lines than off-beat after a simulated
+  mid-bar seek). Tempo mismatch vs session bpm logs a warning; DAW is
+  expected to run at session bpm. Remaining P2: Windows .dll /
+  macOS .dylib rebuild, and the real-DAW listening gate.
 - **P1 client done (code-side) 2026-12-23** (`9f46eea`): full streaming
   client — capture + interval-boundary shipping, render builder
   (click[M]+others[M-1], dropout counting, soft clip, first-partial

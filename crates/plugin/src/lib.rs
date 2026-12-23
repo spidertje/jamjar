@@ -19,7 +19,7 @@ use clack_extensions::params::{
     ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter,
     PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
 };
-use clack_plugin::events::event_types::ParamValueEvent;
+use clack_plugin::events::event_types::{ParamValueEvent, TransportEvent, TransportFlags};
 use jamjar_engine::{
     clock::Grid,
     clocksync::{estimate, Sample},
@@ -198,6 +198,38 @@ impl Session {
             }
         }
     }
+    /// Snapshot the host transport; start edges and bar jumps re-anchor the
+    /// grid so interval cuts (and click downbeats) land on DAW bar lines.
+    fn apply_transport_events(&self, input: &clack_plugin::events::io::InputEvents) {
+        let mut st = self.inner.lock().unwrap();
+        for ev in input.iter() {
+            if let Some(t) = ev.as_event::<TransportEvent>() {
+                let playing = t.flags.contains(TransportFlags::IS_PLAYING);
+                let bar = t.bar_start.to_float();
+                let bar_jump = st.host_seen && (bar - st.host_bar).abs() > 2.0;
+                let play_edge = playing && !st.host_was_playing;
+                st.host_beats = t.song_pos_beats.to_float();
+                st.host_bar = bar;
+                st.host_tempo = t.tempo;
+                st.host_playing = playing;
+                st.host_seen = true;
+                if st.anchored && (bar_jump || play_edge) {
+                    st.anchored = false; // re-anchor at the next block
+                }
+                if st.ready
+                    && (st.host_tempo - st.grid.bpm).abs() > 0.5
+                    && st.consumed_out > st.host_warn_frame
+                {
+                    eprintln!(
+                        "[jamjar-clap] WARNING: DAW tempo {:.1} != session bpm {:.1} — set the DAW to the session tempo",
+                        st.host_tempo, st.grid.bpm
+                    );
+                    st.host_warn_frame = st.consumed_out + st.grid.frames_per_interval();
+                }
+                st.host_was_playing = playing;
+            }
+        }
+    }
 }
 
 struct Inner {
@@ -221,6 +253,17 @@ struct Inner {
     sent: u64,
     heard: u64,
     dropouts: u64,
+    // host (DAW) transport snapshot from CLAP transport events
+    host_beats: f64,
+    host_bar: f64,
+    host_tempo: f64,
+    host_playing: bool,
+    host_was_playing: bool,
+    host_seen: bool,
+    // one-shot render phase offset (frames) applied after the first rebuild
+    init_pos: usize,
+    init_pending: bool,
+    host_warn_frame: u64,
 }
 
 impl Session {
@@ -248,6 +291,15 @@ impl Session {
                 sent: 0,
                 heard: 0,
                 dropouts: 0,
+                host_beats: 0.0,
+                host_bar: 0.0,
+                host_tempo: 0.0,
+                host_playing: false,
+                host_was_playing: false,
+                host_seen: false,
+                init_pos: 0,
+                init_pending: false,
+                host_warn_frame: 0,
             }),
         }
     }
@@ -448,6 +500,8 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
 
         // apply host automation of our parameters
         session.apply_param_events(events.input);
+        // snapshot host transport (tempo sync / re-anchor on start & seeks)
+        session.apply_transport_events(events.input);
 
         // ---- pass 1: sum all input channels into a mono block ----
         let mut mono: Vec<f32> = Vec::new();
@@ -483,11 +537,22 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
                 let fpi = st.grid.frames_per_interval();
                 let now = session.hub_frame_locked(&st);
                 st.anchored = true;
-                // anchor so the NEXT multiple of fpi ends the first
-                // (possibly partial) shipped interval
+                // capture boundaries stay aligned to the HUB grid (so our
+                // stems mix down aligned with everyone else's); only the
+                // RENDER phase (click downbeats + when we hear others) follows
+                // the DAW transport: init_pos shifts the first buffer so the
+                // click lands on the next host bar line
                 st.consumed_in = now % fpi;
                 st.boundary_n = now / fpi;
                 st.out_next = now / fpi;
+                let host_wait = if st.host_seen && st.host_playing {
+                    let (w, _) = st.grid.anchor_to_host(now, st.host_beats);
+                    w
+                } else {
+                    0
+                };
+                st.init_pos = (fpi - host_wait).min(fpi - 1) as usize;
+                st.init_pending = true;
                 st.render.clear();
                 st.render_pos = 0;
                 st.cap_buf.clear();
@@ -529,8 +594,14 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
                 let mut i = 0usize;
                 while i < n {
                     if st.render_pos >= st.render.len() {
-                        st.out_next += 1;
-                        let prev = st.out_next - 1;
+                        // the render edge may be DAW-phase-shifted from the
+                        // hub grid: pick the latest interval actually CLOSED
+                        // at this wall moment instead of incrementing a blind
+                        // counter (which would outrun the live hub relay)
+                        let now_f = session.hub_frame_locked(&*st);
+                        let closed = now_f / st.grid.frames_per_interval();
+                        st.out_next = closed;
+                        let prev = closed.saturating_sub(1);
                         let mut r = vec![0.0f32; fpi];
                         // if the freshest interval hasn't landed yet (upload
                         // races the render edge by tens of ms), fall back one
@@ -565,6 +636,12 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
                         }
                         st.render = r;
                         st.render_pos = 0;
+                        if st.init_pending {
+                            // first buffer only: start the render so the click
+                            // downbeat lands exactly on the anchored bar line
+                            st.render_pos = st.init_pos.min(fpi.saturating_sub(1));
+                            st.init_pending = false;
+                        }
                     }
                     let take = (st.render.len() - st.render_pos).min(n - i);
                     out[i..i + take]

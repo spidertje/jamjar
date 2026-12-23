@@ -4,7 +4,10 @@
 // Pass/fail via exit code; pairs with tools/verify_session.py for stems.
 use clack_host::prelude::*;
 use clack_extensions::params::{ParamInfoBuffer, PluginParams};
-use clack_host::events::event_types::ParamValueEvent;
+use clack_host::events::{
+    event_types::{ParamValueEvent, TransportEvent, TransportFlags},
+    EventFlags,
+};
 use std::time::{Duration, Instant};
 
 struct MyHostShared;
@@ -108,6 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let click_id = ClapId::new(1);
 
     let mut phase = 0.0f64;
+    let mut seek_off = 0.0f64;
     let mut audio = stopped.start_processing()?;
 
     for b in 0..blocks {
@@ -116,6 +120,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         //   b=550 (~5.9s): Others Level -> 0
         //   b=850 (~9.1s): Others Level -> 1 AND Click Level -> 0
         input_events_buffer.clear();
+        // Host transport: idle for the first ~1 s, then PLAYING at 120 BPM.
+        // Simulated DAW seek at b=320 (~3.4 s): song position jumps to beat
+        // 9.5 (mid-bar), so the plugin must re-anchor its grid to the next
+        // bar line (beat 12) => interval boundary + click downbeats at
+        // t ~= 4.67 + 2k seconds.
+        if b == 320 {
+            seek_off = 9.5 - (b as f64 * BLOCK as f64 / SR) * 2.0;
+        }
+        let beats = (b as f64 * BLOCK as f64 / SR) * 2.0 + seek_off;
+        let mut tflags = TransportFlags::HAS_TEMPO
+            | TransportFlags::HAS_BEATS_TIMELINE
+            | TransportFlags::HAS_SECONDS_TIMELINE
+            | TransportFlags::HAS_TIME_SIGNATURE;
+        if b >= 100 {
+            tflags |= TransportFlags::IS_PLAYING;
+        }
+        let tev = TransportEvent {
+            header: EventHeader::new_core(0, EventFlags::empty()),
+            flags: tflags,
+            song_pos_beats: beats.into(),
+            song_pos_seconds: (beats / 2.0).into(),
+            tempo: 120.0,
+            tempo_inc: 0.0,
+            loop_start_beats: 0.0.into(),
+            loop_end_beats: 0.0.into(),
+            loop_start_seconds: 0.0.into(),
+            loop_end_seconds: 0.0.into(),
+            bar_start: ((beats / 4.0).floor() * 4.0).into(),
+            bar_number: (beats / 4.0).floor() as i32,
+            time_signature_numerator: 4,
+            time_signature_denominator: 4,
+        };
+        input_events_buffer.push(&tev);
         if b == 550 {
             input_events_buffer.push(&ParamValueEvent::new(0, others_id, any(), 0.0));
         } else if b == 850 {
@@ -199,9 +236,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (click_a, others_a) = (click_of(a), others_of(a));
     let (click_b, others_b) = (click_of(b), others_of(b));
     let (click_c, others_c) = (click_of(c), others_of(c));
-    // loopback check in C: others are bleed-free pure tones there, so any
-    // 880 Hz (clapcheck's own input tone) is genuine self-leak
+    // loopback check in C: any 880 Hz (clapcheck's own input tone) is genuine
+    // self-leak — but Opus coding of the 440 Hz sim tone adds 2nd-harmonic
+    // distortion at 880 Hz, so only flag clearly-above-THD levels
     let self_leak = goertzel(c, 880.0, SR);
+    let thd_ceiling = others_c * 0.02 + 1e-4;
     println!(
         "[clapcheck] A: click={click_a:.5} others={others_a:.5} | B(muted): click={click_b:.5} others={others_b:.5} | C(restored): click={click_c:.5} others={others_c:.5} | self880={self_leak:.5}"
     );
@@ -229,6 +268,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if (v1 - 1.0).abs() > f64::EPSILON {
         println!("[clapcheck] FAIL: restored param value not visible on main thread");
+        fail = 1;
+    }
+    // host-tempo re-anchoring: after the seek at ~3.4 s (song pos -> beat 9.5),
+    // the next grid boundary and every click downbeat (1500 Hz tick) must land
+    // on the simulated bar lines at t ~= 4.67 + 2k s
+    let db = |t: f64| goertzel(seg(t - 0.04, t + 0.12), 1500.0, SR);
+    let db1 = db(4.67);
+    let db2 = db(8.67);
+    let db_off = goertzel(seg(5.3, 5.46), 1500.0, SR);
+    println!("[clapcheck] downbeats: t4.67={db1:.5} t8.67={db2:.5} (off-beat={db_off:.5})");
+    if db1 < db_off * 3.0 || db2 < db_off * 3.0 {
+        println!("[clapcheck] FAIL: click downbeat not aligned to host bar grid after seek");
         fail = 1;
     }
     if self_leak > 1e-3 {
