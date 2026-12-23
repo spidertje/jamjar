@@ -73,6 +73,15 @@
   ~/.local via tools/build_local_deps.sh; source tools/env.sh first).
   **Next commit:** client capture/upload/playback callbacks, then the
   audible self-jam on Filip's machines (container has no sound I/O).
+- **P1 client done (code-side) 2026-12-23** (`9f46eea`): full streaming
+  client — capture + interval-boundary shipping, render builder
+  (click[M]+others[M-1], dropout counting, soft clip, first-partial
+  phase continuation), 48 kHz device picker. Smoke vs live hub via ALSA
+  null device: 318 intervals uploaded/relayed/recorded, all stems exact
+  96000 frames. Null device is unpaced — heard/pacing needs real device.
+  **Gate:** run hub + 2 clients on Filip's machines (Mac needs rustup +
+  libopus first — opus crate links against system libopus via pkg-config;
+  no brew there, so tools/build_local_deps.sh pattern ported to macOS).
 - **P0 done (server-side) 2026-12-22**: crates/engine (Grid math, JSON
   protocol + base64 PCM, StemWriter, click gen — 8 unit tests green),
   crates/hub (tokio WS relay, records stems by construction), crates/sim
