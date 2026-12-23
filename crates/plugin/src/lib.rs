@@ -1,0 +1,460 @@
+//! jamjar as a CLAP plugin: your DAW becomes the jam instrument.
+//!
+//! v0 config is read from environment variables before launching the DAW:
+//!   JAMJAR_URL   ws://host:9443          (default ws://127.0.0.1:9443)
+//!   JAMJAR_TOKEN session token
+//!   JAMJAR_NAME  player name             (default "daw")
+//!   JAMJAR_NO_CLICK=1  omit hub click from output (host click monitors)
+//!
+//! Model: the plugin's INPUT is your track audio — captured, encoded and
+//! uploaded per grid interval. The plugin's OUTPUT is the hub click +
+//! everyone else's previous interval, grid-aligned. Record the plugin's
+//! output track and that stem is aligned by construction.
+//!
+//! v0 keeps the hub tempo authoritative (match your DAW tempo to the
+//! session bpm); host-tempo re-anchoring is the next P2 step. Audio
+//! assumes a realtime host (live playback), not offline bounce renders.
+use clack_plugin::prelude::*;
+use jamjar_engine::{
+    clock::Grid,
+    clocksync::{estimate, Sample},
+    click::render_click,
+    codec::Codec,
+    frame,
+    proto::Msg,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tungstenite::{connect, stream::MaybeTlsStream, Error as WsError, Message as WsMsg};
+
+const FRAMES_PER_MS: f64 = 48.0; // 48 kHz
+
+pub struct JamJarPlugin;
+
+impl Plugin for JamJarPlugin {
+    type AudioProcessor<'a> = JamJarAudio;
+    type Shared<'a> = SharedCfg;
+    type MainThread<'a> = MainSess;
+}
+
+impl DefaultPluginFactory for JamJarPlugin {
+    fn get_descriptor() -> PluginDescriptor {
+        PluginDescriptor::new("com.jamjar.jamjar", "jamjar")
+    }
+
+    fn new_shared(_host: HostSharedHandle<'_>) -> Result<Self::Shared<'_>, PluginError> {
+        Ok(SharedCfg(Arc::new(Config::from_env())))
+    }
+
+    fn new_main_thread<'a>(
+        _host: HostMainThreadHandle<'a>,
+        shared: &'a Self::Shared<'a>,
+    ) -> Result<Self::MainThread<'a>, PluginError> {
+        let session = Arc::new(Session::new(Arc::clone(&shared.0)));
+        let s2 = Arc::clone(&session);
+        std::thread::spawn(move || net_loop(s2));
+        Ok(MainSess(session))
+    }
+}
+
+pub struct Config {
+    url: String,
+    token: String,
+    name: String,
+    no_click: bool,
+}
+
+// clack marker traits (newtypes to satisfy the orphan rule).
+pub struct SharedCfg(pub Arc<Config>);
+pub struct MainSess(pub Arc<Session>);
+impl PluginShared<'_> for SharedCfg {}
+impl<'a> PluginMainThread<'a, SharedCfg> for MainSess {}
+
+impl Config {
+    fn from_env() -> Config {
+        Config {
+            url: std::env::var("JAMJAR_URL").unwrap_or_else(|_| "ws://127.0.0.1:9443".into()),
+            token: std::env::var("JAMJAR_TOKEN").unwrap_or_else(|_| "letmein".into()),
+            name: std::env::var("JAMJAR_NAME").unwrap_or_else(|_| "daw".into()),
+            no_click: std::env::var("JAMJAR_NO_CLICK").is_ok(),
+        }
+    }
+}
+
+fn unix_secs() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
+}
+
+/// State shared between the audio thread and the net thread.
+pub struct Session {
+    cfg: Arc<Config>,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    ready: bool,      // welcome + clock sync done
+    anchored: bool,   // audio counters tied to the grid
+    grid: Grid,
+    click: Vec<f32>,
+    t0_ms: f64,
+    offset: f64, // hub clock = local + offset
+    // capture side (counters in samples since anchor)
+    consumed_in: u64,
+    boundary_n: u64, // grid interval ending at the next capture boundary
+    cap_buf: Vec<f32>,
+    to_send: Vec<(u64, Vec<f32>)>,
+    // playback side
+    consumed_out: u64,
+    out_next: u64, // next interval to build render for
+    render: Vec<f32>,
+    render_pos: usize,
+    others: HashMap<u64, Vec<f32>>, // interval n -> summed audio of others
+    sent: u64,
+    heard: u64,
+    dropouts: u64,
+}
+
+impl Session {
+    fn new(cfg: Arc<Config>) -> Session {
+        Session {
+            cfg,
+            inner: Mutex::new(Inner {
+                ready: false,
+                anchored: false,
+                grid: Grid { bpm: 120.0, bpi: 4, sample_rate: 48000 },
+                click: Vec::new(),
+                t0_ms: 0.0,
+                offset: 0.0,
+                consumed_in: 0,
+                boundary_n: 0,
+                cap_buf: Vec::new(),
+                to_send: Vec::new(),
+                consumed_out: 0,
+                out_next: 0,
+                render: Vec::new(),
+                render_pos: 0,
+                others: HashMap::new(),
+                sent: 0,
+                heard: 0,
+                dropouts: 0,
+            }),
+        }
+    }
+
+    fn hub_frame_locked(&self, st: &Inner) -> u64 {
+        (((unix_secs() + st.offset) * 1000.0 - st.t0_ms).max(0.0) * FRAMES_PER_MS) as u64
+    }
+}
+
+fn net_loop(session: Arc<Session>) {
+    let mut backoff = 1u64;
+    loop {
+        if let Err(e) = run_session(&session) {
+            eprintln!("[jamjar-clap] session closed: {e}");
+            {
+                let mut st = session.inner.lock().unwrap();
+                st.ready = false;
+                st.anchored = false;
+            }
+            std::thread::sleep(Duration::from_secs(backoff));
+            backoff = (backoff * 2).min(15);
+        }
+    }
+}
+
+fn run_session(session: &Arc<Session>) -> Result<(), String> {
+    let cfg = &session.cfg;
+    let (mut ws, _) = connect(&cfg.url).map_err(|e| e.to_string())?;
+    if let MaybeTlsStream::Plain(s) = ws.get_ref() {
+        s.set_read_timeout(Some(Duration::from_millis(60))).map_err(|e| e.to_string())?;
+    }
+    ws.send(WsMsg::text(serde_json::to_string(&Msg::Join {
+        room: "session".into(),
+        name: cfg.name.clone(),
+        token: cfg.token.clone(),
+    })
+    .map_err(|e| e.to_string())?))
+        .map_err(|e| e.to_string())?;
+
+    let (bpm, bpi, t0_ms) = loop {
+        match ws.read().map_err(|e| e.to_string())? {
+            WsMsg::Text(t) => match serde_json::from_str::<Msg>(t.as_str()) {
+                Ok(Msg::Welcome { bpm, bpi, t0_millis, .. }) => {
+                    break (bpm, bpi, t0_millis as f64)
+                }
+                Ok(Msg::Error { why }) => return Err(why),
+                _ => {}
+            },
+            WsMsg::Close(_) => return Err("closed before welcome".into()),
+            _ => {}
+        }
+    };
+
+    let mut samples = Vec::new();
+    for _ in 0..4 {
+        let t0 = unix_secs();
+        ws.send(WsMsg::text(serde_json::to_string(&Msg::Ping { t0 }).unwrap()))
+            .map_err(|e| e.to_string())?;
+        loop {
+            match ws.read().map_err(|e| e.to_string())? {
+                WsMsg::Text(t) => {
+                    if let Ok(Msg::Pong { t0: a, t1, t2 }) = serde_json::from_str(t.as_str()) {
+                        samples.push(Sample { t0: a, t1, t2, t3: unix_secs() });
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let sync = estimate(&samples).ok_or("no pong samples")?;
+
+    let grid = Grid { bpm, bpi, sample_rate: 48000 };
+    {
+        let mut st = session.inner.lock().unwrap();
+        st.grid = grid;
+        st.click = render_click(&grid);
+        st.t0_ms = t0_ms;
+        st.offset = sync.offset;
+        st.ready = true;
+    }
+    eprintln!(
+        "[jamjar-clap] joined bpm={} bpi={} fpi={} t0_ms={} offset={:+.4}s rtt={:.4}s",
+        bpm,
+        bpi,
+        grid.frames_per_interval(),
+        t0_ms,
+        sync.offset,
+        sync.delay
+    );
+
+    let mut codec = Codec::new()?;
+    let mut last_ping = Instant::now();
+    loop {
+        // drain upload queue -> encode -> send
+        loop {
+            let item = {
+                let mut g = session.inner.lock().unwrap();
+                if g.to_send.is_empty() {
+                    None
+                } else {
+                    Some(g.to_send.remove(0))
+                }
+            };
+            let Some((n, pcm)) = item else { break };
+            let blob = codec.encode_interval(&pcm)?;
+            ws.send(WsMsg::binary(frame::build_up(n, &blob))).map_err(|e| e.to_string())?;
+            session.inner.lock().unwrap().sent += 1;
+        }
+        if last_ping.elapsed() > Duration::from_secs(5) {
+            last_ping = Instant::now();
+            let t0 = unix_secs();
+            ws.send(WsMsg::text(serde_json::to_string(&Msg::Ping { t0 }).unwrap()))
+                .map_err(|e| e.to_string())?;
+        }
+        match ws.read() {
+            Ok(WsMsg::Binary(b)) => {
+                let f = frame::parse(&b).map_err(|e| e.to_string())?;
+                if f.kind == frame::KIND_DOWN && f.player.as_deref() != Some(cfg.name.as_str()) {
+                    let fpi = grid.frames_per_interval() as usize;
+                    if let Ok(pcm) = codec.decode_interval(&f.payload, fpi) {
+                        let mut st = session.inner.lock().unwrap();
+                        let e = st.others.entry(f.n).or_insert_with(|| vec![0.0; fpi]);
+                        if e.len() == pcm.len() {
+                            for (d, s) in e.iter_mut().zip(&pcm) {
+                                *d += *s;
+                            }
+                        }
+                        st.heard += 1;
+                    }
+                }
+            }
+            Ok(WsMsg::Text(t)) => {
+                if let Ok(Msg::Pong { t0, t1, t2 }) = serde_json::from_str(t.as_str()) {
+                    let s = Sample { t0, t1, t2, t3: unix_secs() };
+                    // only accept low-jitter updates (small drift tweaks)
+                    if s.delay() < 0.02 {
+                        session.inner.lock().unwrap().offset =
+                            ((s.t1 - s.t0) + (s.t2 - s.t3)) / 2.0;
+                    }
+                }
+            }
+            Ok(WsMsg::Close(_)) => return Err("hub closed".into()),
+            Ok(_) => {}
+            Err(WsError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        // prune received intervals far behind playback
+        let keep = {
+            let st = session.inner.lock().unwrap();
+            st.boundary_n.saturating_sub(8)
+        };
+        session.inner.lock().unwrap().others.retain(|n, _| *n >= keep);
+    }
+}
+
+clack_export_entry!(SinglePluginEntry<JamJarPlugin>);
+
+pub struct JamJarAudio {
+    session: Arc<Session>,
+}
+
+impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
+    fn activate(
+        _host: HostAudioProcessorHandle<'a>,
+        main: &MainSess,
+        _shared: &'a SharedCfg,
+        _audio_config: PluginAudioConfiguration,
+    ) -> Result<Self, PluginError> {
+        Ok(JamJarAudio { session: Arc::clone(&main.0) })
+    }
+
+    fn process(
+        &mut self,
+        _process: Process,
+        mut audio: Audio,
+        _events: Events,
+    ) -> Result<ProcessStatus, PluginError> {
+        let session = &self.session;
+
+        // ---- pass 1: sum all input channels into a mono block ----
+        let mut mono: Vec<f32> = Vec::new();
+        for mut port in &mut audio {
+            let Ok(chs) = port.channels() else { continue };
+            let Some(pairs) = chs.into_f32() else { continue };
+            for pair in pairs {
+                let inp: &[f32] = match pair {
+                    ChannelPair::InputOnly(i) => i,
+                    ChannelPair::InputOutput(i, _) => i,
+                    _ => continue,
+                };
+                if inp.is_empty() {
+                    continue;
+                }
+                if mono.is_empty() {
+                    mono = vec![0.0; inp.len()];
+                }
+                for (m, s) in mono.iter_mut().zip(inp) {
+                    *m += *s;
+                }
+            }
+        }
+        let n = mono.len();
+        if n == 0 {
+            return Ok(ProcessStatus::Continue);
+        }
+
+        // ---- capture + interval shipping ----
+        {
+            let mut st = session.inner.lock().unwrap();
+            if st.ready && !st.anchored {
+                let fpi = st.grid.frames_per_interval();
+                let now = session.hub_frame_locked(&st);
+                st.anchored = true;
+                // anchor so the NEXT multiple of fpi ends the first
+                // (possibly partial) shipped interval
+                st.consumed_in = now % fpi;
+                st.boundary_n = now / fpi;
+                st.out_next = now / fpi;
+                st.render.clear();
+                st.render_pos = 0;
+                st.cap_buf.clear();
+            }
+            if st.ready && st.anchored {
+                let fpi = st.grid.frames_per_interval();
+                st.cap_buf.extend_from_slice(&mono);
+                st.consumed_in += n as u64;
+                while st.consumed_in >= fpi {
+                    let need = fpi as usize;
+                    let have = st.cap_buf.len().min(need);
+                    let mut data: Vec<f32> = st.cap_buf.drain(..have).collect();
+                    if data.len() < need {
+                        // partial first interval: front-pad to full length
+                        data.splice(0..0, std::iter::repeat(0.0).take(need - data.len()));
+                    }
+                    st.consumed_in -= fpi;
+                    let n_abs = st.boundary_n;
+                    st.boundary_n += 1;
+                    if st.to_send.len() < 4 {
+                        st.to_send.push((n_abs, data));
+                    } else {
+                        st.dropouts += 1; // backpressure: hub too slow
+                    }
+                }
+            }
+        }
+
+        // ---- render = click + others[previous interval] ----
+        let mut out = vec![0.0f32; n];
+        {
+            let mut guard = session.inner.lock().unwrap();
+            let st = &mut *guard;
+            if st.ready && st.anchored {
+                let fpi = st.grid.frames_per_interval() as usize;
+                let no_click = session.cfg.no_click;
+                let mut i = 0usize;
+                while i < n {
+                    if st.render_pos >= st.render.len() {
+                        st.out_next += 1;
+                        let prev = st.out_next - 1;
+                        let mut r = vec![0.0f32; fpi];
+                        if let Some(src) = st.others.get(&prev) {
+                            for (d, s) in r.iter_mut().zip(src) {
+                                *d += *s;
+                            }
+                        } else if st.out_next > 1 {
+                            st.dropouts += 1;
+                        }
+                        if !no_click && st.click.len() == fpi {
+                            for (d, s) in r.iter_mut().zip(st.click.iter()) {
+                                *d += *s;
+                            }
+                        }
+                        st.render = r;
+                        st.render_pos = 0;
+                    }
+                    let take = (st.render.len() - st.render_pos).min(n - i);
+                    out[i..i + take]
+                        .copy_from_slice(&st.render[st.render_pos..st.render_pos + take]);
+                    st.render_pos += take;
+                    i += take;
+                }
+                st.consumed_out += n as u64;
+            }
+        }
+
+        // ---- pass 2: write mono output to every output channel ----
+        for mut port in &mut audio {
+            let Ok(chs) = port.channels() else { continue };
+            let Some(pairs) = chs.into_f32() else { continue };
+            for pair in pairs {
+                match pair {
+                    ChannelPair::OutputOnly(buf) => {
+                        for (o, s) in buf.iter_mut().zip(out.iter()) {
+                            *o = s.clamp(-1.0, 1.0);
+                        }
+                    }
+                    ChannelPair::InPlace(buf) => {
+                        for (o, s) in buf.iter_mut().zip(out.iter()) {
+                            *o = s.clamp(-1.0, 1.0);
+                        }
+                    }
+                    ChannelPair::InputOutput(_, o) => {
+                        for (ob, s) in o.iter_mut().zip(out.iter()) {
+                            *ob = s.clamp(-1.0, 1.0);
+                        }
+                    }
+                    ChannelPair::InputOnly(_) => {}
+                }
+            }
+        }
+
+        Ok(ProcessStatus::Continue)
+    }
+}
