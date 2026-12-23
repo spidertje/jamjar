@@ -95,8 +95,11 @@
   land on host bar lines (asserted: downbeat 1500 Hz tick 1000x
   stronger at t≈4.67+2k bar lines than off-beat after a simulated
   mid-bar seek). Tempo mismatch vs session bpm logs a warning; DAW is
-  expected to run at session bpm. Remaining P2: Windows .dll /
-  macOS .dylib rebuild, and the real-DAW listening gate.
+  expected to run at session bpm. Remaining P2: the real-DAW
+  listening gate. Windows: `tools/win_build.sh` cross-builds the full
+  workspace for x86_64-pc-windows-gnu without root (unpacks Debian
+  mingw-w64 debs + static libopus; DLL exports `clap_entry`, only
+  system DLL imports). macOS dylib rebuilt at `4ee3f0f` on the mini.
 - **P1 client done (code-side) 2026-12-23** (`9f46eea`): full streaming
   client — capture + interval-boundary shipping, render builder
   (click[M]+others[M-1], dropout counting, soft clip, first-partial
