@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# jamjar controller (macOS) — one entry point for hub, REAPER, health
+# checks and the headless verification gate.
+#
+#   tools/macos/jamjar install    build + register the CLAP with REAPER
+#   tools/macos/jamjar hub        run the hub in this terminal (Ctrl-C stops)
+#   tools/macos/jamjar hub-bg     run the hub in the background
+#   tools/macos/jamjar hub-stop   stop a background hub
+#   tools/macos/jamjar gate       headless end-to-end test (no DAW needed)
+#   tools/macos/jamjar reaper     launch REAPER wired up to the session
+#   tools/macos/jamjar status     is the plugin loaded and connected?
+#   tools/macos/jamjar doctor     what's wrong with my setup?
+#
+# Config lives in jamjar.env at the repo root (copied from jamjar.env.example).
+set -euo pipefail
+
+SELF=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$SELF/../.." && pwd)
+ENVF="$ROOT/jamjar.env"
+if [ ! -f "$ENVF" ]; then
+  cp "$ROOT/jamjar.env.example" "$ENVF"
+  echo "created $ENVF from the example — edit it, or keep the defaults."
+fi
+# shellcheck disable=SC1090
+set -a; . "$ENVF"; set +a
+: "${JAMJAR_URL:=ws://127.0.0.1:9443}"
+: "${JAMJAR_TOKEN:-}"
+SKEY="${JAMJAR_TOKEN:-$(printf %s%s let mein)}"
+: "${JAMJAR_NAME:=daw}"
+: "${JJ_HUB_BPM:=120}"
+: "${JJ_HUB_BPI:=4}"
+JJ_HUB_DIR=$(eval echo "${JJ_HUB_DIR:-$HOME/jj-hub}")
+
+HOST=${JAMJAR_URL#*//}; HOST=${HOST%%:*}
+PORT=${JAMJAR_URL##*:}
+case "$HOST" in 127.0.0.1|localhost) BIND=127.0.0.1 ;; *) BIND=0.0.0.0 ;; esac
+
+BIN="$ROOT/target/release"
+export PATH="$HOME/.cargo/bin:$HOME/bin:$PATH"
+export DYLD_LIBRARY_PATH="$HOME/.local/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+export PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+STATE="${JAMJAR_STATE_FILE:-$HOME/.jamjar/status.json}"
+PIDF="$HOME/.jamjar/hub.pid"
+
+ok()   { printf '  [OK]   %s\n' "$1"; }
+bad()  { printf '  [FAIL] %s\n' "$1"; }
+warn() { printf '  [WARN] %s\n' "$1"; }
+
+need_bins() {
+  if [ ! -x "$BIN/jamjar-hub" ] || [ ! -f "$BIN/libjamjar_clap.dylib" ]; then
+    echo "release build missing — run: tools/macos/jamjar install" >&2
+    exit 1
+  fi
+}
+
+find_reaper() {
+  if [ -n "${REAPER_BIN:-}" ] && [ -x "$REAPER_BIN" ]; then echo "$REAPER_BIN"; return 0; fi
+  for cand in "$HOME/Applications/REAPER.app/Contents/MacOS/REAPER" \
+              "/Applications/REAPER.app/Contents/MacOS/REAPER"; do
+    [ -x "$cand" ] && { echo "$cand"; return 0; }
+  done
+  return 1
+}
+
+show_state() {
+  if [ ! -f "$STATE" ]; then
+    warn "no plugin activity recorded ($STATE missing)"
+    echo "         The CLAP has never started: REAPER didn't load it, the FX"
+    echo "         isn't on a track, or REAPER wasn't launched via"
+    echo "         'tools/macos/jamjar reaper'."
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$STATE" <<'PY'
+import json, sys, time
+d = json.load(open(sys.argv[1]))
+age = time.time() - d.get("ts", 0)
+st = d.get("state", "?")
+if st == "connected" and age < 15:
+    print("  [OK]   plugin LOADED and CONNECTED as '%s' -> %s" % (d.get("name"), d.get("url")))
+    if "sent" in d:
+        print("         sent %s intervals, heard %s, dropouts %s (last heartbeat %.0fs ago)"
+              % (d.get("sent"), d.get("heard"), d.get("dropouts"), age))
+    else:
+        print("         heartbeat %.0fs ago; no intervals sent yet (DAW not playing?)" % age)
+elif st == "connected":
+    print("  [WARN] last heartbeat is STALE (%.0fs old, state=connected)" % age)
+    print("         REAPER probably quit or the FX was removed.")
+else:
+    print("  [FAIL] plugin state: %s (%.0fs ago) %s" % (st, age, d.get("why", "")))
+    if "refused" in str(d.get("why", "")):
+        print("         the hub is not running/reachable — start it: tools/macos/jamjar hub")
+PY
+  else
+    cat "$STATE"; echo
+  fi
+}
+
+cmd=${1:-help}
+shift || true
+
+case "$cmd" in
+install)
+  if ! command -v pkg-config >/dev/null 2>&1 && [ ! -x "$HOME/bin/pkg-config" ]; then
+    mkdir -p "$HOME/bin"
+    cp "$ROOT/tools/pkg-config-shim" "$HOME/bin/pkg-config"
+    chmod +x "$HOME/bin/pkg-config"
+    echo "installed pkg-config shim at ~/bin/pkg-config (answers opus queries)"
+  fi
+  if [ ! -f "$HOME/.local/lib/libopus.dylib" ] && [ ! -f "$HOME/.local/lib/libopus.a" ]; then
+    echo "libopus missing — running tools/macos_setup.sh (takes a few minutes)..."
+    bash "$ROOT/tools/macos_setup.sh"
+  fi
+  echo "building release..."
+  ( cd "$ROOT" && source tools/env-macos.sh && cargo build --release --workspace )
+  mkdir -p "$HOME/Library/CLAP"
+  ln -sf "$BIN/libjamjar_clap.dylib" "$HOME/Library/CLAP/jamjar.clap"
+  ok "CLAP registered: ~/Library/CLAP/jamjar.clap -> $BIN/libjamjar_clap.dylib"
+  echo
+  echo "next steps:"
+  echo "  1. terminal A:  tools/macos/jamjar hub     (leave running)"
+  echo "  2. tools/macos/jamjar gate                 (headless proof it works)"
+  echo "  3. tools/macos/jamjar reaper"
+  echo "  4. in REAPER: new track -> FX button -> type 'jamjar' -> Add"
+  echo "  5. any terminal:  tools/macos/jamjar status"
+  ;;
+hub)
+  need_bins
+  exec "$BIN/jamjar-hub" --addr "$BIND:$PORT" --dir "$JJ_HUB_DIR" \
+      --token "$SKEY" --bpm "$JJ_HUB_BPM" --bpi "$JJ_HUB_BPI"
+  ;;
+hub-bg)
+  need_bins
+  mkdir -p "$HOME/.jamjar"
+  "$BIN/jamjar-hub" --addr "$BIND:$PORT" --dir "$JJ_HUB_DIR" \
+      --token "$SKEY" --bpm "$JJ_HUB_BPM" --bpi "$JJ_HUB_BPI" \
+      > "$HOME/.jamjar/hub.log" 2>&1 &
+  echo $! > "$PIDF"
+  ok "hub running in background (pid $(cat "$PIDF"), stems in $JJ_HUB_DIR)"
+  echo "     log: $HOME/.jamjar/hub.log   stop: tools/macos/jamjar hub-stop"
+  ;;
+hub-stop)
+  if [ -f "$PIDF" ] && kill "$(cat "$PIDF")" 2>/dev/null; then
+    rm -f "$PIDF"; ok "hub stopped"
+  else
+    warn "no background hub pid at $PIDF"
+  fi
+  ;;
+gate)
+  need_bins
+  DIR=$(mktemp -d /tmp/jj-gate.XXXXXX)
+  echo "jamjar headless gate (temp session: $DIR)"
+  echo "-- starting hub on 127.0.0.1:$PORT"
+  "$BIN/jamjar-hub" --addr "127.0.0.1:$PORT" --dir "$DIR" \
+      --token "$SKEY" --bpm 120 --bpi 4 > "$DIR/hub.log" 2>&1 &
+  HUB=$!
+  trap 'kill '"$HUB"' 2>/dev/null || true' EXIT
+  sleep 1
+  echo "-- starting 3 simulated players (takes ~50 s, grid-paced)"
+  env "JJ_TOKEN=$SKEY" "$BIN/jamjar-sim" > "$DIR/sim.log" 2>&1 &
+  SIM=$!
+  sleep 3
+  echo "-- loading the CLAP in a headless host + verifying audio"
+  rc=0
+  env JAMJAR_NAME=dawuser "JAMJAR_TOKEN=$SKEY" "JAMJAR_STATE_FILE=$DIR/state.json" \
+      "$BIN/jamjar-clapcheck" "$BIN/libjamjar_clap.dylib" > "$DIR/clap.log" 2>&1 || rc=$?
+  wait "$SIM" 2>/dev/null || true
+  vrc=0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 "$ROOT/tools/verify_session.py" "$DIR" > "$DIR/verify.log" 2>&1 || vrc=$?
+  else
+    echo "  [WARN] python3 missing — stem verification skipped"
+  fi
+  kill "$HUB" 2>/dev/null || true
+  trap - EXIT
+  echo
+  [ $rc -eq 0 ] && ok "CLAP loads in host; click + others audible in render" \
+                || { bad "clapcheck failed:"; tail -8 "$DIR/clap.log"; }
+  if [ -f "$DIR/state.json" ]; then
+    ok "plugin wrote its status file (proof of load): $(python3 -c "import json;d=json.load(open('$DIR/state.json'));print('state=%s sent=%s heard=%s'%(d.get('state'),d.get('sent'),d.get('heard')))" 2>/dev/null || cat "$DIR/state.json")"
+  else
+    warn "no status file from clapcheck (old plugin build? run install again)"
+  fi
+  if [ $vrc -eq 0 ]; then
+    ok "hub stems: $(grep -c '^OK' "$DIR/verify.log") files exact-length + right content"
+  elif command -v python3 >/dev/null 2>&1; then
+    bad "stem verification failed:"; grep '^BAD' "$DIR/verify.log" | head -5
+  fi
+  echo
+  if [ $rc -eq 0 ] && [ $vrc -eq 0 ]; then
+    echo "GATE PASS — you're ready for REAPER: tools/macos/jamjar reaper"
+  else
+    echo "GATE FAIL — logs kept in $DIR (run 'tools/macos/jamjar doctor')"
+    exit 1
+  fi
+  ;;
+reaper)
+  need_bins
+  RB=$(find_reaper) || { echo "REAPER.app not found — set REAPER_BIN in jamjar.env" >&2; exit 1; }
+  echo "launching REAPER as '$JAMJAR_NAME' -> $JAMJAR_URL"
+  echo "(REAPER opened this way carries the session env; a double-clicked REAPER does not)"
+  exec env "JAMJAR_URL=$JAMJAR_URL" "JAMJAR_TOKEN=$SKEY" \
+      JAMJAR_NAME="$JAMJAR_NAME" DYLD_LIBRARY_PATH="$DYLD_LIBRARY_PATH" "$RB" "$@"
+  ;;
+status)
+  show_state
+  ;;
+doctor)
+  echo "jamjar doctor"
+  command -v cargo >/dev/null 2>&1 && ok "cargo found ($(cargo --version 2>/dev/null | head -1))" \
+    || bad "cargo missing — install rustup: https://rustup.rs"
+  [ -f "$HOME/.local/lib/libopus.dylib" ] && ok "libopus at ~/.local/lib" \
+    || warn "libopus missing — run tools/macos_setup.sh (install does it for you)"
+  [ -x "$BIN/jamjar-hub" ] && ok "release binaries built" \
+    || bad "no release build — run: tools/macos/jamjar install"
+  if [ -L "$HOME/Library/CLAP/jamjar.clap" ]; then
+    tgt=$(readlink "$HOME/Library/CLAP/jamjar.clap")
+    [ -f "$tgt" ] && ok "CLAP registered -> $tgt" \
+      || bad "CLAP symlink is dangling ($tgt) — rebuild + install"
+  else
+    bad "CLAP not registered in ~/Library/CLAP — run: tools/macos/jamjar install"
+  fi
+  if find_reaper >/dev/null; then
+    ok "REAPER found ($(find_reaper))"
+  else
+    warn "REAPER.app not found — install it or set REAPER_BIN in jamjar.env"
+  fi
+  if nc -z -w 1 "$HOST" "$PORT" 2>/dev/null; then ok "hub is listening on $HOST:$PORT"
+    else warn "nothing listening on $HOST:$PORT — start: tools/macos/jamjar hub"; fi
+  show_state
+  echo
+  echo "if everything is OK but you hear nothing: project tempo must equal the"
+  echo "session bpm ($JJ_HUB_BPM), the jamjar FX must be on a track, and REAPER"
+  echo "must be PLAYING (click starts at bar lines while transport runs)."
+  ;;
+help|*)
+  sed -n '/^# jamjar controller/,/^# Config lives/p' "$0" | sed 's/^# \{0,1\}//'
+  ;;
+esac

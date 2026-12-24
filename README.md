@@ -7,35 +7,91 @@ loop jamming (NINJAM lineage): you play interval N while hearing
 everyone's interval N−1 over a shared click grid. Latency stops mattering —
 the bar is the buffer — and stems are aligned **by construction**.
 
-Status: P1 — hub + standalone client working. MIT.
+Status: P2 — hub + standalone client + CLAP plugin for REAPER. MIT.
 
-## Quick start
+## REAPER on macOS (the easy lane)
+
+One command walks you through everything:
+
+```sh
+git clone https://github.com/spidertje/jamjar.git
+cd jamjar
+tools/macos/jamjar install   # builds (incl. libopus, no Homebrew) and
+                             # registers ~/Library/CLAP/jamjar.clap
+```
+
+Session settings (URL, key, your name, hub folder, bpm) live in
+`jamjar.env` — one file, sane defaults, edit or leave.
+
+```sh
+tools/macos/jamjar hub       # terminal A: the hub (Ctrl-C stops)
+tools/macos/jamjar gate      # headless proof the whole stack works
+tools/macos/jamjar reaper    # launches REAPER wired to the session
+```
+
+Then in REAPER:
+
+1. Insert a track, click the **FX** button, type `jamjar`, **Add**.
+   (No jamjar entry in the list? Run `tools/macos/jamjar doctor`.)
+2. Set project tempo to the session bpm (default 120).
+3. Press play. The click starts on bar lines; everyone else's audio
+   arrives one interval behind the grid — that delay is by design.
+
+**Is the plugin actually loaded and connected?** The plugin writes a
+heartbeat the moment REAPER loads it:
+
+```sh
+tools/macos/jamjar status
+# [OK] plugin LOADED and CONNECTED as 'daw' -> ws://127.0.0.1:9443
+#      sent 42 intervals, heard 39, dropouts 0 (last heartbeat 2s ago)
+```
+
+`status` distinguishes "REAPER never loaded it" from "loaded, but the
+hub isn't running" from "playing fine, then REAPER quit". `doctor`
+checks every other step (toolchain, libopus, CLAP registration, hub
+port) with a fix hint per line.
+
+### The pre-P3 listening gate
+
+Before judging the whole project, verify these five things in REAPER —
+all must hold:
+
+- [ ] `jamjar gate` ends with `GATE PASS` (proves hub, sync, codec,
+      plugin and recording work headlessly, no DAW involved)
+- [ ] `jamjar status` shows `CONNECTED` with `sent`/`heard` climbing
+- [ ] click only starts when the transport is playing, and starts on a
+      bar line
+- [ ] your own input is **not** echoed back to you (you hear everyone
+      but yourself, live)
+- [ ] after ~1 minute, the hub's session dir has `interval_*.wav` per
+      player (default `~/jj-hub/`), exact-length and grid-aligned
+
+## Standalone client (Linux/Windows/macOS, no DAW)
 
 ```sh
 cargo build --release
 ```
 
-**Linux only (dev container):** `source tools/env.sh` first (local
+**Linux (dev container):** `source tools/env.sh` first (local
 libopus/alsa in `~/.local`; build with `bash tools/build_local_deps.sh`).
-Windows/macOS need libopus available to pkg-config (see below).
-Windows: `vcpkg install opus` then `set PKG_CONFIG_DIR` per vcpkg output,
+Windows: `vcpkg install opus` then set `PKG_CONFIG_DIR` per vcpkg output,
 or use WSL/Linux for the first test.
 
 **1. Hub** (any box, needs an open port):
 
 ```sh
 ./target/release/jamjar-hub --addr 0.0.0.0:9443 --dir session1 \
-    --token *** --bpm 120 --bpi 8
+    --bpm 120 --bpi 8 --token "your-session-key"
     # (or set JAMJAR_TOKEN in the environment instead of --token;
     #  without either, the built-in demo key is used and the hub says so)
 ```
 
-**2. Each player:**
+**2. Each player:** set the session key in the environment
+(`JJ_TOKEN` or `JAMJAR_TOKEN`), then:
 
 ```sh
-JJ_TOKEN=*** ./target/release/jamjar-client --name alice \
-    --url ws://HUB-IP:9443
-    # optional: --in "Focusrite" --out "HD681"   (substring match)
+./target/release/jamjar-client --name alice --url ws://HUB-IP:9443
+# optional: --in "Focusrite" --out "HD681"   (substring match)
 ```
 
 You hear click + everyone else's previous interval. Stems land in
@@ -45,7 +101,7 @@ player or hand to a DAW — `session.json` carries bpm/bpi/t0.
 **Requirements per player:** wired internet, 48 kHz-capable device,
 closed-back headphones, **never Bluetooth**.
 
-## macOS setup
+## macOS dev setup (what `install` runs under the hood)
 
 No Homebrew required:
 
@@ -62,9 +118,23 @@ then `source tools/env-macos.sh` before cargo commands.
   stems, click (pure, unit-tested)
 - `crates/hub` — WebSocket relay + recorder
 - `crates/client` — standalone app (cpal)
+- `crates/plugin` — CLAP plugin (REAPER); writes `~/.jamjar/status.json`
 - `crates/sim` — headless 3-player integration demo
+- `tools/macos/jamjar` — install / hub / gate / reaper / status / doctor
 - `tools/verify_session.py` — session bundle checker (frames + content)
 - `PLAN.md` — full phase plan
+
+## Plugin status file
+
+The CLAP plugin keeps `~/.jamjar/status.json` (override:
+`JAMJAR_STATE_FILE`) updated from its network thread:
+
+- `connected` — joined the hub; refreshed every 5 s with
+  `sent/heard/dropouts` counters (a fresh `ts` proves REAPER is
+  running it right now)
+- `disconnected` — with the reason (e.g. hub refused), retrying in
+  the background
+- `stopped` — the plugin instance went away (REAPER quit / FX removed)
 
 ## Security notes
 
