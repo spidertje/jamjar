@@ -172,6 +172,7 @@ gate)
     echo "  [WARN] python3 missing — stem verification skipped"
   fi
   kill "$HUB" 2>/dev/null || true
+  wait "$HUB" 2>/dev/null || true
   trap - EXIT
   echo
   [ $rc -eq 0 ] && ok "CLAP loads in host; click + others audible in render" \
