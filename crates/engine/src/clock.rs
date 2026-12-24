@@ -50,7 +50,11 @@ mod tests {
     use super::*;
 
     fn g() -> Grid {
-        Grid { bpm: 120.0, bpi: 16, sample_rate: 48000 }
+        Grid {
+            bpm: 120.0,
+            bpi: 16,
+            sample_rate: 48000,
+        }
     }
 
     #[test]
@@ -60,8 +64,12 @@ mod tests {
 
     #[test]
     fn anchor_to_host_lands_on_bar_line() {
-        let grid = Grid { bpm: 120.0, bpi: 4, sample_rate: 48000 }; // fpi 96000
-        // song at beat 1.5 -> next bar (beat 4) is 2.5 beats = 60000 frames away
+        let grid = Grid {
+            bpm: 120.0,
+            bpi: 4,
+            sample_rate: 48000,
+        }; // fpi 96000
+           // song at beat 1.5 -> next bar (beat 4) is 2.5 beats = 60000 frames away
         let (wait, boundary) = grid.anchor_to_host(1000, 1.5);
         assert_eq!(wait, 60_000);
         assert_eq!(boundary, (1000 + 60_000) / 96_000);
@@ -91,7 +99,11 @@ mod tests {
 
     #[test]
     fn odd_bpm_rounds_to_nearest_frame() {
-        let grid = Grid { bpm: 137.0, bpi: 8, sample_rate: 48000 };
+        let grid = Grid {
+            bpm: 137.0,
+            bpi: 8,
+            sample_rate: 48000,
+        };
         let expected = (60.0f64 / 137.0 * 8.0 * 48000.0).round() as u64;
         assert_eq!(grid.frames_per_interval(), expected);
     }

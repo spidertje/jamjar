@@ -44,7 +44,9 @@ impl StemWriter {
             fpi,
             "stem must be exactly one interval long (grid alignment)"
         );
-        let path = pdir.join(format!("interval_{:05}.wav", n));
+        // 9-digit zero pad: merge_player sorts lexicographically and must
+        // stay correct past 99_999 intervals
+        let path = pdir.join(format!("interval_{n:09}.wav"));
         let mut w = hound::WavWriter::create(&path, self.spec()).map_err(eio)?;
         for s in samples {
             w.write_sample(*s).map_err(eio)?;
@@ -80,7 +82,11 @@ mod tests {
 
     #[test]
     fn write_and_merge_roundtrip() {
-        let grid = Grid { bpm: 120.0, bpi: 4, sample_rate: 48000 }; // 1 s intervals
+        let grid = Grid {
+            bpm: 120.0,
+            bpi: 4,
+            sample_rate: 48000,
+        }; // 1 s intervals
         let tmp = std::env::temp_dir().join(format!("jjtest-{}", std::process::id()));
         let sw = StemWriter::new(&tmp).unwrap();
         for n in 0..3 {

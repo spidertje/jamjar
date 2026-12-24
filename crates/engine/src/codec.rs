@@ -15,12 +15,17 @@ pub type CodecError = String;
 
 impl Codec {
     pub fn new() -> Result<Self, CodecError> {
-        let mut enc =
-            opus::Encoder::new(crate::proto::SR, opus::Channels::Mono, opus::Application::Audio)
-                .map_err(|e| e.to_string())?;
-        enc.set_bitrate(opus::Bitrate::Bits(BITRATE)).map_err(|e| e.to_string())?;
+        let mut enc = opus::Encoder::new(
+            crate::proto::SR,
+            opus::Channels::Mono,
+            opus::Application::Audio,
+        )
+        .map_err(|e| e.to_string())?;
+        enc.set_bitrate(opus::Bitrate::Bits(BITRATE))
+            .map_err(|e| e.to_string())?;
         enc.set_vbr(true).map_err(|e| e.to_string())?;
-        enc.set_signal(opus::Signal::Music).map_err(|e| e.to_string())?;
+        enc.set_signal(opus::Signal::Music)
+            .map_err(|e| e.to_string())?;
         let dec = opus::Decoder::new(crate::proto::SR, opus::Channels::Mono)
             .map_err(|e| e.to_string())?;
         Ok(Self { enc, dec })
@@ -39,7 +44,10 @@ impl Codec {
                 padded.resize(FRAME_SAMPLES, 0.0);
                 std::borrow::Cow::Owned(padded)
             };
-            let n = self.enc.encode_float(&data, &mut buf).map_err(|e| e.to_string())?;
+            let n = self
+                .enc
+                .encode_float(&data, &mut buf)
+                .map_err(|e| e.to_string())?;
             out.extend_from_slice(&(n as u32).to_le_bytes());
             out.extend_from_slice(&buf[..n]);
         }
@@ -105,7 +113,10 @@ mod tests {
         let mut codec = Codec::new().unwrap();
         let pcm = sine(440.0, 96_000); // 2 s
         let blob = codec.encode_interval(&pcm).unwrap();
-        assert!(blob.len() * 4 < pcm.len() * 4 / 2, "opus should compress 2s music below half");
+        assert!(
+            blob.len() * 4 < pcm.len() * 4 / 2,
+            "opus should compress 2s music below half"
+        );
         let back = codec.decode_interval(&blob, 96_000).unwrap();
         assert_eq!(back.len(), 96_000);
         // Opus has codec delay (~25 ms) so compare spectral magnitude,

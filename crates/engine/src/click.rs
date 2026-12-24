@@ -15,8 +15,10 @@ pub fn render_click(grid: &Grid) -> Vec<f32> {
             let idx = start + i;
             if idx < fpi {
                 let env = (1.0 - i as f32 / len as f32).max(0.0);
-                out[idx] += 0.5 * env * (2.0 * std::f32::consts::PI * freq * i as f32
-                    / grid.sample_rate as f32).sin();
+                out[idx] += 0.5
+                    * env
+                    * (2.0 * std::f32::consts::PI * freq * i as f32 / grid.sample_rate as f32)
+                        .sin();
             }
         }
     }
@@ -29,7 +31,11 @@ mod tests {
 
     #[test]
     fn click_is_exactly_one_interval_and_has_energy() {
-        let grid = Grid { bpm: 120.0, bpi: 16, sample_rate: 48000 };
+        let grid = Grid {
+            bpm: 120.0,
+            bpi: 16,
+            sample_rate: 48000,
+        };
         let c = render_click(&grid);
         assert_eq!(c.len(), grid.frames_per_interval() as usize);
         let energy: f32 = c.iter().map(|s| s * s).sum();

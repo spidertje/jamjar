@@ -4,10 +4,13 @@
 //!   (down only: [name_len u16][name utf8])
 //!   [payload_len u32][opus blob]
 
-pub const MAGIC: [u8; 2] = [b'J', b'J'];
+pub const MAGIC: [u8; 2] = *b"JJ";
 pub const VER: u8 = 2;
 pub const KIND_UP: u8 = 1;
 pub const KIND_DOWN: u8 = 2;
+/// Hard protocol cap for an interval payload (a 8 s interval at 96 kbps
+/// Opus is ~100 KB; 4 MiB is wildly generous and bounds parse-time copies).
+pub const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 
 pub struct IntervalFrame<'a> {
     pub kind: u8,
@@ -27,7 +30,7 @@ pub fn build_up(n: u64, payload: &[u8]) -> Vec<u8> {
     v
 }
 
-pub fn build_down<'a>(n: u64, player: &'a str, payload: &[u8]) -> Vec<u8> {
+pub fn build_down(n: u64, player: &str, payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(17 + player.len() + payload.len());
     v.extend_from_slice(&MAGIC);
     v.push(VER);
@@ -45,6 +48,9 @@ pub fn parse(frame: &[u8]) -> Result<IntervalFrame<'_>, &'static str> {
         return Err("bad magic/version");
     }
     let kind = frame[3];
+    if kind != KIND_UP && kind != KIND_DOWN {
+        return Err("unknown kind");
+    }
     let n = u64::from_le_bytes(frame[4..12].try_into().unwrap());
     let mut off = 12usize;
     let mut player = None;
@@ -60,6 +66,9 @@ pub fn parse(frame: &[u8]) -> Result<IntervalFrame<'_>, &'static str> {
         return Err("truncated payload len");
     }
     let dlen = u32::from_le_bytes(frame[off..off + 4].try_into().unwrap()) as usize;
+    if dlen > MAX_PAYLOAD {
+        return Err("payload too large");
+    }
     if frame.len() < off + 4 + dlen {
         return Err("truncated payload");
     }
@@ -98,6 +107,20 @@ mod tests {
     #[test]
     fn garbage_rejected() {
         assert!(parse(&[0, 0, 0]).is_err());
-        assert!(parse(&b"JJ\x02\x02garbage".to_vec()).is_err());
+        assert!(parse(b"JJ\x02\x02garbage").is_err());
+    }
+
+    #[test]
+    fn unknown_kind_rejected() {
+        let mut f = build_up(1, &[9; 8]);
+        f[3] = 7;
+        assert!(matches!(parse(&f), Err(e) if e == "unknown kind"));
+    }
+
+    #[test]
+    fn oversized_payload_len_rejected() {
+        let mut f = build_up(1, &[9; 8]);
+        f[12..16].copy_from_slice(&(MAX_PAYLOAD as u32 + 1).to_le_bytes());
+        assert!(matches!(parse(&f), Err(e) if e == "payload too large"));
     }
 }

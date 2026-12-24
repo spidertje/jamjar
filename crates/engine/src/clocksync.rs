@@ -26,9 +26,10 @@ pub struct Sync {
 }
 
 pub fn estimate(samples: &[Sample]) -> Option<Sync> {
-    let best = samples.iter().filter(|s| s.delay() >= 0.0).min_by(|a, b| {
-        a.delay().partial_cmp(&b.delay()).unwrap()
-    })?;
+    let best = samples
+        .iter()
+        .filter(|s| s.delay() >= 0.0)
+        .min_by(|a, b| a.delay().partial_cmp(&b.delay()).unwrap())?;
     Some(Sync {
         offset: best.offset(),
         delay: best.delay(),
@@ -42,7 +43,12 @@ mod tests {
     #[test]
     fn exact_offset_with_symmetric_delay() {
         // hub clock = local + 5.05, one-way network 0.1, server dwell 0.1
-        let s = Sample { t0: 100.0, t1: 105.1, t2: 105.2, t3: 100.2 };
+        let s = Sample {
+            t0: 100.0,
+            t1: 105.1,
+            t2: 105.2,
+            t3: 100.2,
+        };
         let est = estimate(&[s]).unwrap();
         assert!((est.offset - 5.05).abs() < 1e-9);
         assert!((est.delay - 0.1).abs() < 1e-9);
@@ -50,8 +56,18 @@ mod tests {
 
     #[test]
     fn picks_lowest_delay_sample() {
-        let noisy = Sample { t0: 0.0, t1: 5.9, t2: 6.1, t3: 0.5 }; // delay 0.3
-        let clean = Sample { t0: 10.0, t1: 15.05, t2: 15.15, t3: 10.1 }; // delay 0.0, offset 5.05
+        let noisy = Sample {
+            t0: 0.0,
+            t1: 5.9,
+            t2: 6.1,
+            t3: 0.5,
+        }; // delay 0.3
+        let clean = Sample {
+            t0: 10.0,
+            t1: 15.05,
+            t2: 15.15,
+            t3: 10.1,
+        }; // delay 0.0, offset 5.05
         let est = estimate(&[noisy, clean]).unwrap();
         assert!((est.offset - 5.05).abs() < 1e-9);
     }
