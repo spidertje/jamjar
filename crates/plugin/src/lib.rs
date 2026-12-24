@@ -14,23 +14,23 @@
 //! v0 keeps the hub tempo authoritative (match your DAW tempo to the
 //! session bpm); host-tempo re-anchoring is the next P2 step. Audio
 //! assumes a realtime host (live playback), not offline bounce renders.
-use clack_plugin::prelude::*;
 use clack_extensions::params::{
-    ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter,
-    PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
+    ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, PluginAudioProcessorParams,
+    PluginMainThreadParams, PluginParams,
 };
 use clack_plugin::events::event_types::{ParamValueEvent, TransportEvent, TransportFlags};
+use clack_plugin::prelude::*;
 use jamjar_engine::{
+    click::render_click,
     clock::Grid,
     clocksync::{estimate, Sample},
-    click::render_click,
     codec::Codec,
     frame,
-    proto::Msg,
+    proto::{valid_grid, Msg},
 };
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::{connect, stream::MaybeTlsStream, Error as WsError, Message as WsMsg};
@@ -98,7 +98,12 @@ impl PluginMainThreadParams for MainSess {
         let flags = ParamInfoFlags::IS_AUTOMATABLE;
         let (id, name, module, def): (ClapId, &[u8], &[u8], f64) = match param_index {
             0 => (ClapId::new(PID_CLICK_LEVEL), b"Click Level", b"jamjar", 1.0),
-            1 => (ClapId::new(PID_OTHERS_LEVEL), b"Others Level", b"jamjar", 1.0),
+            1 => (
+                ClapId::new(PID_OTHERS_LEVEL),
+                b"Others Level",
+                b"jamjar",
+                1.0,
+            ),
             _ => return,
         };
         info.set(&ParamInfo {
@@ -130,7 +135,11 @@ impl PluginMainThreadParams for MainSess {
     fn text_to_value(&self, param_id: ClapId, text: &CStr) -> Option<f64> {
         let s = text.to_str().ok()?.trim().trim_end_matches('%');
         let v: f64 = s.parse().ok()?;
-        let v = if s.ends_with('%') || v > 1.0 { v / 100.0 } else { v };
+        let v = if s.ends_with('%') || v > 1.0 {
+            v / 100.0
+        } else {
+            v
+        };
         if self.0.level(param_id.get()).is_some() {
             Some(v.clamp(0.0, 1.0))
         } else {
@@ -159,13 +168,18 @@ impl Config {
 }
 
 fn unix_secs() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
 }
 
 /// State shared between the audio thread and the net thread.
 pub struct Session {
     cfg: Arc<Config>,
     inner: Mutex<Inner>,
+    // net-thread lifecycle: set when the plugin instance goes away
+    shutdown: AtomicBool,
     // CLAP parameter values as f64 bit patterns (audio<->main thread safe)
     click_level: AtomicU64,
     others_level: AtomicU64,
@@ -205,18 +219,26 @@ impl Session {
         for ev in input.iter() {
             if let Some(t) = ev.as_event::<TransportEvent>() {
                 let playing = t.flags.contains(TransportFlags::IS_PLAYING);
-                let bar = t.bar_start.to_float();
-                let bar_jump = st.host_seen && (bar - st.host_bar).abs() > 2.0;
                 let play_edge = playing && !st.host_was_playing;
-                st.host_beats = t.song_pos_beats.to_float();
-                st.host_bar = bar;
-                st.host_tempo = t.tempo;
+                let mut bar_jump = false;
+                // only trust beat fields when the host actually provides them
+                if t.flags.contains(TransportFlags::HAS_BEATS_TIMELINE) {
+                    let bar = t.bar_start.to_float();
+                    bar_jump = st.host_seen && (bar - st.host_bar).abs() > 2.0;
+                    st.host_beats = t.song_pos_beats.to_float();
+                    st.host_bar = bar;
+                }
+                let has_tempo = t.flags.contains(TransportFlags::HAS_TEMPO);
+                if has_tempo {
+                    st.host_tempo = t.tempo;
+                }
                 st.host_playing = playing;
                 st.host_seen = true;
                 if st.anchored && (bar_jump || play_edge) {
                     st.anchored = false; // re-anchor at the next block
                 }
                 if st.ready
+                    && has_tempo
                     && (st.host_tempo - st.grid.bpm).abs() > 0.5
                     && st.consumed_out > st.host_warn_frame
                 {
@@ -233,12 +255,15 @@ impl Session {
 }
 
 struct Inner {
-    ready: bool,      // welcome + clock sync done
-    anchored: bool,   // audio counters tied to the grid
+    ready: bool,    // welcome + clock sync done
+    anchored: bool, // audio counters tied to the grid
     grid: Grid,
     click: Vec<f32>,
     t0_ms: f64,
-    offset: f64, // hub clock = local + offset
+    // grid clock: (monotonic instant, hub seconds at that instant) — set at
+    // sync and re-anchored by small pong corrections, never re-read from the
+    // wall clock per block (NTP steps must not jump the grid)
+    clock: (Instant, f64),
     // capture side (counters in samples since anchor)
     consumed_in: u64,
     boundary_n: u64, // grid interval ending at the next capture boundary
@@ -271,14 +296,19 @@ impl Session {
         Session {
             click_level: AtomicU64::new(1.0f64.to_bits()),
             others_level: AtomicU64::new(1.0f64.to_bits()),
+            shutdown: AtomicBool::new(false),
             cfg,
             inner: Mutex::new(Inner {
                 ready: false,
                 anchored: false,
-                grid: Grid { bpm: 120.0, bpi: 4, sample_rate: 48000 },
+                grid: Grid {
+                    bpm: 120.0,
+                    bpi: 4,
+                    sample_rate: 48000,
+                },
                 click: Vec::new(),
                 t0_ms: 0.0,
-                offset: 0.0,
+                clock: (Instant::now(), 0.0),
                 consumed_in: 0,
                 boundary_n: 0,
                 cap_buf: Vec::new(),
@@ -305,14 +335,22 @@ impl Session {
     }
 
     fn hub_frame_locked(&self, st: &Inner) -> u64 {
-        (((unix_secs() + st.offset) * 1000.0 - st.t0_ms).max(0.0) * FRAMES_PER_MS) as u64
+        // monotonic grid clock: hub seconds = anchor + elapsed since anchor
+        let hub_secs = st.clock.1 + st.clock.0.elapsed().as_secs_f64();
+        ((hub_secs * 1000.0 - st.t0_ms).max(0.0) * FRAMES_PER_MS) as u64
     }
 }
 
 fn net_loop(session: Arc<Session>) {
     let mut backoff = 1u64;
     loop {
+        if session.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
         if let Err(e) = run_session(&session) {
+            if session.shutdown.load(Ordering::Relaxed) {
+                return;
+            }
             eprintln!("[jamjar-clap] session closed: {e}");
             {
                 let mut st = session.inner.lock().unwrap();
@@ -329,22 +367,28 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
     let cfg = &session.cfg;
     let (mut ws, _) = connect(&cfg.url).map_err(|e| e.to_string())?;
     if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-        s.set_read_timeout(Some(Duration::from_millis(60))).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_millis(60)))
+            .map_err(|e| e.to_string())?;
     }
-    ws.send(WsMsg::text(serde_json::to_string(&Msg::Join {
-        room: "session".into(),
-        name: cfg.name.clone(),
-        token: cfg.token.clone(),
-    })
-    .map_err(|e| e.to_string())?))
-        .map_err(|e| e.to_string())?;
+    ws.send(WsMsg::text(
+        serde_json::to_string(&Msg::Join {
+            room: "session".into(),
+            name: cfg.name.clone(),
+            token: cfg.token.clone(),
+        })
+        .map_err(|e| e.to_string())?,
+    ))
+    .map_err(|e| e.to_string())?;
 
     let (bpm, bpi, t0_ms) = loop {
         match ws.read().map_err(|e| e.to_string())? {
             WsMsg::Text(t) => match serde_json::from_str::<Msg>(t.as_str()) {
-                Ok(Msg::Welcome { bpm, bpi, t0_millis, .. }) => {
-                    break (bpm, bpi, t0_millis as f64)
-                }
+                Ok(Msg::Welcome {
+                    bpm,
+                    bpi,
+                    t0_millis,
+                    ..
+                }) => break (bpm, bpi, t0_millis as f64),
                 Ok(Msg::Error { why }) => return Err(why),
                 _ => {}
             },
@@ -352,34 +396,48 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
             _ => {}
         }
     };
+    // never let a bad hub drive divide-by-zero or nonsense frame math
+    if !valid_grid(bpm, bpi) {
+        return Err(format!("hub sent invalid grid: bpm={bpm} bpi={bpi}"));
+    }
 
     let mut samples = Vec::new();
     for _ in 0..4 {
         let t0 = unix_secs();
-        ws.send(WsMsg::text(serde_json::to_string(&Msg::Ping { t0 }).unwrap()))
-            .map_err(|e| e.to_string())?;
+        ws.send(WsMsg::text(
+            serde_json::to_string(&Msg::Ping { t0 }).unwrap(),
+        ))
+        .map_err(|e| e.to_string())?;
         loop {
-            match ws.read().map_err(|e| e.to_string())? {
-                WsMsg::Text(t) => {
-                    if let Ok(Msg::Pong { t0: a, t1, t2 }) = serde_json::from_str(t.as_str()) {
-                        samples.push(Sample { t0: a, t1, t2, t3: unix_secs() });
-                        break;
-                    }
+            if let WsMsg::Text(t) = ws.read().map_err(|e| e.to_string())? {
+                if let Ok(Msg::Pong { t0: a, t1, t2 }) = serde_json::from_str(t.as_str()) {
+                    samples.push(Sample {
+                        t0: a,
+                        t1,
+                        t2,
+                        t3: unix_secs(),
+                    });
+                    break;
                 }
-                _ => {}
             }
         }
         std::thread::sleep(Duration::from_millis(40));
     }
     let sync = estimate(&samples).ok_or("no pong samples")?;
 
-    let grid = Grid { bpm, bpi, sample_rate: 48000 };
+    let grid = Grid {
+        bpm,
+        bpi,
+        sample_rate: 48000,
+    };
     {
         let mut st = session.inner.lock().unwrap();
         st.grid = grid;
         st.click = render_click(&grid);
         st.t0_ms = t0_ms;
-        st.offset = sync.offset;
+        // anchor the monotonic grid clock (wall clock is read exactly here,
+        // never per-block)
+        st.clock = (Instant::now(), unix_secs() + sync.offset);
         st.ready = true;
     }
     eprintln!(
@@ -394,7 +452,11 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
 
     let mut codec = Codec::new()?;
     let mut last_ping = Instant::now();
+    let dbg = std::env::var("JJ_DEBUG").is_ok();
     loop {
+        if session.shutdown.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         // drain upload queue -> encode -> send
         loop {
             let item = {
@@ -407,19 +469,22 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
             };
             let Some((n, pcm)) = item else { break };
             let blob = codec.encode_interval(&pcm)?;
-            ws.send(WsMsg::binary(frame::build_up(n, &blob))).map_err(|e| e.to_string())?;
+            ws.send(WsMsg::binary(frame::build_up(n, &blob)))
+                .map_err(|e| e.to_string())?;
             session.inner.lock().unwrap().sent += 1;
         }
         if last_ping.elapsed() > Duration::from_secs(5) {
             last_ping = Instant::now();
             let t0 = unix_secs();
-            ws.send(WsMsg::text(serde_json::to_string(&Msg::Ping { t0 }).unwrap()))
-                .map_err(|e| e.to_string())?;
+            ws.send(WsMsg::text(
+                serde_json::to_string(&Msg::Ping { t0 }).unwrap(),
+            ))
+            .map_err(|e| e.to_string())?;
         }
         match ws.read() {
             Ok(WsMsg::Binary(b)) => {
                 let f = frame::parse(&b).map_err(|e| e.to_string())?;
-                if f.kind == frame::KIND_DOWN && f.player.as_deref() != Some(cfg.name.as_str()) {
+                if f.kind == frame::KIND_DOWN && f.player != Some(cfg.name.as_str()) {
                     let fpi = grid.frames_per_interval() as usize;
                     if let Ok(pcm) = codec.decode_interval(&f.payload, fpi) {
                         let mut st = session.inner.lock().unwrap();
@@ -430,7 +495,7 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
                             }
                         }
                         st.heard += 1;
-                        if std::env::var("JJ_DEBUG").is_ok() {
+                        if dbg {
                             eprintln!("[jamjar-clap] down n={} from={:?}", f.n, f.player);
                         }
                     }
@@ -438,11 +503,18 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
             }
             Ok(WsMsg::Text(t)) => {
                 if let Ok(Msg::Pong { t0, t1, t2 }) = serde_json::from_str(t.as_str()) {
-                    let s = Sample { t0, t1, t2, t3: unix_secs() };
-                    // only accept low-jitter updates (small drift tweaks)
+                    let s = Sample {
+                        t0,
+                        t1,
+                        t2,
+                        t3: unix_secs(),
+                    };
+                    // only accept low-jitter updates (small drift tweaks):
+                    // re-anchor the monotonic clock, never step it per block
                     if s.delay() < 0.02 {
-                        session.inner.lock().unwrap().offset =
-                            ((s.t1 - s.t0) + (s.t2 - s.t3)) / 2.0;
+                        let offset = ((s.t1 - s.t0) + (s.t2 - s.t3)) / 2.0;
+                        let mut st = session.inner.lock().unwrap();
+                        st.clock = (Instant::now(), unix_secs() + offset);
                     }
                 }
             }
@@ -460,7 +532,12 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
             let st = session.inner.lock().unwrap();
             st.boundary_n.saturating_sub(8)
         };
-        session.inner.lock().unwrap().others.retain(|n, _| *n >= keep);
+        session
+            .inner
+            .lock()
+            .unwrap()
+            .others
+            .retain(|n, _| *n >= keep);
     }
 }
 
@@ -468,6 +545,22 @@ clack_export_entry!(SinglePluginEntry<JamJarPlugin>);
 
 pub struct JamJarAudio {
     session: Arc<Session>,
+    // JJ_DEBUG cached at activate: env::var allocates and is not audio-safe
+    debug: bool,
+}
+
+/// Plugin instance going away: stop the net thread so the hub connection
+/// does not outlive the plugin (and never reconnect afterwards).
+impl Drop for JamJarAudio {
+    fn drop(&mut self) {
+        self.session.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for MainSess {
+    fn drop(&mut self) {
+        self.0.shutdown.store(true, Ordering::Relaxed);
+    }
 }
 
 impl PluginAudioProcessorParams for JamJarAudio {
@@ -487,7 +580,10 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
         _shared: &'a SharedCfg,
         _audio_config: PluginAudioConfiguration,
     ) -> Result<Self, PluginError> {
-        Ok(JamJarAudio { session: Arc::clone(&main.0) })
+        Ok(JamJarAudio {
+            session: Arc::clone(&main.0),
+            debug: std::env::var("JJ_DEBUG").is_ok(),
+        })
     }
 
     fn process(
@@ -507,7 +603,9 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
         let mut mono: Vec<f32> = Vec::new();
         for mut port in &mut audio {
             let Ok(chs) = port.channels() else { continue };
-            let Some(pairs) = chs.into_f32() else { continue };
+            let Some(pairs) = chs.into_f32() else {
+                continue;
+            };
             for pair in pairs {
                 let inp: &[f32] = match pair {
                     ChannelPair::InputOnly(i) => i,
@@ -567,7 +665,7 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
                     let mut data: Vec<f32> = st.cap_buf.drain(..have).collect();
                     if data.len() < need {
                         // partial first interval: front-pad to full length
-                        data.splice(0..0, std::iter::repeat(0.0).take(need - data.len()));
+                        data.splice(0..0, std::iter::repeat_n(0.0, need - data.len()));
                     }
                     st.consumed_in -= fpi;
                     let n_abs = st.boundary_n;
@@ -611,22 +709,24 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
                         } else {
                             prev.saturating_sub(1)
                         };
-                        if std::env::var("JJ_DEBUG").is_ok() {
+                        if self.debug {
                             eprintln!(
                                 "[jamjar-clap] rebuild prev={prev} use={use_n} others?={} others_gain={others_gain} click_gain={click_gain}",
                                 st.others.contains_key(&use_n)
                             );
                         }
-                        if use_n != prev {
-                            st.dropouts += 1;
-                        }
+                        let mut got = false;
                         if let Some(src) = st.others.get(&use_n) {
                             if others_gain > 0.0 {
                                 for (d, s) in r.iter_mut().zip(src) {
                                     *d += *s * others_gain;
                                 }
                             }
-                        } else if st.out_next > 1 {
+                            got = true;
+                        }
+                        // exactly one dropout per degraded render (fell back
+                        // to an older interval, or rendered nothing)
+                        if (use_n != prev || !got) && st.out_next > 1 {
                             st.dropouts += 1;
                         }
                         if !no_click && click_gain > 0.0 && st.click.len() == fpi {
@@ -656,7 +756,9 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
         // ---- pass 2: write mono output to every output channel ----
         for mut port in &mut audio {
             let Ok(chs) = port.channels() else { continue };
-            let Some(pairs) = chs.into_f32() else { continue };
+            let Some(pairs) = chs.into_f32() else {
+                continue;
+            };
             for pair in pairs {
                 match pair {
                     ChannelPair::OutputOnly(buf) => {

@@ -13,17 +13,17 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 use futures_util::{SinkExt, StreamExt};
 use jamjar_engine::{
-    clocksync::{estimate, Sample as PingSample},
     click::render_click,
+    clocksync::{estimate, Sample as PingSample},
     codec::Codec,
     frame,
-    proto::Msg,
+    proto::{valid_grid, Msg},
     Grid,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 
 struct Args {
@@ -57,7 +57,11 @@ fn parse_args() -> Args {
 }
 
 fn unix_secs() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as f64 / 1e6
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as f64
+        / 1e6
 }
 
 /// Session audio state, shared between the two cpal threads and the
@@ -70,7 +74,7 @@ struct AudioState {
     // capture side
     in_anchor: u64, // global grid frame at first input sample
     in_counter: u64,
-    cap_n: u64,     // interval index the current buffer belongs to
+    cap_n: u64, // interval index the current buffer belongs to
     cap_buf: Vec<f32>,
     sent: u64,
 
@@ -163,6 +167,8 @@ impl AudioState {
         } else {
             self.dropouts += 1;
         }
+        // drop late arrivals we will never play (bounded memory)
+        self.received.retain(|key, _| key.1 + 2 >= m);
         for s in self.render.iter_mut() {
             *s = s.clamp(-0.99, 0.99);
         }
@@ -173,10 +179,14 @@ fn pick_config(
     device: &cpal::Device,
     input: bool,
 ) -> Result<(cpal::SupportedStreamConfig, SampleFormat), String> {
-    let ranges: Vec<cpal::SupportedStreamConfigRange> =
-        device.supported_input_configs().map_err(|e| e.to_string())?.collect();
-    let ranges2: Vec<cpal::SupportedStreamConfigRange> =
-        device.supported_output_configs().map_err(|e| e.to_string())?.collect();
+    let ranges: Vec<cpal::SupportedStreamConfigRange> = device
+        .supported_input_configs()
+        .map_err(|e| e.to_string())?
+        .collect();
+    let ranges2: Vec<cpal::SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .map_err(|e| e.to_string())?
+        .collect();
     let mut ranges = if input { ranges } else { ranges2 };
     // 48 kHz must be inside the range; prefer F32/I16 with 1-2 channels
     let fits = |r: &cpal::SupportedStreamConfigRange| {
@@ -239,7 +249,8 @@ fn open_device(wanted: &Option<String>, input: bool) -> Result<cpal::Device, Str
     if input {
         host.default_input_device().ok_or("no default input".into())
     } else {
-        host.default_output_device().ok_or("no default output".into())
+        host.default_output_device()
+            .ok_or("no default output".into())
     }
 }
 
@@ -251,7 +262,10 @@ where
 {
     data.chunks(ch)
         .map(|f| {
-            let sum: f32 = f.iter().map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s)).sum();
+            let sum: f32 = f
+                .iter()
+                .map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s))
+                .sum();
             sum / ch as f32
         })
         .collect()
@@ -277,21 +291,36 @@ fn main() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let (bpm, bpi, t0_millis) = match src.next().await {
             Some(Ok(Message::Text(t))) => match serde_json::from_str::<Msg>(&t) {
-                Ok(Msg::Welcome { bpm, bpi, t0_millis, .. }) => (bpm, bpi, t0_millis),
+                Ok(Msg::Welcome {
+                    bpm,
+                    bpi,
+                    t0_millis,
+                    ..
+                }) => (bpm, bpi, t0_millis),
                 Ok(Msg::Error { why }) => return Err(why),
                 _ => return Err("unexpected welcome".into()),
             },
             _ => return Err("no welcome".into()),
         };
+        if !valid_grid(bpm, bpi) {
+            return Err(format!("hub sent invalid grid: bpm={bpm} bpi={bpi}"));
+        }
         let mut samples = Vec::new();
         for _ in 0..4 {
             let t0 = unix_secs();
-            sink.send(Message::text(serde_json::to_string(&Msg::Ping { t0 }).unwrap()))
-                .await
-                .map_err(|e| e.to_string())?;
+            sink.send(Message::text(
+                serde_json::to_string(&Msg::Ping { t0 }).unwrap(),
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
             if let Some(Ok(Message::Text(t))) = src.next().await {
                 if let Ok(Msg::Pong { t0, t1, t2 }) = serde_json::from_str::<Msg>(&t) {
-                    samples.push(PingSample { t0, t1, t2, t3: unix_secs() });
+                    samples.push(PingSample {
+                        t0,
+                        t1,
+                        t2,
+                        t3: unix_secs(),
+                    });
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -300,16 +329,28 @@ fn main() -> Result<(), String> {
         Ok::<_, String>((bpm, bpi, t0_millis, sync, sink, src))
     })?;
 
-    let grid = Grid { bpm, bpi, sample_rate: 48000 };
+    let grid = Grid {
+        bpm,
+        bpi,
+        sample_rate: 48000,
+    };
     eprintln!(
         "[{}] joined: bpm={} bpi={} fpi={} t0_ms={} offset={:+.4}s rtt={:.4}s",
-        args.name, bpm, bpi, grid.frames_per_interval(), t0_millis, sync.offset, sync.delay
+        args.name,
+        bpm,
+        bpi,
+        grid.frames_per_interval(),
+        t0_millis,
+        sync.offset,
+        sync.delay
     );
 
-    // grid frame at "now" (hub clock = local + offset; 48 frames per ms)
-    let now_frame = |offset: f64| -> u64 {
-        let ms = (unix_secs() + offset) * 1000.0 - t0_millis as f64;
-        (ms.max(0.0) * 48.0) as u64
+    // monotonic grid clock: snapshot hub time ONCE at sync (48 frames/ms).
+    // Reading wall clock per use would let NTP steps jump the grid mid-jam.
+    let clock0 = (Instant::now(), unix_secs() + sync.offset);
+    let now_frame = || -> u64 {
+        let hub_secs = clock0.1 + clock0.0.elapsed().as_secs_f64();
+        ((hub_secs * 1000.0 - t0_millis as f64).max(0.0) * 48.0) as u64
     };
 
     let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<f32>)>();
@@ -317,12 +358,12 @@ fn main() -> Result<(), String> {
         grid,
         click: render_click(&grid),
         uploads: Some(up_tx),
-        in_anchor: now_frame(sync.offset),
+        in_anchor: now_frame(),
         in_counter: 0,
         cap_n: u64::MAX,
         cap_buf: Vec::new(),
         sent: 0,
-        out_anchor: now_frame(sync.offset),
+        out_anchor: now_frame(),
         out_next: 0,
         out_started: false,
         render: Vec::new(),
@@ -347,8 +388,14 @@ fn main() -> Result<(), String> {
     let (out_cfg, out_fmt) = pick_config(&out_dev, false)?;
     eprintln!(
         "audio: in='{}' {}Hz/{:?} ch={} | out='{}' {}Hz/{:?} ch={}",
-        in_dev.name().map_err(|e| e.to_string())?, in_cfg.sample_rate().0, in_fmt, in_cfg.channels(),
-        out_dev.name().map_err(|e| e.to_string())?, out_cfg.sample_rate().0, out_fmt, out_cfg.channels(),
+        in_dev.name().map_err(|e| e.to_string())?,
+        in_cfg.sample_rate().0,
+        in_fmt,
+        in_cfg.channels(),
+        out_dev.name().map_err(|e| e.to_string())?,
+        out_cfg.sample_rate().0,
+        out_fmt,
+        out_cfg.channels(),
     );
 
     let err_fn = |e| eprintln!("audio stream error: {e}");
@@ -364,7 +411,9 @@ fn main() -> Result<(), String> {
                     let mono = if in_ch == 1 {
                         data.to_vec()
                     } else {
-                        data.chunks(in_ch).map(|f| f.iter().sum::<f32>() / in_ch as f32).collect()
+                        data.chunks(in_ch)
+                            .map(|f| f.iter().sum::<f32>() / in_ch as f32)
+                            .collect()
                     };
                     s_in.lock().unwrap().capture(&mono);
                 },
