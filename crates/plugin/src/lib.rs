@@ -238,40 +238,49 @@ impl Session {
         let mut st = self.inner.lock().unwrap();
         for ev in input.iter() {
             if let Some(t) = ev.as_event::<TransportEvent>() {
-                let playing = t.flags.contains(TransportFlags::IS_PLAYING);
-                let play_edge = playing && !st.host_was_playing;
-                let mut bar_jump = false;
-                // only trust beat fields when the host actually provides them
-                if t.flags.contains(TransportFlags::HAS_BEATS_TIMELINE) {
-                    let bar = t.bar_start.to_float();
-                    bar_jump = st.host_seen && (bar - st.host_bar).abs() > 2.0;
-                    st.host_beats = t.song_pos_beats.to_float();
-                    st.host_bar = bar;
-                }
-                let has_tempo = t.flags.contains(TransportFlags::HAS_TEMPO);
-                if has_tempo {
-                    st.host_tempo = t.tempo;
-                }
-                st.host_playing = playing;
-                st.host_seen = true;
-                if st.anchored && (bar_jump || play_edge) {
-                    st.anchored = false; // re-anchor at the next block
-                }
-                if st.ready
-                    && has_tempo
-                    && (st.host_tempo - st.grid.bpm).abs() > 0.5
-                    && st.consumed_out > st.host_warn_frame
-                {
-                    eprintln!(
-                        "[jamjar-clap] WARNING: DAW tempo {:.1} != session bpm {:.1} — set the DAW to the session tempo",
-                        st.host_tempo, st.grid.bpm
-                    );
-                    st.host_warn_frame = st.consumed_out + st.grid.frames_per_interval();
-                }
-                st.host_was_playing = playing;
+                apply_transport(&mut st, t);
             }
         }
     }
+}
+
+/// Apply one transport snapshot to the grid state. CLAP hosts may deliver
+/// transport as main-thread events, as the per-block `Process` snapshot, or
+/// both — REAPER is snapshot-only, so every path must funnel through here
+/// (reading only the event queue leaves the plugin transport-blind in REAPER:
+/// no click, no capture, sent stays 0 while reception keeps working).
+fn apply_transport(st: &mut Inner, t: &TransportEvent) {
+    let playing = t.flags.contains(TransportFlags::IS_PLAYING);
+    let play_edge = playing && !st.host_was_playing;
+    let mut bar_jump = false;
+    // only trust beat fields when the host actually provides them
+    if t.flags.contains(TransportFlags::HAS_BEATS_TIMELINE) {
+        let bar = t.bar_start.to_float();
+        bar_jump = st.host_seen && (bar - st.host_bar).abs() > 2.0;
+        st.host_beats = t.song_pos_beats.to_float();
+        st.host_bar = bar;
+    }
+    let has_tempo = t.flags.contains(TransportFlags::HAS_TEMPO);
+    if has_tempo {
+        st.host_tempo = t.tempo;
+    }
+    st.host_playing = playing;
+    st.host_seen = true;
+    if st.anchored && (bar_jump || play_edge) {
+        st.anchored = false; // re-anchor at the next block
+    }
+    if st.ready
+        && has_tempo
+        && (st.host_tempo - st.grid.bpm).abs() > 0.5
+        && st.consumed_out > st.host_warn_frame
+    {
+        eprintln!(
+            "[jamjar-clap] WARNING: DAW tempo {:.1} != session bpm {:.1} — set the DAW to the session tempo",
+            st.host_tempo, st.grid.bpm
+        );
+        st.host_warn_frame = st.consumed_out + st.grid.frames_per_interval();
+    }
+    st.host_was_playing = playing;
 }
 
 struct Inner {
@@ -515,15 +524,16 @@ fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Re
         if last_ping.elapsed() > Duration::from_secs(5) {
             last_ping = Instant::now();
             // heartbeat: prove we are alive and jamming (counters + ts)
-            let (sent, heard, dropouts) = {
+            let (sent, heard, dropouts, playing, host_seen, host_tempo) = {
                 let st = session.inner.lock().unwrap();
-                (st.sent, st.heard, st.dropouts)
+                (st.sent, st.heard, st.dropouts, st.host_playing, st.host_seen, st.host_tempo)
             };
             write_state(
                 state,
                 serde_json::json!({"state": "connected", "name": cfg.name, "url": cfg.url,
                     "bpm": grid.bpm, "bpi": grid.bpi, "t0_millis": t0_ms,
                     "sent": sent, "heard": heard, "dropouts": dropouts,
+                    "playing": playing, "host_seen": host_seen, "host_tempo": host_tempo,
                     "pid": std::process::id(), "ts": unix_secs()}),
             );
             let t0 = unix_secs();
@@ -639,7 +649,7 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
 
     fn process(
         &mut self,
-        _process: Process,
+        process: Process,
         mut audio: Audio,
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
@@ -649,6 +659,12 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
         session.apply_param_events(events.input);
         // snapshot host transport (tempo sync / re-anchor on start & seeks)
         session.apply_transport_events(events.input);
+        // hosts that do not push transport events still hand us the current
+        // transport with every process block (REAPER does exactly this)
+        if let Some(t) = process.transport {
+            let mut st = session.inner.lock().unwrap();
+            apply_transport(&mut st, t);
+        }
 
         // ---- pass 1: sum all input channels into a mono block ----
         let mut mono: Vec<f32> = Vec::new();
