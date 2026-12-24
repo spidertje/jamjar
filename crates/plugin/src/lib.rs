@@ -174,6 +174,26 @@ fn unix_secs() -> f64 {
         .as_secs_f64()
 }
 
+/// User-visible heartbeat: REAPER-side proof that the plugin actually
+/// loaded and connected. Written by the net thread to ~/.jamjar/status.json
+/// (override with JAMJAR_STATE_FILE); check with `tools/macos/jamjar status`.
+fn state_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("JAMJAR_STATE_FILE") {
+        return Some(p.into());
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|h| std::path::Path::new(&h).join(".jamjar/status.json"))
+}
+
+fn write_state(path: &Option<std::path::PathBuf>, fields: serde_json::Value) {
+    let Some(p) = path else { return };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, fields.to_string());
+}
+
 /// State shared between the audio thread and the net thread.
 pub struct Session {
     cfg: Arc<Config>,
@@ -342,16 +362,28 @@ impl Session {
 }
 
 fn net_loop(session: Arc<Session>) {
+    let state = state_path();
     let mut backoff = 1u64;
     loop {
         if session.shutdown.load(Ordering::Relaxed) {
+            write_state(
+                &state,
+                serde_json::json!({"state": "stopped", "name": session.cfg.name,
+                    "pid": std::process::id(), "ts": unix_secs()}),
+            );
             return;
         }
-        if let Err(e) = run_session(&session) {
+        if let Err(e) = run_session(&session, &state) {
             if session.shutdown.load(Ordering::Relaxed) {
-                return;
+                continue; // next iteration writes "stopped"
             }
             eprintln!("[jamjar-clap] session closed: {e}");
+            write_state(
+                &state,
+                serde_json::json!({"state": "disconnected", "why": e,
+                    "name": session.cfg.name, "url": session.cfg.url,
+                    "pid": std::process::id(), "ts": unix_secs()}),
+            );
             {
                 let mut st = session.inner.lock().unwrap();
                 st.ready = false;
@@ -363,7 +395,7 @@ fn net_loop(session: Arc<Session>) {
     }
 }
 
-fn run_session(session: &Arc<Session>) -> Result<(), String> {
+fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Result<(), String> {
     let cfg = &session.cfg;
     let (mut ws, _) = connect(&cfg.url).map_err(|e| e.to_string())?;
     if let MaybeTlsStream::Plain(s) = ws.get_ref() {
@@ -449,6 +481,13 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
         sync.offset,
         sync.delay
     );
+    write_state(
+        state,
+        serde_json::json!({"state": "connected", "name": cfg.name, "url": cfg.url,
+            "bpm": bpm, "bpi": bpi, "t0_millis": t0_ms,
+            "rtt_ms": sync.delay * 1000.0, "offset_ms": sync.offset * 1000.0,
+            "pid": std::process::id(), "ts": unix_secs()}),
+    );
 
     let mut codec = Codec::new()?;
     let mut last_ping = Instant::now();
@@ -475,6 +514,18 @@ fn run_session(session: &Arc<Session>) -> Result<(), String> {
         }
         if last_ping.elapsed() > Duration::from_secs(5) {
             last_ping = Instant::now();
+            // heartbeat: prove we are alive and jamming (counters + ts)
+            let (sent, heard, dropouts) = {
+                let st = session.inner.lock().unwrap();
+                (st.sent, st.heard, st.dropouts)
+            };
+            write_state(
+                state,
+                serde_json::json!({"state": "connected", "name": cfg.name, "url": cfg.url,
+                    "bpm": grid.bpm, "bpi": grid.bpi, "t0_millis": t0_ms,
+                    "sent": sent, "heard": heard, "dropouts": dropouts,
+                    "pid": std::process::id(), "ts": unix_secs()}),
+            );
             let t0 = unix_secs();
             ws.send(WsMsg::text(
                 serde_json::to_string(&Msg::Ping { t0 }).unwrap(),

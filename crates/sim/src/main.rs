@@ -40,7 +40,8 @@ fn unix_secs() -> f64 {
 }
 
 async fn player(name: String, freq: f32, intervals: u64) {
-    let (ws, _) = connect_async("ws://127.0.0.1:9443").await.expect("connect");
+    let url = std::env::var("JJ_URL").unwrap_or_else(|_| "ws://127.0.0.1:9443".into());
+    let (ws, _) = connect_async(&url).await.expect("connect");
     let (mut sink, mut src) = ws.split();
     let token = std::env::var("JJ_TOKEN").unwrap_or_else(|_| "letmein".into());
     let join = Msg::Join {
