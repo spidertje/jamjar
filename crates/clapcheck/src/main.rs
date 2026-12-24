@@ -2,12 +2,12 @@
 // at ~realtime pace for ~6 s, and checks the plugin's OUTPUT contains
 // both the hub click and the other players' tones (fed by jamjar-sim).
 // Pass/fail via exit code; pairs with tools/verify_session.py for stems.
-use clack_host::prelude::*;
 use clack_extensions::params::{ParamInfoBuffer, PluginParams};
 use clack_host::events::{
     event_types::{ParamValueEvent, TransportEvent, TransportFlags},
     EventFlags,
 };
+use clack_host::prelude::*;
 use std::time::{Duration, Instant};
 
 struct MyHostShared;
@@ -38,17 +38,31 @@ fn goertzel(x: &[f32], freq: f64, sr: f64) -> f64 {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args().nth(1).unwrap_or("target/debug/libjamjar_clap.so".into());
-    let host_info = HostInfo::new("jamjar-clapcheck", "jamjar", "https://github.com/spidertje/jamjar", "0.1")?;
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or("target/debug/libjamjar_clap.so".into());
+    let host_info = HostInfo::new(
+        "jamjar-clapcheck",
+        "jamjar",
+        "https://github.com/spidertje/jamjar",
+        "0.1",
+    )?;
 
     // SAFETY: we load our own freshly-built plugin library.
     let entry = unsafe { PluginEntry::load(&path) }?;
     let factory = entry.get_plugin_factory().ok_or("no plugin factory")?;
     let desc = factory
         .plugin_descriptors()
-        .find(|d| d.id().map(|id| id.to_bytes() == b"com.jamjar.jamjar").unwrap_or(false))
+        .find(|d| {
+            d.id()
+                .map(|id| id.to_bytes() == b"com.jamjar.jamjar")
+                .unwrap_or(false)
+        })
         .ok_or("com.jamjar.jamjar not found in entry")?;
-    println!("[clapcheck] found plugin: {:?}", desc.name().map(|n| n.to_string_lossy().to_string()));
+    println!(
+        "[clapcheck] found plugin: {:?}",
+        desc.name().map(|n| n.to_string_lossy().to_string())
+    );
 
     let mut instance = PluginInstance::<MyHost>::new(
         |_| MyHostShared,
@@ -68,8 +82,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stopped = instance.activate(|_, _| (), audio_configuration)?;
 
     // ---- params extension: discover + read ----
-    let mut ph = instance.plugin_handle();
-    let params = ph.get_extension::<PluginParams>().ok_or("params extension not exposed")?;
+    let ph = instance.plugin_handle();
+    let params = ph
+        .get_extension::<PluginParams>()
+        .ok_or("params extension not exposed")?;
     let pcount = params.count(&ph);
     println!("[clapcheck] params: count={pcount}");
     if pcount != 2 {
@@ -91,7 +107,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let others_id = ClapId::new(2);
-    let v0 = params.get_value(&ph, others_id).ok_or("no value for param 2")?;
+    let v0 = params
+        .get_value(&ph, others_id)
+        .ok_or("no value for param 2")?;
     println!("[clapcheck] Others Level initial = {v0}");
 
     // ~6.4 s of paced processing
@@ -107,7 +125,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input_events_buffer = EventBuffer::new();
     let mut output_events_buffer = EventBuffer::new();
 
-    let any = || Pckn::new(clack_host::events::Match::All, clack_host::events::Match::All, clack_host::events::Match::All, clack_host::events::Match::All);
+    let any = || {
+        Pckn::new(
+            clack_host::events::Match::All,
+            clack_host::events::Match::All,
+            clack_host::events::Match::All,
+            clack_host::events::Match::All,
+        )
+    };
     let click_id = ClapId::new(1);
 
     let mut phase = 0.0f64;
@@ -179,7 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let input_audio = input_ports.with_input_buffers([AudioPortBuffer {
             latency: 0,
             channels: AudioPortBufferType::f32_input_only(
-                input_audio_buffers.iter_mut().map(|b| InputChannel::constant(b)),
+                input_audio_buffers.iter_mut().map(InputChannel::constant),
             ),
         }]);
         let mut output_audio = output_ports.with_output_buffers([AudioPortBuffer {
@@ -227,7 +252,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let j = (b * 10.0) as usize * SR as usize / 10;
         &captured[i..j]
     };
-    let others_of = |s: &[f32]| goertzel(s, 440.0, SR) + goertzel(s, 330.0, SR) + goertzel(s, 220.0, SR);
+    let others_of =
+        |s: &[f32]| goertzel(s, 440.0, SR) + goertzel(s, 330.0, SR) + goertzel(s, 220.0, SR);
     let click_of = |s: &[f32]| goertzel(s, 1000.0, SR) + goertzel(s, 1500.0, SR);
 
     let a = seg(4.6, 5.6);

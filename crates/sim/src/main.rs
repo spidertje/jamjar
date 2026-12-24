@@ -22,7 +22,7 @@ const GRID: Grid = Grid {
 
 fn tone(freq: f32, n: u64) -> Vec<f32> {
     let fpi = GRID.frames_per_interval() as usize;
-    let start = n as f64 * GRID.beat_frames() as f64 * GRID.bpi as f64;
+    let start = n as f64 * GRID.beat_frames() * GRID.bpi as f64;
     (0..fpi)
         .map(|i| {
             let t = (start + i as f64) / GRID.sample_rate as f64;
@@ -88,7 +88,8 @@ async fn player(name: String, freq: f32, intervals: u64) {
 
     // --- upload intervals (Opus, binary frames), keyed to the ABSOLUTE grid ---
     let interval_secs = GRID.frames_per_interval() as f64 / GRID.sample_rate as f64;
-    let base = ((((unix_secs() + offset) - t0_ms / 1000.0) / interval_secs).floor() as i64).max(0) as u64;
+    let base =
+        ((((unix_secs() + offset) - t0_ms / 1000.0) / interval_secs).floor() as i64).max(0) as u64;
     let mut codec = Codec::new().unwrap();
     let local = StemWriter::new(format!("/tmp/jamjar-local-{name}")).unwrap();
     for k in 0..intervals {
@@ -124,7 +125,9 @@ async fn player(name: String, freq: f32, intervals: u64) {
             if let Ok(f) = frame::parse(&b) {
                 if let Some(other) = f.player {
                     if other != name {
-                        let samples = codec.decode_interval(&f.payload, GRID.frames_per_interval() as usize).unwrap();
+                        let samples = codec
+                            .decode_interval(&f.payload, GRID.frames_per_interval() as usize)
+                            .unwrap();
                         local.write_interval(other, &GRID, f.n, &samples).unwrap();
                         heard += 1;
                     }
