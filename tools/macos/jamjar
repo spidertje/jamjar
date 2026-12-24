@@ -113,9 +113,34 @@ install)
   fi
   echo "building release..."
   ( cd "$ROOT" && source tools/env-macos.sh && cargo build --release --workspace )
-  mkdir -p "$HOME/Library/CLAP"
-  ln -sf "$BIN/libjamjar_clap.dylib" "$HOME/Library/CLAP/jamjar.clap"
-  ok "CLAP registered: ~/Library/CLAP/jamjar.clap -> $BIN/libjamjar_clap.dylib"
+  # macOS hosts expect a .clap BUNDLE (Contents/Info.plist + Contents/MacOS/dylib),
+  # and REAPER auto-scans <resource>/UserPlugins/FX for *.clap. Build a real bundle
+  # there; symlink the dylib inside so `jamjar install` after a rebuild stays fresh.
+  RB="$HOME/Library/Application Support/REAPER/UserPlugins/FX/jamjar.clap"
+  mkdir -p "$RB/Contents/MacOS"
+  cat > "$RB/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>jamjar</string>
+    <key>CFBundleExecutable</key>
+    <string>libjamjar_clap.dylib</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.jamjar.jamjar</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+</dict>
+</plist>
+PLIST
+  ln -sf "$BIN/libjamjar_clap.dylib" "$RB/Contents/MacOS/libjamjar_clap.dylib"
+  plutil -lint "$RB/Contents/Info.plist" >/dev/null
+  # spec locations for other hosts (BundleScan, FL Studio, ...): same bundle
+  mkdir -p "$HOME/Library/Audio/Plug-Ins/CLAP" "$HOME/Library/CLAP"
+  ln -sfn "$RB" "$HOME/Library/Audio/Plug-Ins/CLAP/jamjar.clap"
+  ln -sfn "$RB" "$HOME/Library/CLAP/jamjar.clap"
+  ok "CLAP bundle: $RB"
   echo
   echo "next steps:"
   echo "  1. terminal A:  tools/macos/jamjar hub     (leave running)"
@@ -201,7 +226,8 @@ reaper)
   echo "launching REAPER as '$JAMJAR_NAME' -> $JAMJAR_URL"
   echo "(REAPER opened this way carries the session env; a double-clicked REAPER does not)"
   exec env "JAMJAR_URL=$JAMJAR_URL" "JAMJAR_TOKEN=$SKEY" \
-      JAMJAR_NAME="$JAMJAR_NAME" DYLD_LIBRARY_PATH="$DYLD_LIBRARY_PATH" "$RB" "$@"
+      "JAMJAR_NAME=$JAMJAR_NAME" "DYLD_LIBRARY_PATH=$DYLD_LIBRARY_PATH" \
+      "CLAP_PATH=$HOME/Library/Audio/Plug-Ins/CLAP" "$RB" "$@"
   ;;
 status)
   show_state
@@ -214,12 +240,13 @@ doctor)
     || warn "libopus missing — run tools/macos_setup.sh (install does it for you)"
   [ -x "$BIN/jamjar-hub" ] && ok "release binaries built" \
     || bad "no release build — run: tools/macos/jamjar install"
-  if [ -L "$HOME/Library/CLAP/jamjar.clap" ]; then
-    tgt=$(readlink "$HOME/Library/CLAP/jamjar.clap")
-    [ -f "$tgt" ] && ok "CLAP registered -> $tgt" \
-      || bad "CLAP symlink is dangling ($tgt) — rebuild + install"
+  BND="$HOME/Library/Application Support/REAPER/UserPlugins/FX/jamjar.clap"
+  if [ -f "$BND/Contents/Info.plist" ] && [ -e "$BND/Contents/MacOS/libjamjar_clap.dylib" ]; then
+    ok "CLAP bundle registered for REAPER ($BND)"
+  elif [ -L "$HOME/Library/CLAP/jamjar.clap" ]; then
+    warn "old-style raw symlink only — run: tools/macos/jamjar install (REAPER wants a .clap bundle)"
   else
-    bad "CLAP not registered in ~/Library/CLAP — run: tools/macos/jamjar install"
+    bad "no CLAP bundle — run: tools/macos/jamjar install"
   fi
   if find_reaper >/dev/null; then
     ok "REAPER found ($(find_reaper))"
