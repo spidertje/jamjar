@@ -31,9 +31,21 @@ def peak_freq(xs, sr=48000, n=4096):
 
 if __name__ == '__main__':
     session = sys.argv[1] if len(sys.argv) > 1 else '/tmp/jamjar-session'
-    fpi_expected = 4 * 60 / 120 * 48000  # bpi=4 bpm=120 demo grid
+    # grid from the hub's session.json when present (any bpm/bpi validates);
+    # fall back to the demo grid for old bundles
+    bpm, bpi, sr_sess = 120.0, 4, 48000
+    manifest = os.path.join(session, 'session.json')
+    if os.path.exists(manifest):
+        import json
+        with open(manifest) as f:
+            m = json.load(f)
+        bpm, bpi = m['bpm'], m['bpi']
+        sr_sess = m.get('sample_rate', 48000)
+    fpi_expected = round(bpi * 60 / bpm * sr_sess)
     ok = True
     stem_files = sorted(glob.glob(os.path.join(session, '*', '*.wav')))
+    stem_files = [fn for fn in stem_files
+                  if not fn.endswith('stem.wav')]  # merged export: not one interval
     if not stem_files:
         print(f"BAD: no stems found under {session}")
         sys.exit(1)

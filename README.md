@@ -26,6 +26,8 @@ or use WSL/Linux for the first test.
 ```sh
 ./target/release/jamjar-hub --addr 0.0.0.0:9443 --dir session1 \
     --token *** --bpm 120 --bpi 8
+    # (or set JAMJAR_TOKEN in the environment instead of --token;
+    #  without either, the built-in demo key is used and the hub says so)
 ```
 
 **2. Each player:**
@@ -37,7 +39,7 @@ JJ_TOKEN=*** ./target/release/jamjar-client --name alice \
 ```
 
 You hear click + everyone else's previous interval. Stems land in
-`session1/<player>/interval_NNNNN.wav` exactly grid-aligned; merge per
+`session1/<player>/interval_<N>.wav` exactly grid-aligned; merge per
 player or hand to a DAW — `session.json` carries bpm/bpi/t0.
 
 **Requirements per player:** wired internet, 48 kHz-capable device,
@@ -63,3 +65,17 @@ then `source tools/env-macos.sh` before cargo commands.
 - `crates/sim` — headless 3-player integration demo
 - `tools/verify_session.py` — session bundle checker (frames + content)
 - `PLAN.md` — full phase plan
+
+## Security notes
+
+- The session key is compared in constant time; supply it via `--token`
+  or `JAMJAR_TOKEN`. Without one, the hub starts with the built-in demo
+  key and prints a warning — never run that beyond a trusted LAN.
+- Wire traffic is plain `ws://` (audio is Opus, control is JSON). For
+  anything crossing untrusted networks, terminate TLS in front of the
+  hub (Caddy/nginx → `wss://` at the clients).
+- Player names are validated server-side (1–32 chars, `A-Za-z0-9_-`) —
+  they map to stem directories, so separators and traversal are rejected;
+  duplicate names are rejected too. Max 16 players per hub.
+- Binary frames are schema-checked (magic, version, kind, bounds, payload
+  size cap); clients validate the grid announced by the hub.
