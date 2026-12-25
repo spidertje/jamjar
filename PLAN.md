@@ -64,6 +64,18 @@
 - Hosting plugins inside jamjar: multi-year DAW treadmill, not the product.
 
 ## Progress
+- **P3 packager done 2026-12-25**: `jamjar-pkg <session dir> [--out DIR] [--click]`
+  turns a hub-recorded session into a portable bundle: per-player stems
+  placed at their GRID index (a missed interval stays silent — stems can
+  never shift against each other), reference click on the same grid, 16-bit
+  mixdown preview with soft knee, and `jamjar.rpp` — a minimal REAPER
+  project (session tempo + every stem and click at position 0: open it and
+  the jam is aligned, zero manual work) — all zipped as `<session>.zip`.
+  Verified: unit test (gap silence + no left-shift + zip contents) and a
+  live e2e (hub + 3 sims over real websockets, 12 intervals, stems carry
+  440/330/220 Hz at correct amplitude, zip CRC clean). Remaining P3: hub
+  session browser/one-link download, mixdown ear-check on real monitors,
+  `jamjar.rpp` open-test in REAPER on the mini.
 - **P1 core done 2026-12-22** (`d491f77`): Opus codec (music 96k mono,
   exact-length interval round-trip, tail zero-pad), binary v2 frames,
   hub v2 (token auth, grid t0, NTP-style ping/pong, session.json),
