@@ -14,7 +14,11 @@ use jamjar_engine::{
     stems::StemWriter,
     Grid,
 };
+use std::io;
+use std::pin::Pin;
+use tokio::io::{AsyncRead, AsyncWrite};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 use tokio::net::TcpListener;
@@ -24,8 +28,79 @@ use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_async, WebSocketStream};
 
-type Sink = futures_util::stream::SplitSink<WebSocketStream<TcpStream>, Message>;
+type Sink<S> = futures_util::stream::SplitSink<WebSocketStream<S>, Message>;
 type StemJob = (String, Grid, u64, Vec<f32>);
+
+/// Front-end stream handed to the WS handshake: plain TCP or TLS. Keeps one
+/// connection handler for `ws://` (LAN demo) and `wss://` (internet).
+enum Front {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+}
+
+impl tokio::io::AsyncRead for Front {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Front::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Front::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Front {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Front::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Front::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Front::Plain(s) => Pin::new(s).poll_flush(cx),
+            Front::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Front::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Front::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// TLS acceptor from PEM files (Let's Encrypt fullchain.pem + privkey.pem,
+/// or a private CA for a LAN domain).
+fn make_acceptor(cert_pem: &str, key_pem: &str) -> io::Result<tokio_rustls::TlsAcceptor> {
+    let mut c = io::BufReader::new(std::fs::File::open(cert_pem)?);
+    let certs: Result<Vec<_>, _> = rustls_pemfile::certs(&mut c).collect();
+    let certs = certs.map_err(|e| io::Error::other(format!("{cert_pem}: {e}")))?;
+    if certs.is_empty() {
+        return Err(io::Error::other(format!("{cert_pem}: no certificates")));
+    }
+    let mut k = io::BufReader::new(std::fs::File::open(key_pem)?);
+    let key = rustls_pemfile::private_key(&mut k)?
+        .ok_or_else(|| io::Error::other(format!("{key_pem}: no private key")))?;
+    // ring provider: aws-lc (the PQ-capable default) needs cmake; ring is
+    // the portable choice here and TLS 1.2/1.3 is fully sufficient for us.
+    #[allow(deprecated)]
+    let cfg = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| io::Error::other(e.to_string()))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
+}
 
 /// Hard cap so one actor cannot exhaust fds or the players list.
 const MAX_PLAYERS: usize = 16;
@@ -104,11 +179,17 @@ fn write_manifest(hub: &Hub) {
     }
 }
 
-async fn send(sink: &mut Sink, m: Message) -> bool {
+async fn send<S>(sink: &mut Sink<S>, m: Message) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     sink.send(m).await.is_ok()
 }
 
-async fn send_err(sink: &mut Sink, why: &str) {
+async fn send_err<S>(sink: &mut Sink<S>, why: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let err = serde_json::to_string(&Msg::Error {
         why: why.to_string(),
     })
@@ -129,12 +210,49 @@ pub async fn run_with(
     bpi: u32,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
+    let hub = build_hub(dir, token, bpm, bpi)?;
+    let t0 = hub.room.lock().await.t0_millis;
+    println!("jamjar-hub v2 ws://{addr} dir={dir} bpm={bpm} bpi={bpi} t0={t0}");
+    while let Ok((stream, _)) = listener.accept().await {
+        let hub = hub.clone();
+        tokio::spawn(async move { handle_conn(Front::Plain(stream), hub).await });
+    }
+    Ok(())
+}
+
+/// Same hub over TLS: internet-facing join (`wss://`).
+pub async fn run_with_tls(
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    dir: &str,
+    token: &str,
+    bpm: f64,
+    bpi: u32,
+) -> std::io::Result<()> {
+    let addr = listener.local_addr()?;
+    let hub = build_hub(dir, token, bpm, bpi)?;
+    let t0 = hub.room.lock().await.t0_millis;
+    println!("jamjar-hub v2 wss://{addr} dir={dir} bpm={bpm} bpi={bpi} t0={t0}");
+    while let Ok((stream, _)) = listener.accept().await {
+        let hub = hub.clone();
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            match acceptor.accept(stream).await {
+                Ok(tls) => handle_conn(Front::Tls(Box::new(tls)), hub).await,
+                Err(e) => eprintln!("tls handshake: {e}"),
+            }
+        });
+    }
+    Ok(())
+}
+
+fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<Hub>> {
     std::fs::create_dir_all(dir)?;
     // grid starts at the next whole second after hub start
     let start = now_millis() + 1000;
     let t0_millis = start - (start % 1000);
     let (tx, _) = broadcast::channel::<Message>(256);
-    let hub = Arc::new(Hub {
+    Ok(Arc::new(Hub {
         room: Mutex::new(Room {
             token: token.to_string(),
             grid: Grid {
@@ -148,17 +266,13 @@ pub async fn run_with(
         }),
         stems_tx: spawn_stem_writer(dir)?,
         dir: dir.to_string(),
-    });
-    println!("jamjar-hub v2 ws://{addr} dir={dir} bpm={bpm} bpi={bpi} t0={t0_millis}");
-
-    while let Ok((stream, _)) = listener.accept().await {
-        let hub = hub.clone();
-        tokio::spawn(async move { handle_conn(stream, hub).await });
-    }
-    Ok(())
+    }))
 }
 
-async fn handle_conn(stream: TcpStream, hub: Arc<Hub>) {
+async fn handle_conn<S>(stream: S, hub: Arc<Hub>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let ws = match accept_async(stream).await {
         Ok(w) => w,
         Err(e) => return eprintln!("ws handshake: {e}"),
@@ -297,6 +411,8 @@ fn main() -> std::io::Result<()> {
     let mut token = std::env::var("JAMJAR_TOKEN");
     let mut bpm = 120.0f64;
     let mut bpi = 4u32;
+    let mut cert: Option<String> = None;
+    let mut key: Option<String> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--addr" => {
@@ -330,6 +446,8 @@ fn main() -> std::io::Result<()> {
                     .unwrap_or_else(|_| die("--bpi must be an integer".into()));
                 bpi = v;
             }
+            "--cert" => cert = Some(args.next().unwrap_or_else(|| die("--cert needs a value".into()))),
+            "--key" => key = Some(args.next().unwrap_or_else(|| die("--key needs a value".into()))),
             other => eprintln!("jamjar-hub: unknown arg: {other}"),
         }
     }
@@ -345,8 +463,30 @@ fn main() -> std::io::Result<()> {
              for anything beyond a trusted-LAN demo"
         );
     }
+    let tls = match (&cert, &key) {
+        (Some(c), Some(k)) => Some(make_acceptor(c, k)?),
+        (None, None) => None,
+        _ => die("--cert and --key must be given together".into()),
+    };
+    if tls.is_none()
+        && !(addr.starts_with("127.")
+            || addr.starts_with("[::1]")
+            || addr.contains("localhost"))
+    {
+        eprintln!(
+            "WARNING: plain ws:// on a non-loopback address — session key and audio \
+             travel in the clear. For internet use pass --cert/--key (wss://); see \
+             docs/INTERNET.md"
+        );
+    }
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run(&addr, &dir, &token, bpm, bpi))
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind(&addr).await?;
+        match tls {
+            Some(a) => run_with_tls(listener, a, &dir, &token, bpm, bpi).await,
+            None => run_with(listener, &dir, &token, bpm, bpi).await,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -423,6 +563,69 @@ mod tests {
             Msg::Error { why } => assert_eq!(why, "name taken"),
             other => panic!("expected name taken, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn wss_join_works() {
+        // self-signed cert for "localhost"; the test client trusts it via a
+        // custom root store — real deployments use a Let's Encrypt chain.
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let d = std::env::temp_dir().join(format!("jjtls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let cp = d.join("cert.pem");
+        let kp = d.join("key.pem");
+        std::fs::write(&cp, certified.cert.pem()).unwrap();
+        std::fs::write(&kp, certified.key_pair.serialize_pem()).unwrap();
+        let acceptor = make_acceptor(cp.to_str().unwrap(), kp.to_str().unwrap()).unwrap();
+
+        let dir = d.join("sess");
+        let ds = dir.to_string_lossy().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            run_with_tls(listener, acceptor, &ds, "testtok", 120.0, 4)
+                .await
+                .unwrap();
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certified.cert.der().clone()).unwrap();
+        #[allow(deprecated)]
+        let cfg = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let conn = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(cfg));
+        let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+            format!("wss://localhost:{port}"),
+            None,
+            false,
+            Some(conn),
+        )
+        .await
+        .unwrap();
+        let join = serde_json::to_string(&Msg::Join {
+            room: "session".into(),
+            token: "testtok".into(),
+            name: "tlsw".into(),
+        })
+        .unwrap();
+        ws.send(Message::text(join)).await.unwrap();
+        let reply = ws.next().await.expect("reply");
+        let t = reply.expect("msg").into_text().expect("text");
+        let m: Msg = serde_json::from_str(&t).unwrap();
+        assert!(matches!(m, Msg::Welcome { .. }), "got {m:?}");
+        // and the plain-ws path must be REFUSED on a TLS port
+        assert!(
+            tokio_tungstenite::connect_async(format!("ws://localhost:{port}"))
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[tokio::test]

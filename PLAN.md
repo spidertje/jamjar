@@ -64,6 +64,21 @@
 - Hosting plugins inside jamjar: multi-year DAW treadmill, not the product.
 
 ## Progress
+- **Internet-connect milestone 2026-12-25**: hub speaks **wss://** (`--cert`/
+  `--key` PEM, rustls/ring, TLS 1.2+1.3; plain `ws://` stays for LAN and now
+  WARNS when bound non-loopback without a cert). Connection handler made
+  generic over a Plain/Tls `Front` enum — one code path, no logic fork.
+  All clients (sim, standalone, CLAP plugin) gained rustls webpki-roots, so
+  a `wss://` URL "just works" everywhere. Verified by test: real TLS
+  handshake + join over wss, and plain-ws rejected on the TLS port.
+  Deployment artifacts: `Dockerfile` (multi-stage, libopus0 runtime),
+  `deploy/jamjar-hub.service` (token via EnvironmentFile, sandboxed),
+  `docs/INTERNET.md` covering **option A self-host** (OpenWrt port-forward
+  + DDNS + certbot DNS-01) and **option B VPS** (~€5/mo, static IP) —
+  identical flags either way. Docker image NOT yet built (no docker in the
+  Hermes container) — first `docker build` on target machine is a TODO.
+  Remaining connect work: hub session browser + one-link bundle download,
+  per-player tokens/kick (P4), join-link UX beyond URL+token.
 - **P3 packager done 2026-12-25**: `jamjar-pkg <session dir> [--out DIR] [--click]`
   turns a hub-recorded session into a portable bundle: per-player stems
   placed at their GRID index (a missed interval stays silent — stems can

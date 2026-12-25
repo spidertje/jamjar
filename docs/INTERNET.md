@@ -1,0 +1,110 @@
+# Jamming over the internet
+
+One **hub** in the middle, everyone else connects to it. Only the hub needs
+to be reachable from the outside; players sit behind whatever NAT they want.
+The interval paradigm does the latency work: you always play the *current*
+interval and hear everyone else's *previous* one, so a Riga↔Amsterdam jam
+stays musical at latencies that would kill a real-time tool. Practical
+limit: round-trip time should stay below one interval (2 s at 120 bpm / 4
+beats) — even 300 ms RTT is comfortable.
+
+Bandwidth: ~12–16 kbps Opus per player; a 4-person jam is well under
+100 kbps up and down. Any home connection handles it.
+
+> **Never run plain `ws://` on the open internet** — the session key and
+> your audio would travel unencrypted. The hub warns when you bind a
+> non-loopback address without `--cert/--key`.
+
+## 1. Get a hostname (both options need one)
+
+Let's Encrypt needs a domain name. Pick any domain you control (a few € a
+year) and point a subdomain at the machine that will host the hub:
+
+- **jam.yourdomain.example → your public IP** (self-hosted, option A)
+- **jam.yourdomain.example → VPS IP** (option B)
+
+## Option A — self-host at home (keeps data home, free)
+
+The hub runs on your LAN server; the OpenWrt router forwards one port.
+
+1. **Dynamic DNS.** If your ISP gives a dynamic IP, enable the DDNS client
+   on the router (OpenWrt: *Services → LuCI Dynamic DNS*, or run `ddclient`)
+   and use the DDNS hostname instead of a domain, or point your domain's
+   record at the DDNS name via a CNAME.
+2. **Certificate.** With a dynamic IP, HTTP-01 validation is flaky; use
+   DNS-01 (works without *any* inbound port for the cert step):
+   ```sh
+   sudo certbot certonly --manual --preferred-challenges dns \
+        -d jam.yourdomain.example
+   ```
+   (or a certbot DNS plugin for your registrar — then it renews
+   unattended: `certbot renew --deploy-hook "systemctl restart jamjar-hub"`).
+   Certs land in `/etc/letsencrypt/live/jam.yourdomain.example/`.
+3. **Router port forward** on the OpenWrt box: WAN TCP **9443 →
+   192.168.55.<server>:9443**. (Router admin is yours; the owctl UI can
+   watch the WAN but the forward is a one-time LuCI change.)
+4. **Start the hub** (binary or Docker below), bound to 0.0.0.0:
+
+   ```sh
+   jamjar-hub --addr 0.0.0.0:9443 --dir /var/lib/jamjar \
+     --cert /etc/letsencrypt/live/jam.yourdomain.example/fullchain.pem \
+     --key  /etc/letsencrypt/live/jam.yourdomain.example/privkey.pem
+   ```
+   Set the session key via `JAMJAR_TOKEN` env (or `--token`); the built-in
+   demo key is for LAN demos only.
+
+## Option B — small VPS (~€5/month, zero home-network config)
+
+Any 1 vCPU / 512 MB box (Hetzner CX/CPX, Netcup, …) — a jam session uses
+kilobits, not gigabytes. The advantage is that the machine has a **static
+public IP**, so DNS never goes stale, and you never touch your home LAN.
+
+```sh
+apt install certbot
+certbot certonly --standalone -d jam.yourdomain.example   # HTTP-01, port 80 free briefly
+# copy the hub binary (or use the Docker image), same flags as above
+```
+
+Everything else — flags, join info, systemd unit — is identical. The
+systemd unit below ships the cert paths as a template.
+
+## Docker (either option)
+
+```sh
+docker build -t jamjar-hub .
+docker run -d --name jamjar-hub --restart unless-stopped \
+  -p 9443:9443 -v /srv/jamjar:/data \
+  -v /etc/letsencrypt:/etc/letsencrypt:ro \
+  -e JAMJAR_TOKEN="pick-a-str…-one" \
+  jamjar-hub --addr 0.0.0.0:9443 --cert /etc/letsencrypt/live/jam.yourdomain.example/fullchain.pem --key /etc/letsencrypt/live/jam.yourdomain.example/privkey.pem
+```
+
+## Sharing a jam
+
+A jam is fully described by two strings:
+
+```
+URL:   wss://jam.yourdomain.example:9443
+Token: <your session key>
+```
+
+Send them to the band. Each player then:
+
+- **In REAPER (macOS controller):** `jamjar reaper --url wss://… --token ***
+  — launches REAPER with the plugin pointed at the hub.
+- **Standalone client:** `jamjar-client --name bob --url wss://… --token ***
+- **Windows:** same flags on the plugin/client builds.
+
+Player names must be unique per session (they name the stems). The hub
+records every interval; after the jam, `jamjar-pkg <session dir>` produces
+the zip bundle with aligned stems + click + REAPER project.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `Connection refused` | Port forward missing / hub bound to 127.0.0.1 — must be `0.0.0.0:9443` |
+| TLS error about certificate | Cert doesn't cover the hostname you typed; check `-d` name vs URL |
+| Hub warns `plain ws://` | Forgot `--cert/--key` — audio in the clear, fix before inviting anyone |
+| Joins rejected | Wrong token, or name already taken in this session |
+| Everyone drifts | Impossible by design (hub owns the grid) — but check NTP on player machines |
