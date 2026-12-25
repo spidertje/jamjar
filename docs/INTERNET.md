@@ -99,6 +99,22 @@ Player names must be unique per session (they name the stems). The hub
 records every interval; after the jam, `jamjar-pkg <session dir>` produces
 the zip bundle with aligned stems + click + REAPER project.
 
+## The session browser (web UI)
+
+Add `--http 0.0.0.0:9444` (and forward/serve that port the same way as
+9443) and the hub serves a session browser — live players, recorded
+sessions, mixdown previews, one-click bundle downloads. With `--cert`/
+`--key` it is HTTPS on the same certificate. The UI is **read-only and
+never shows the session token**: sending the join info stays your job,
+on purpose. Screenshot + details in the [README](../README.md).
+
+```
+GET /                session browser
+GET /api/state       JSON (live room + sessions on disk)
+GET /bundle/NAME     zip bundle (packaged on demand)
+GET /preview/NAME    mixdown.wav
+```
+
 ## Troubleshooting
 
 | Symptom | Likely cause |

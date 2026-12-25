@@ -64,6 +64,17 @@
 - Hosting plugins inside jamjar: multi-year DAW treadmill, not the product.
 
 ## Progress
+- **P3 session browser (web UI) 2026-12-25**: `--http ADDR` on the hub serves
+  a zero-dependency single-page UI (GET-only, TLS-aware — https when
+  `--cert/--key` is set): live room with connected-player dots, recorded
+  sessions (intervals/size/players from manifests+stems), inline dark mixdown
+  preview, and one-click **bundle .zip** (packaged on demand via `package()`,
+  reused when newer than the newest interval). Paths validated through the
+  engine slug policy; traversal test-proven; the UI never exposes the token.
+  Screenshots in docs/img (UI + terminal), README + INTERNET.md document it.
+  Test: hub unit suite 7/7 (incl. ui_routes: state, 400s, on-demand zip
+  magic, preview). UI never yet seen on a phone/real browser by a human —
+  next: friend jam.
 - **Internet-connect milestone 2026-12-25**: hub speaks **wss://** (`--cert`/
   `--key` PEM, rustls/ring, TLS 1.2+1.3; plain `ws://` stays for LAN and now
   WARNS when bound non-loopback without a cert). Connection handler made

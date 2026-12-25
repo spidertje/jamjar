@@ -28,6 +28,8 @@ use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_async, WebSocketStream};
 
+mod http;
+
 type Sink<S> = futures_util::stream::SplitSink<WebSocketStream<S>, Message>;
 type StemJob = (String, Grid, u64, Vec<f32>);
 
@@ -209,15 +211,8 @@ pub async fn run_with(
     bpm: f64,
     bpi: u32,
 ) -> std::io::Result<()> {
-    let addr = listener.local_addr()?;
     let hub = build_hub(dir, token, bpm, bpi)?;
-    let t0 = hub.room.lock().await.t0_millis;
-    println!("jamjar-hub v2 ws://{addr} dir={dir} bpm={bpm} bpi={bpi} t0={t0}");
-    while let Ok((stream, _)) = listener.accept().await {
-        let hub = hub.clone();
-        tokio::spawn(async move { handle_conn(Front::Plain(stream), hub).await });
-    }
-    Ok(())
+    serve_ws(listener, hub, None).await
 }
 
 /// Same hub over TLS: internet-facing join (`wss://`).
@@ -229,17 +224,33 @@ pub async fn run_with_tls(
     bpm: f64,
     bpi: u32,
 ) -> std::io::Result<()> {
-    let addr = listener.local_addr()?;
     let hub = build_hub(dir, token, bpm, bpi)?;
-    let t0 = hub.room.lock().await.t0_millis;
-    println!("jamjar-hub v2 wss://{addr} dir={dir} bpm={bpm} bpi={bpi} t0={t0}");
+    serve_ws(listener, hub, Some(acceptor)).await
+}
+
+/// Accept loop shared by ws:// and wss://; also used by the --http wiring.
+async fn serve_ws(
+    listener: TcpListener,
+    hub: Arc<Hub>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> std::io::Result<()> {
+    let addr = listener.local_addr()?;
+    let scheme = if tls.is_some() { "wss" } else { "ws" };
+    let (t0, bpm0, bpi0) = {
+        let r = hub.room.lock().await;
+        (r.t0_millis, r.grid.bpm, r.grid.bpi)
+    };
+    println!("jamjar-hub v2 {scheme}://{addr} dir={} bpm={bpm0} bpi={bpi0} t0={t0}", hub.dir);
     while let Ok((stream, _)) = listener.accept().await {
         let hub = hub.clone();
-        let acceptor = acceptor.clone();
+        let acceptor = tls.clone();
         tokio::spawn(async move {
-            match acceptor.accept(stream).await {
-                Ok(tls) => handle_conn(Front::Tls(Box::new(tls)), hub).await,
-                Err(e) => eprintln!("tls handshake: {e}"),
+            match acceptor {
+                Some(a) => match a.accept(stream).await {
+                    Ok(t) => handle_conn(Front::Tls(Box::new(t)), hub).await,
+                    Err(e) => eprintln!("tls handshake: {e}"),
+                },
+                None => handle_conn(Front::Plain(stream), hub).await,
             }
         });
     }
@@ -413,6 +424,7 @@ fn main() -> std::io::Result<()> {
     let mut bpi = 4u32;
     let mut cert: Option<String> = None;
     let mut key: Option<String> = None;
+    let mut http_addr: Option<String> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--addr" => {
@@ -448,6 +460,7 @@ fn main() -> std::io::Result<()> {
             }
             "--cert" => cert = Some(args.next().unwrap_or_else(|| die("--cert needs a value".into()))),
             "--key" => key = Some(args.next().unwrap_or_else(|| die("--key needs a value".into()))),
+            "--http" => http_addr = Some(args.next().unwrap_or_else(|| die("--http needs a value".into()))),
             other => eprintln!("jamjar-hub: unknown arg: {other}"),
         }
     }
@@ -482,10 +495,22 @@ fn main() -> std::io::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        match tls {
-            Some(a) => run_with_tls(listener, a, &dir, &token, bpm, bpi).await,
-            None => run_with(listener, &dir, &token, bpm, bpi).await,
+        let hub = build_hub(&dir, &token, bpm, bpi)?;
+        if let Some(h) = &http_addr {
+            let hl = tokio::net::TcpListener::bind(h).await?;
+            let hub2 = hub.clone();
+            let ui_tls = tls.clone();
+            tokio::spawn(async move {
+                if let Err(e) = http::serve_http(hl, hub2, ui_tls).await {
+                    eprintln!("jamjar UI: {e}");
+                }
+            });
+            println!(
+                "jamjar session browser on {}{h}",
+                if tls.is_some() { "https://" } else { "http://" }
+            );
         }
+        serve_ws(listener, hub, tls).await
     })
 }
 

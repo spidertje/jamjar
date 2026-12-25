@@ -7,7 +7,33 @@ loop jamming (NINJAM lineage): you play interval N while hearing
 everyone's interval N−1 over a shared click grid. Latency stops mattering —
 the bar is the buffer — and stems are aligned **by construction**.
 
-Status: P2 — hub + standalone client + CLAP plugin for REAPER. MIT.
+Status: P2 done — hub + standalone client + CLAP plugin for REAPER;
+P3 (bundles + session browser) underway. Internet play: see
+[docs/INTERNET.md](docs/INTERNET.md). MIT.
+
+![hub terminal](docs/img/hub-terminal.png)
+
+## Session browser & bundles
+
+Start the hub with `--http` and you get a web UI (over HTTPS when the hub
+runs with `--cert/--key`): the live room with connected players, every
+recorded session with length/size/player chips, an inline **mixdown
+preview** you can play right there, and a **bundle .zip** button.
+
+![jamjar session browser](docs/img/hub-ui.png)
+
+A bundle is the post-jam product, built on demand by `jamjar-pkg`
+(also available standalone): grid-aligned **stems per player** (missed
+intervals stay silence — stems can never drift against each other), a
+reference **click** track, a 16-bit **mixdown** you can text to anyone,
+and a minimal **`jamjar.rpp`** — open it in REAPER and the whole jam is
+there, tempo set, every track aligned at zero. One zip, no manual work.
+
+```sh
+jamjar-hub --addr 127.0.0.1:9443 --dir ./sessions/live --http 127.0.0.1:9444
+# browse http://127.0.0.1:9444 — or package by hand:
+jamjar-pkg ./sessions/live --out ./bundles
+```
 
 ## REAPER on macOS (the easy lane)
 
