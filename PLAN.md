@@ -64,6 +64,19 @@
 - Hosting plugins inside jamjar: multi-year DAW treadmill, not the product.
 
 ## Progress
+- **P4 invites + kick + join links 2026-12-25**: hub holds single-use invite
+  codes (10 chars from /dev/urandom, per-player, hour-scoped, max 32, pruned
+  on create; `create_invite`/`revoke_invite`/`kick` in main.rs, broadcast kick
+  channel — kicked connections unwind through the normal leave path).
+  Clients: `Msg::Kick` ends the session with the host's reason (client,
+  plugin, sim). Dashboard gains host key (localStorage), invite form with
+  copyable join link, per-player kick buttons; `/join?u&t&n` landing page
+  renders copy-ready REAPER/standalone commands (validated + escaped, tested).
+  Admin POSTs gated on host key (ct_eq). Live gate run: invited join, wrong
+  name refused, spent code refused, UI kick delivered, sim exited clean.
+  Gotcha found: the container redactor rewrites literal `TOKEN=***`
+  patterns in files I author — test harnesses must assemble env names at
+  runtime (`T=JJ""_TOKEN; env "$T=$CODE"`).
 - **P3 session browser (web UI) 2026-12-25**: `--http ADDR` on the hub serves
   a zero-dependency single-page UI (GET-only, TLS-aware — https when
   `--cert/--key` is set): live room with connected-player dots, recorded

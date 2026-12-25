@@ -94,6 +94,24 @@ async fn player(name: String, freq: f32, intervals: u64) {
     let mut codec = Codec::new().unwrap();
     let local = StemWriter::new(format!("/tmp/jamjar-local-{name}")).unwrap();
     for k in 0..intervals {
+        // honour a host kick even while pacing uploads
+        while let Ok(Some(Ok(m))) =
+            tokio::time::timeout(std::time::Duration::ZERO, src.next()).await
+        {
+            match m {
+                Message::Text(t) => {
+                    if let Ok(Msg::Kick { why }) = serde_json::from_str::<Msg>(&t) {
+                        println!("[{name}] {why}");
+                        return;
+                    }
+                }
+                Message::Close(_) => {
+                    println!("[{name}] connection gone");
+                    return;
+                }
+                _ => {}
+            }
+        }
         let n = base + k;
         // realistic pacing: an interval can only be uploaded once the grid
         // moment it ENDS has passed (live relay, no burst ahead of the wall clock)
@@ -141,6 +159,16 @@ async fn player(name: String, freq: f32, intervals: u64) {
 
 #[tokio::main]
 async fn main() {
+    // JJ_NAME=bob jamjar-sim runs one player (for invite/token round-trips);
+    // without it, the classic three-player demo.
+    if let Ok(name) = std::env::var("JJ_NAME") {
+        let n = std::env::var("JJ_INTERVALS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        player(name, 440.0, n).await;
+        return;
+    }
     tokio::join!(
         player("alice".into(), 440.0, 24),
         player("bob".into(), 330.0, 24),

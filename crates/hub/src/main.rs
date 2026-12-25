@@ -113,6 +113,10 @@ struct Room {
     t0_millis: u64,
     players: Vec<String>,
     tx: broadcast::Sender<Message>,
+    /// single-use invite codes: code -> (player, expiry ms). Any invite is
+    /// accepted where the master token is, but only for its own player name.
+    invites: std::collections::HashMap<String, (String, u64)>,
+    kick_tx: broadcast::Sender<(String, String)>,
 }
 
 struct Hub {
@@ -263,6 +267,7 @@ fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<
     let start = now_millis() + 1000;
     let t0_millis = start - (start % 1000);
     let (tx, _) = broadcast::channel::<Message>(256);
+    let (kick_tx, _) = broadcast::channel::<(String, String)>(64);
     Ok(Arc::new(Hub {
         room: Mutex::new(Room {
             token: token.to_string(),
@@ -274,6 +279,8 @@ fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<
             t0_millis,
             players: Vec::new(),
             tx,
+            invites: std::collections::HashMap::new(),
+            kick_tx,
         }),
         stems_tx: spawn_stem_writer(dir)?,
         dir: dir.to_string(),
@@ -306,10 +313,27 @@ where
         return;
     }
     {
-        let r = hub.room.lock().await;
-        if room_name != "session" || !ct_eq(&tok, &r.token) {
+        let mut r = hub.room.lock().await;
+        if room_name != "session" {
+            drop(r);
             send_err(&mut sink, "bad room or token").await;
             return;
+        }
+        if ct_eq(&tok, &r.token) {
+            // master session key: joins as any free name
+        } else {
+            let ok = r
+                .invites
+                .get(&tok)
+                .map(|(p, exp)| p == &name && *exp > now_millis())
+                .unwrap_or(false);
+            if !ok {
+                let known = r.invites.contains_key(&tok);
+                drop(r);
+                send_err(&mut sink, if known { "invite is spent, expired, or for another player" } else { "bad room or token" }).await;
+                return;
+            }
+            r.invites.remove(&tok); // spent
         }
     }
 
@@ -343,6 +367,7 @@ where
         .unwrap()
     };
     let mut rx = hub.room.lock().await.tx.subscribe();
+    let mut kx = hub.room.lock().await.kick_tx.subscribe();
     if !send(&mut sink, Message::text(welcome)).await {
         return;
     }
@@ -382,6 +407,15 @@ where
                     _ => break,
                 }
             }
+            kick = kx.recv() => {
+                if let Ok((who, why)) = kick {
+                    if who == name {
+                        let m = serde_json::to_string(&Msg::Kick { why }).unwrap();
+                        send(&mut sink, Message::text(m)).await;
+                        break;
+                    }
+                }
+            }
             relay = rx.recv() => {
                 match relay {
                     Ok(m) => { if !send(&mut sink, m).await { break; } }
@@ -407,6 +441,67 @@ where
     }
     write_manifest(&hub);
     println!("player left: {name}");
+}
+
+/// Create a single-use invite for `player`, valid for `hours`. Returns the
+/// code clients put in the usual token field.
+pub(crate) async fn create_invite(hub: &Hub, player: &str, hours: f64) -> Option<String> {
+    if !valid_name(player) {
+        return None;
+    }
+    let code = gen_code();
+    let mut r = hub.room.lock().await;
+    let now = now_millis();
+    r.invites.retain(|_, (_, exp)| *exp > now);
+    if r.invites.len() >= 32 {
+        return None;
+    }
+    r.invites
+        .insert(code.clone(), (player.to_string(), now + (hours * 3.6e6) as u64));
+    Some(code)
+}
+
+pub(crate) async fn revoke_invite(hub: &Hub, code: &str) -> bool {
+    hub.room.lock().await.invites.remove(code).is_some()
+}
+
+/// Ask a connected player to leave; true if that name is in the room.
+/// The connection sends Kick, then unwinds through the normal leave path
+/// (stem list + PlayerLeft broadcast + manifest) exactly like a disconnect.
+pub(crate) async fn kick(hub: &Hub, name: &str, why: &str) -> bool {
+    let r = hub.room.lock().await;
+    if !r.players.iter().any(|p| p == name) {
+        return false;
+    }
+    r.kick_tx
+        .send((name.to_string(), why.to_string()))
+        .ok();
+    true
+}
+
+/// 10-char invite code from [a-z2-9] over OS randomness.
+fn gen_code() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let ok = match std::fs::File::open("/dev/urandom") {
+        // read_exact 16 bytes; fs::read would try to drain the infinite file
+        Ok(mut f) => f.read_exact(&mut bytes).is_ok(),
+        Err(_) => false,
+    };
+    if !ok {
+        // last-resort fallback (no /dev/urandom): weak but never silent
+        let t = now_millis();
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((t >> (i % 8 * 8)) ^ (i as u64 * 31)) as u8;
+        }
+        eprintln!("WARNING: gen_code without /dev/urandom: invite codes are weak");
+    }
+    const A: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+    bytes
+        .iter()
+        .map(|b| A[(*b as usize) % A.len()] as char)
+        .take(10)
+        .collect()
 }
 
 fn die(msg: String) -> ! {
@@ -495,13 +590,17 @@ fn main() -> std::io::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
+        let ws_hint = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| addr.clone());
         let hub = build_hub(&dir, &token, bpm, bpi)?;
         if let Some(h) = &http_addr {
             let hl = tokio::net::TcpListener::bind(h).await?;
             let hub2 = hub.clone();
             let ui_tls = tls.clone();
             tokio::spawn(async move {
-                if let Err(e) = http::serve_http(hl, hub2, ui_tls).await {
+                if let Err(e) = http::serve_http(hl, hub2, ui_tls, ws_hint).await {
                     eprintln!("jamjar UI: {e}");
                 }
             });
@@ -560,6 +659,56 @@ mod tests {
                 other => panic!("no reply: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn invite_flow_and_kick() {
+        // build a hub we hold a handle to (hub() hides it inside run_with)
+        let dir = std::env::temp_dir().join(format!("jjinv{}", std::process::id()));
+        let hub = build_hub(dir.to_str().unwrap(), "testtok", 120.0, 4).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        {
+            let h = hub.clone();
+            tokio::spawn(async move {
+                while let Ok((s, _)) = listener.accept().await {
+                    let h = h.clone();
+                    tokio::spawn(async move { handle_conn(s, h).await });
+                }
+            });
+        }
+        // invite code works as the token, only for its player, only once
+        let code = create_invite(&hub, "dave", 1.0).await.unwrap();
+        let (mut ws, m) = ws_join(&addr, "dave", &code).await;
+        assert!(matches!(m, Msg::Welcome { .. }), "got {m:?}");
+        let code2 = create_invite(&hub, "dave", 1.0).await.unwrap();
+        let (_ws2, m) = ws_join(&addr, "eve", &code2).await;
+        assert!(matches!(m, Msg::Error { .. }), "wrong name: {m:?}");
+        let (_ws3, m) = ws_join(&addr, "dave", &code).await;
+        assert!(matches!(m, Msg::Error { .. }), "spent code: {m:?}");
+        // master key still joins freely
+        let (_ws4, m) = ws_join(&addr, "alice", "testtok").await;
+        assert!(matches!(m, Msg::Welcome { .. }));
+        // kick lands on dave's live socket as Msg::Kick, then closes
+        assert!(kick(&hub, "dave", "bye").await);
+        let mut saw_kick = false;
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(t) = msg {
+                if let Ok(m) = serde_json::from_str::<Msg>(&t) {
+                    if matches!(m, Msg::Kick { .. }) {
+                        saw_kick = true;
+                    }
+                }
+            }
+            if saw_kick {
+                break;
+            }
+        }
+        assert!(saw_kick, "no Kick delivered");
+        // after the socket unwinds, dave is out of the room
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(!hub.room.lock().await.players.iter().any(|p| p == "dave"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

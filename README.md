@@ -22,6 +22,19 @@ preview** you can play right there, and a **bundle .zip** button.
 
 ![jamjar session browser](docs/img/hub-ui.png)
 
+**Invites, kick, join links.** Enter your host key once (top right — it is
+stored only in your browser) and the dashboard gains host powers: create a
+**one-use invite** for a named player (works wherever the session key works,
+expires on its own, revocable), **kick** anyone from the live room, revoke
+invites. Each invite comes with a **join link** — the bandmate opens it and
+gets copy-ready commands for REAPER (macOS) or the standalone client, with
+their name filled in:
+
+![join page](docs/img/hub-join.png)
+
+Only the invite holder's name can join on that code, and only once; visitors
+without the host key can browse but change nothing.
+
 A bundle is the post-jam product, built on demand by `jamjar-pkg`
 (also available standalone): grid-aligned **stems per player** (missed
 intervals stay silence — stems can never drift against each other), a

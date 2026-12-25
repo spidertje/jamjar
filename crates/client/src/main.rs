@@ -530,6 +530,7 @@ fn main() -> Result<(), String> {
                                 match m {
                                     Msg::PlayerJoined { player } => eprintln!("+ {player} joined"),
                                     Msg::PlayerLeft { player } => eprintln!("- {player} left"),
+                                    Msg::Kick { why } => return Err(why),
                                     _ => {}
                                 }
                             }

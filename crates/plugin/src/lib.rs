@@ -621,6 +621,9 @@ fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Re
                 }
             }
             Ok(WsMsg::Text(t)) => {
+                if let Ok(Msg::Kick { why }) = serde_json::from_str::<Msg>(t.as_str()) {
+                    return Err(why);
+                }
                 if let Ok(Msg::Pong { t0, t1, t2 }) = serde_json::from_str(t.as_str()) {
                     let s = Sample {
                         t0,

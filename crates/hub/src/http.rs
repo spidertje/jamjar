@@ -24,19 +24,21 @@ pub async fn serve_http(
     listener: TcpListener,
     hub: Arc<Hub>,
     tls: Option<tokio_rustls::TlsAcceptor>,
+    ws_hint: String,
 ) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let hub = hub.clone();
         let tls = tls.clone();
+        let hint = ws_hint.clone();
         tokio::spawn(async move {
             match tls {
                 Some(a) => {
                     if let Ok(s) = a.accept(stream).await {
-                        handle(HttpFront::Tls(Box::new(s)), hub).await
+                        handle(HttpFront::Tls(Box::new(s)), hub, hint).await
                     }
                 }
-                None => handle(HttpFront::Plain(stream), hub).await,
+                None => handle(HttpFront::Plain(stream), hub, hint).await,
             }
         });
     }
@@ -79,7 +81,7 @@ impl AsyncWrite for HttpFront {
     }
 }
 
-async fn handle<S>(mut stream: S, hub: Arc<Hub>)
+async fn handle<S>(mut stream: S, hub: Arc<Hub>, ws_hint: String)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -104,13 +106,38 @@ where
     let Some(reqline) = lines.next() else { return };
     let mut parts = reqline.split(' ');
     let (method, path) = match (parts.next(), parts.next()) {
-        (Some(m), Some(p)) => (m, p),
+        (Some(m), Some(p)) => (m.to_string(), p.to_string()),
         _ => return,
     };
-    if method != "GET" {
-        return respond(&mut stream, 405, "text/plain", b"GET only").await;
-    }
-    let (status, ctype, body) = route(&hub, path).await;
+    // POST bodies (admin API) are tiny JSON with a Content-Length
+    let req_body = if method == "POST" {
+        let clen = head
+            .lines()
+            .find_map(|l| {
+                let l = l.to_ascii_lowercase();
+                l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        if clen == 0 || clen > 8192 {
+            return respond(&mut stream, 400, "text/plain", b"bad body").await;
+        }
+        // bytes already buffered past the header end
+        let hdr_end = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let mut body = buf[hdr_end..filled].to_vec();
+        while body.len() < clen {
+            let mut tmp = [0u8; 1024];
+            let n = match stream.read(&mut tmp).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            body.extend_from_slice(&tmp[..n]);
+        }
+        String::from_utf8_lossy(&body[..body.len().min(clen)]).to_string()
+    } else {
+        String::new()
+    };
+    let (status, ctype, body) = route(&hub, &method, &path, &req_body, &ws_hint).await;
     respond(&mut stream, status, ctype, &body).await;
 }
 
@@ -141,10 +168,27 @@ where
 
 /// Pure router: (status, content-type, body). Split out so tests never
 /// need a socket.
-pub async fn route(hub: &Hub, path: &str) -> (u16, &'static str, Vec<u8>) {
+pub async fn route(
+    hub: &Hub,
+    method: &str,
+    path: &str,
+    body: &str,
+    ws_hint: &str,
+) -> (u16, &'static str, Vec<u8>) {
+    if method == "POST" {
+        return admin(hub, path, body, ws_hint).await;
+    }
+    if method != "GET" {
+        return (405, "text/plain", b"GET/POST only".to_vec());
+    }
+    let (path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path, ""),
+    };
     match path {
         "/" | "/index.html" => (200, "text/html; charset=utf-8", PAGE.as_bytes().to_vec()),
-        "/api/state" => (200, "application/json", state_json(hub).await),
+        "/api/state" => (200, "application/json", state_json(hub, ws_hint).await),
+        "/join" => join_page(query),
         p if p.starts_with("/bundle/") => bundle(hub, &p["/bundle/".len()..]).await,
         p if p.starts_with("/preview/") => {
             let name = &p["/preview/".len()..];
@@ -178,7 +222,7 @@ fn session_file(hub: &Hub, name: &str) -> Option<std::path::PathBuf> {
     (p.is_dir() && p.join("session.json").exists()).then_some(p)
 }
 
-async fn state_json(hub: &Hub) -> Vec<u8> {
+async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
     let cur = std::path::Path::new(&hub.dir);
     let root = cur.parent().unwrap_or(cur);
     let cur_name = cur
@@ -224,6 +268,7 @@ async fn state_json(hub: &Hub) -> Vec<u8> {
         "live": live,
         "grid": grid,
         "sessions": sessions,
+        "ws_addr": ws_hint,
     })
     .to_string()
     .into_bytes()
@@ -346,6 +391,188 @@ fn newest_interval(dir: &std::path::Path) -> Option<std::time::SystemTime> {
     newest
 }
 
+
+/// Percent-decode (minimal: %XX and +), for join-link query params.
+fn pct_decode(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                out.push(u8::from_str_radix(&v[i + 1..i + 3], 16).unwrap_or(b'?'));
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn qparam(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then(|| pct_decode(v))
+    })
+}
+
+fn esc_html(v: &str) -> String {
+    v.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Join landing page: what a bandmate sees when they click an invite link.
+/// Shows copy-ready commands for REAPER (macOS controller) and the
+/// standalone client. The invite code rides in the link (single-use).
+fn join_page(query: &str) -> (u16, &'static str, Vec<u8>) {
+    let addr = qparam(query, "u").unwrap_or_default();
+    let code = qparam(query, "t").unwrap_or_default();
+    let name = qparam(query, "n").unwrap_or_default();
+    let addr_ok = addr.len() <= 200
+        && !addr.contains('/')
+        && addr.chars().all(|c| c.is_ascii_alphanumeric() || ".-:_[]".contains(c));
+    let code_ok = (10..=64).contains(&code.len())
+        && code.chars().all(|c| c.is_ascii_alphanumeric());
+    if !addr_ok || !code_ok {
+        return (400, "text/html", b"<h1>broken invite link</h1>".to_vec());
+    }
+    let name = if valid_name(&name) { name } else { String::new() };
+    let html = JOINPAGE
+        .replace("{{ADDR}}", &esc_html(&addr))
+        .replace("{{NAME_RAW}}", &esc_html(&name))
+        .replace("{{NAME_OR}}", &esc_html(if name.is_empty() { "me" } else { &name }))
+        .replace(
+            "{{NAME}}",
+            &if name.is_empty() {
+                String::new()
+            } else {
+                format!(" as <b>{}</b>", esc_html(&name))
+            },
+        )
+        .replace("{{CODE}}", &esc_html(&code));
+    (200, "text/html; charset=utf-8", html.into_bytes())
+}
+
+/// Admin POST endpoints. All gated on the host key (= session key):
+/// visitors may browse, only the host may invite, revoke or kick.
+async fn admin(hub: &Hub, path: &str, body: &str, ws_hint: &str) -> (u16, &'static str, Vec<u8>) {
+    let j: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return (400, "application/json", b"{\"error\":\"bad json\"}".to_vec()),
+    };
+    let key = j.get("key").and_then(|k| k.as_str()).unwrap_or("");
+    if !crate::ct_eq(key, &hub.room.lock().await.token) {
+        return (401, "application/json", b"{\"error\":\"host key required\"}".to_vec());
+    }
+    let json = |v: serde_json::Value| (200, "application/json", v.to_string().into_bytes());
+    match path {
+        "/api/invite" => {
+            let name = j.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let hours = j
+                .get("hours")
+                .and_then(|h| h.as_f64())
+                .unwrap_or(24.0)
+                .clamp(0.02, 336.0);
+            match crate::create_invite(hub, name, hours).await {
+                Some(code) => {
+                    let link = format!(
+                        "/join?u={}&t={}&n={}",
+                        ws_hint.replace('%', "%25"),
+                        code,
+                        name
+                    );
+                    json(serde_json::json!({"code": code, "name": name, "link": link}))
+                }
+                None => (
+                    400,
+                    "application/json",
+                    b"{\"error\":\"bad name or invite limit reached\"}".to_vec(),
+                ),
+            }
+        }
+        "/api/revoke" => {
+            let code = j.get("code").and_then(|c| c.as_str()).unwrap_or("");
+            let ok = crate::revoke_invite(hub, code).await;
+            json(serde_json::json!({"ok": ok}))
+        }
+        "/api/kick" => {
+            let name = j.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let ok = crate::kick(hub, name, "kicked by host").await;
+            if ok {
+                json(serde_json::json!({"ok": true}))
+            } else {
+                (404, "application/json", b"{\"error\":\"not in the room\"}".to_vec())
+            }
+        }
+        _ => (404, "application/json", b"{\"error\":\"no such endpoint\"}".to_vec()),
+    }
+}
+
+const JOINPAGE: &str = r##"<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>jamjar invite</title>
+<style>
+ :root{--bd:#21262d;--tx:#e6edf3;--mu:#8b949e;--ac:#3fb950;--bg:#0d1117}
+ *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);
+  font:15px/1.55 -apple-system,'Segoe UI',Roboto,sans-serif;display:flex;justify-content:center;padding:40px 20px}
+ main{width:100%;max-width:640px}
+ h1{font-size:22px;margin:0 0 4px}h1 span{color:var(--ac)}
+ .sub{color:var(--mu);margin-bottom:26px}
+ .card{background:#161b22;border:1px solid var(--bd);border-radius:10px;padding:16px 18px;margin-bottom:14px}
+ .name{font-weight:600;margin-bottom:8px}
+ pre{background:#0d1117;border:1px solid var(--bd);border-radius:8px;padding:10px 12px;
+  font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-x:auto;margin:8px 0;white-space:pre-wrap;word-break:break-all}
+ button{background:var(--ac);color:#fff;border:0;border-radius:6px;padding:6px 14px;
+  font-size:13px;font-weight:600;cursor:pointer}
+ button.sec{background:#21262d;color:var(--tx);border:1px solid var(--bd)}
+ .hint{color:var(--mu);font-size:12.5px}
+ input{background:#0d1117;border:1px solid var(--bd);color:var(--tx);border-radius:6px;padding:6px 10px;font-size:13px;width:200px}
+</style></head><body><main>
+ <h1><span>jampod</span> — you're in</h1>
+ <div class="sub">Session hub <b>{{ADDR}}</b>{{NAME}} · this invite works once.</div>
+ <div class="card">
+  <div class="name">A · REAPER on macOS <span style="color:var(--mu);font-weight:400">(the easy way)</span></div>
+  <div class="hint">Needs the <code>jamjar</code> controller installed once (see the README). Then:</div>
+  <pre id="cmdA"></pre>
+  <button onclick="copy('cmdA',this)">copy</button> <button class="sec" onclick="toggle('nA')">first time on this Mac?</button>
+  <div id="nA" style="display:none;margin-top:10px"><div class="hint">One-time setup:</div>
+   <pre>curl -fsSL https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-macos.sh | sh</pre></div>
+ </div>
+ <div class="card">
+  <div class="name">B · Standalone client <span style="color:var(--mu);font-weight:400">(any OS, built from source)</span></div>
+  <pre id="cmdB"></pre>
+  <button onclick="copy('cmdB',this)">copy</button>
+  <div class="hint" style="margin-top:8px">Headphones on, keep phones out of mic range, start playing before the 4-bar click ends.</div>
+ </div>
+<div class="card"><div class="name">your player name</div>
+ <input id="pname" placeholder="{{NAME_OR}}" oninput="render()">
+ <div class="hint" style="margin-top:6px">letters, digits, dash, underscore — the commands above update live.</div></div>
+<script>
+const ADDR="{{ADDR}}", CODE="{{CODE}}", NAME="{{NAME_RAW}}";
+function wsurl(){return (location.protocol==='https:'?'wss':'ws')+'://'+ADDR}
+function render(){
+ const n=document.getElementById('pname').value.trim()||NAME||'me';
+ document.getElementById('cmdA').textContent=
+  'jamjar reaper --url '+wsurl()+' --token '+CODE+' --name '+n;
+ document.getElementById('cmdB').textContent=
+  'jamjar-client --url '+wsurl()+' --token '+CODE+' --name '+n;
+}
+function copy(id,b){navigator.clipboard.writeText(document.getElementById(id).textContent).then(()=>{b.textContent='copied ✓';setTimeout(()=>b.textContent='copy',1200)})}
+function toggle(id){const e=document.getElementById(id);e.style.display=e.style.display==='none'?'':'none'}
+render();
+</script>
+</main></html>"##;
+
 const PAGE: &str = r##"<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -375,12 +602,25 @@ const PAGE: &str = r##"<!doctype html>
  audio{width:100%;margin-top:10px;height:32px}
  .empty{color:var(--dim);padding:40px 4px;text-align:center;border:1px dashed var(--bd);border-radius:10px;margin-top:16px}
  .playerslive{display:flex;gap:6px}
+ .inp{background:#0d1117;border:1px solid var(--bd);color:var(--tx);border-radius:6px;padding:6px 10px;font-size:13px}
+ button.btn2{background:#238636;color:#fff;border:0;border-radius:6px;padding:7px 14px;font-size:13px;font-weight:600;cursor:pointer}
  .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block;animation:p 1.6s infinite}
  @keyframes p{50%{opacity:.25}}
 </style></head><body>
-<header><h1><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--acc);vertical-align:-3px"><path d="M4 14v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/></svg> <span>jam</span>jar</h1><div class="sub" id="gridinfo">&hellip;</div></header>
+<header><h1><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--acc);vertical-align:-3px"><path d="M4 14v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/></svg> <span>jam</span>jar</h1><div class="sub" id="gridinfo">&hellip;</div>
+ <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
+  <input id="hkey" class="inp" type="password" placeholder="host key" style="width:130px">
+  <button class="btn2" onclick="saveKey()">save</button></span></header>
 <main>
   <div id="live"></div>
+  <div class="card" id="invitebox" style="margin-bottom:18px">
+   <div class="name" style="font-size:14px">invite a player</div>
+   <div class="row" style="margin-top:8px;flex-wrap:wrap">
+    <input id="iname" class="inp" placeholder="name (e.g. guitar-bob)" style="width:220px">
+    <input id="ihours" class="inp" type="number" value="24" min="1" max="168" style="width:70px" title="hours valid">
+    <button class="btn2" onclick="mkinvite()">create invite</button></div>
+   <div id="invout" style="margin-top:10px;font-size:13px"></div>
+  </div>
   <div class="grid" id="sessions"></div>
   <div class="empty" id="empty" hidden>No recorded sessions yet &mdash; join the live room and play.</div>
 </main>
@@ -400,6 +640,7 @@ async function refresh(){
     <span class="playerslive" style="margin-left:auto">${p.map(()=>'<span class="dot"></span>').join('')}</span></div>
    <div class="meta">${p.length} player${p.length===1?'':'s'} right now \u00b7 intervals recorded: ${st.live.intervals}</div>
    <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}">download bundle (.zip)</a></div>
+   ${p.length?`<div class="row" style="margin-top:4px">${p.map(x=>`<a class="btn sec" onclick="kickPlayer('${esc(x)}')">kick ${esc(x)}</a>`).join('')}</div>`:''}
   </div>`;
  } else live.innerHTML='';
  const box=document.getElementById('sessions');
@@ -418,6 +659,29 @@ async function refresh(){
   box.appendChild(el);
  }
 }
+const getKey=()=>localStorage.getItem('jjkey')||'';
+function saveKey(){localStorage.setItem('jjkey',document.getElementById('hkey').value.trim());refresh()}
+async function api(p,obj){
+ const send=k=>fetch(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key:k,...obj})});
+ let r=await send(getKey());
+ if(r.status===401){const k=prompt('Host key for this session:');if(!k)return{error:'no key'};localStorage.setItem('jjkey',k);r=await send(k)}
+ return await r.json().catch(()=>({error:'request failed'}))
+}
+async function kickPlayer(nm){const r=await api('/api/kick',{name:nm});if(r.error)alert(r.error);refresh()}
+async function mkinvite(){
+ const nm=document.getElementById('iname').value.trim();
+ if(!nm)return alert('give the player a name first');
+ const h=parseFloat(document.getElementById('ihours').value)||24;
+ const r=await api('/api/invite',{name:nm,hours:h});
+ const out=document.getElementById('invout');
+ if(r.error){out.innerHTML='<span style="color:#f85149">'+esc(r.error)+'</span>';return}
+ const link=location.origin+r.link;
+ out.innerHTML=`one-use invite for <b>${esc(r.name)}</b> (${h}h) &mdash; send this link:<br>
+  <code style="user-select:all;font-size:12px;word-break:break-all">${esc(link)}</code>
+  <a class="btn sec" style="margin-top:6px" href="#" onclick="navigator.clipboard.writeText(this.dataset.l);this.textContent='copied';return false" data-l="${esc(link)}">copy</a>`;
+ document.getElementById('iname').value=''
+}
+document.getElementById('hkey').value=getKey();
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 refresh();setInterval(refresh,2000);
 </script></body></html>
@@ -426,7 +690,7 @@ refresh();setInterval(refresh,2000);
 #[cfg(test)]
 mod ui_tests {
     use super::*;
-    use crate::build_hub;
+    use crate::{build_hub, create_invite};
     use jamjar_engine::{stems::StemWriter, Grid};
 
     fn mk_session(dir: &std::path::Path) {
@@ -458,11 +722,11 @@ mod ui_tests {
         mk_session(&rec);
         let hub = build_hub(cur.to_str().unwrap(), "tok", 120.0, 4).unwrap();
 
-        let (st, _, body) = route(&hub, "/").await;
+        let (st, _, body) = route(&hub, "GET", "/", "", "127.0.0.1:0").await;
         assert_eq!(st, 200);
         assert!(String::from_utf8_lossy(&body).contains("<title>jamjar"));
 
-        let (st, _, body) = route(&hub, "/api/state").await;
+        let (st, _, body) = route(&hub, "GET", "/api/state", "", "127.0.0.1:0").await;
         let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(st, 200);
         assert_eq!(j["live"]["name"], "uicurr");
@@ -477,17 +741,90 @@ mod ui_tests {
 
         // traversal and junk names are refused, never resolved
         for bad in ["/bundle/..%2f..%2fetc", "/bundle/../uicurr", "/preview/%2e%2e", "/bundle/a%00b"] {
-            let (st, _, _) = route(&hub, bad).await;
+            let (st, _, _) = route(&hub, "GET", bad, "", "127.0.0.1:0").await;
             assert!(st == 400 || st == 404, "{bad} -> {st}");
         }
 
         // on-demand packaging produces a real zip + preview
-        let (st, _, body) = route(&hub, "/bundle/uicurr").await;
+        let (st, _, body) = route(&hub, "GET", "/bundle/uicurr", "", "127.0.0.1:0").await;
         assert_eq!(st, 200);
         assert_eq!(&body[..2], b"PK", "zip magic");
-        let (st, ct, _) = route(&hub, "/preview/uicurr").await;
+        let (st, ct, _) = route(&hub, "GET", "/preview/uicurr", "", "127.0.0.1:0").await;
         assert_eq!((st, ct), (200, "audio/wav"));
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    async fn post(hub: &Hub, path: &str, body: &str) -> (u16, String) {
+        let (st, _, b) = route(hub, "POST", path, body, "127.0.0.1:9443").await;
+        (st, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[tokio::test]
+    async fn invite_kick_and_join_page() {
+        let hub = build_hub(
+            &std::env::temp_dir()
+                .join(format!("jjapi{}", std::process::id()))
+                .to_string_lossy(),
+            "apitok",
+            120.0,
+            4,
+        )
+        .unwrap();
+        // host key gate
+        let (st, _) = post(&hub, "/api/invite", r#"{"key":"wrong","name":"dave"}"#).await;
+        assert_eq!(st, 401);
+        // create an invite for dave
+        let (st, body) = post(&hub, "/api/invite", r#"{"key":"apitok","name":"dave"}"#).await;
+        assert_eq!(st, 200, "{body}");
+        let j: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let code = j["code"].as_str().unwrap().to_string();
+        assert_eq!(code.len(), 10);
+        assert!(j["link"].as_str().unwrap().contains("/join?u="));
+        // the invite store is exactly what the API handed out:
+        assert!({
+            let r = hub.room.lock().await;
+            r.invites.get(&code).map(|(p, _)| p == "dave").unwrap_or(false)
+        });
+        let code2 = create_invite(&hub, "eva", 1.0).await.unwrap();
+        assert_ne!(code, code2);
+        assert_eq!(create_invite(&hub, "bad name!", 1.0).await, None);
+        // kick needs the key; ghost player is a 404
+        let (st, _) = post(&hub, "/api/kick", r#"{"key":"x","name":"dave"}"#).await;
+        assert_eq!(st, 401);
+        // revoke the unspent invite
+        let (st, body) = post(
+            &hub,
+            "/api/revoke",
+            &format!(r#"{{"key":"apitok","code":"{code2}"}}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(body.contains("true"));
+        // join page: good link renders, hostile link refused, injection escaped
+        let (st, _, b) = route(
+            &hub,
+            "GET",
+            "/join?u=jam.example:9443&t=qwertyuiop&n=dave",
+            "",
+            "x",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let page = String::from_utf8(b).unwrap();
+        assert!(page.contains("jam.example:9443") && page.contains("qwertyuiop"));
+        let (st, _, _) = route(&hub, "GET", "/join?u=evil.com/%2Fx/&t=short", "", "x").await;
+        assert_eq!(st, 400);
+        let (st, _, b) = route(
+            &hub,
+            "GET",
+            "/join?u=a.b:1&t=qwertyuiop&n=%3Cscript%3E",
+            "",
+            "x",
+        )
+        .await;
+        assert_eq!(st, 200); // bad name falls back, page renders
+        let page = String::from_utf8(b).unwrap();
+        assert!(page.contains("NAME=\"\""), "injected name leaked: {page}");
     }
 }

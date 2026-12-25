@@ -37,6 +37,9 @@ pub enum Msg {
     PlayerLeft {
         player: String,
     },
+    Kick {
+        why: String,
+    },
 }
 
 /// Clients must reject nonsensical grids (bpm=0/NaN panics frame math).

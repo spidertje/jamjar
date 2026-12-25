@@ -104,15 +104,26 @@ the zip bundle with aligned stems + click + REAPER project.
 Add `--http 0.0.0.0:9444` (and forward/serve that port the same way as
 9443) and the hub serves a session browser — live players, recorded
 sessions, mixdown previews, one-click bundle downloads. With `--cert`/
-`--key` it is HTTPS on the same certificate. The UI is **read-only and
-never shows the session token**: sending the join info stays your job,
-on purpose. Screenshot + details in the [README](../README.md).
+`--key` it is HTTPS on the same certificate. The page itself **never
+displays the session token**. Host actions (invite, revoke, kick) are
+POST endpoints gated on the host key sent by *your* browser — guests
+without it can only browse, so forwarding 9444 is safe to hand to bandmates.
+
+Best practice for joining people over the internet: create a **one-use
+invite** per person instead of sharing the session key. If an invite link
+leaks it joins exactly one player under one name and self-destructs; you
+can revoke it before that even. Kicking is instant: the player gets a Kick
+message and their client exits with the reason.
 
 ```
-GET /                session browser
-GET /api/state       JSON (live room + sessions on disk)
-GET /bundle/NAME     zip bundle (packaged on demand)
-GET /preview/NAME    mixdown.wav
+GET  /                session browser
+GET  /api/state       JSON (live room + sessions on disk + ws address)
+GET  /join?u=..&t=..&n=..   bandmate landing page for an invite link
+GET  /bundle/NAME     zip bundle (packaged on demand)
+GET  /preview/NAME    mixdown.wav
+POST /api/invite      {key,name,hours?}  -> one-use code + join link
+POST /api/revoke      {key,code}
+POST /api/kick        {key,name}
 ```
 
 ## Troubleshooting
