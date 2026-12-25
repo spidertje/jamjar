@@ -537,9 +537,15 @@ const JOINPAGE: &str = r##"<!doctype html>
  button.sec{background:#21262d;color:var(--tx);border:1px solid var(--bd)}
  .hint{color:var(--mu);font-size:12.5px}
  input{background:#0d1117;border:1px solid var(--bd);color:var(--tx);border-radius:6px;padding:6px 10px;font-size:13px;width:200px}
+ a.big,a.big:visited{display:block;text-align:center;text-decoration:none;background:var(--ac);color:#04260f;
+  border-radius:10px;padding:14px;font-size:16px;font-weight:700;margin-bottom:16px}
+ a.big:hover{filter:brightness(1.1)}
 </style></head><body><main>
- <h1><span>jampod</span> — you're in</h1>
+ <h1><span>jam</span>jar &mdash; you're in</h1>
  <div class="sub">Session hub <b>{{ADDR}}</b>{{NAME}} · this invite works once.</div>
+ <a id="openbtn" class="big" href="#">Open in REAPER →</a>
+ <div class="hint" style="margin:-8px 0 18px;text-align:center">needs the free jamjar app once:
+  <code>curl -fsSL https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh</code></div>
  <div class="card">
   <div class="name">A · REAPER on macOS <span style="color:var(--mu);font-weight:400">(the easy way)</span></div>
   <div class="hint">Needs the <code>jamjar</code> controller installed once (see the README). Then:</div>
@@ -562,6 +568,7 @@ const ADDR="{{ADDR}}", CODE="{{CODE}}", NAME="{{NAME_RAW}}";
 function wsurl(){return (location.protocol==='https:'?'wss':'ws')+'://'+ADDR}
 function render(){
  const n=document.getElementById('pname').value.trim()||NAME||'me';
+ document.getElementById('openbtn').href='jamjar://join?u='+encodeURIComponent(wsurl())+'&t='+CODE+'&n='+encodeURIComponent(n);
  document.getElementById('cmdA').textContent=
   'jamjar reaper --url '+wsurl()+' --token '+CODE+' --name '+n;
  document.getElementById('cmdB').textContent=
@@ -813,6 +820,7 @@ mod ui_tests {
         assert_eq!(st, 200);
         let page = String::from_utf8(b).unwrap();
         assert!(page.contains("jam.example:9443") && page.contains("qwertyuiop"));
+        assert!(page.contains("jamjar://join?u="), "no one-click handler link");
         let (st, _, _) = route(&hub, "GET", "/join?u=evil.com/%2Fx/&t=short", "", "x").await;
         assert_eq!(st, 400);
         let (st, _, b) = route(

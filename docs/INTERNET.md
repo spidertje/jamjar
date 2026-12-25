@@ -110,7 +110,11 @@ POST endpoints gated on the host key sent by *your* browser — guests
 without it can only browse, so forwarding 9444 is safe to hand to bandmates.
 
 Best practice for joining people over the internet: create a **one-use
-invite** per person instead of sharing the session key. If an invite link
+invite** per person instead of sharing the session key. The invite page
+offers **Open in REAPER** for players who installed the macOS join handler
+(`tools/macos/install-join.sh`, or `tools/macos/jamjar join-app`): one click
+stores the session in `~/.jamjar/config.env` and launches REAPER — no
+terminal anywhere in the player's flow. If an invite link
 leaks it joins exactly one player under one name and self-destructs; you
 can revoke it before that even. Kicking is instant: the player gets a Kick
 message and their client exits with the reason.

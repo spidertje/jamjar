@@ -209,13 +209,68 @@ impl PluginMainThreadParams for MainSess {
 
 impl Config {
     fn from_env() -> Config {
+        let file = file_config();
+        let get = |k: &str, d: &str| {
+            std::env::var(k)
+                .ok()
+                .or_else(|| file.get(k).cloned())
+                .unwrap_or_else(|| d.to_string())
+        };
         Config {
-            url: std::env::var("JAMJAR_URL").unwrap_or_else(|_| "ws://127.0.0.1:9443".into()),
-            token: std::env::var("JAMJAR_TOKEN").unwrap_or_else(|_| "letmein".into()),
-            name: std::env::var("JAMJAR_NAME").unwrap_or_else(|_| "daw".into()),
-            no_click: std::env::var("JAMJAR_NO_CLICK").is_ok(),
+            url: get("JAMJAR_URL", "ws://127.0.0.1:9443"),
+            token: get("JAMJAR_TOKEN", "letmein"),
+            name: get("JAMJAR_NAME", "daw"),
+            no_click: std::env::var("JAMJAR_NO_CLICK").is_ok() || file.contains_key("JAMJAR_NO_CLICK"),
         }
     }
+    /// layered build with explicit lookup — testable without touching the env
+    #[cfg(test)]
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Config {
+        Config {
+            url: lookup("JAMJAR_URL").unwrap_or_else(|| "ws://127.0.0.1:9443".into()),
+            token: lookup("JAMJAR_TOKEN").unwrap_or_else(|| "letmein".into()),
+            name: lookup("JAMJAR_NAME").unwrap_or_else(|| "daw".into()),
+            no_click: lookup("JAMJAR_NO_CLICK").is_some(),
+        }
+    }
+}
+
+/// ~/.jamjar/config.env — written by the jamjar:// join handler so a plain
+/// double-clicked REAPER knows the session (explicit env vars still win).
+/// Override the path with JAMJAR_CONFIG_FILE.
+fn config_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("JAMJAR_CONFIG_FILE") {
+        return Some(p.into());
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|h| std::path::Path::new(&h).join(".jamjar/config.env"))
+}
+
+fn parse_kv(text: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(v);
+            out.insert(k.trim().to_string(), v.to_string());
+        }
+    }
+    out
+}
+
+fn file_config() -> std::collections::HashMap<String, String> {
+    config_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| parse_kv(&t))
+        .unwrap_or_default()
 }
 
 fn unix_secs() -> f64 {
@@ -936,5 +991,37 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
         }
 
         Ok(ProcessStatus::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_kv_basics() {
+        let m = parse_kv(
+            "# comment\nJAMJAR_URL=ws://x:1/jj\n\n  JAMJAR_NAME = \"sax-joe\" \nJAMJAR_NO_CLICK=1\n",
+        );
+        assert_eq!(m.get("JAMJAR_URL").map(String::as_str), Some("ws://x:1/jj"));
+        assert_eq!(m.get("JAMJAR_NAME").map(String::as_str), Some("sax-joe"));
+        assert!(m.contains_key("JAMJAR_NO_CLICK"));
+        assert_eq!(m.len(), 3);
+    }
+
+    #[test]
+    fn layered_config_defaults_and_overrides() {
+        let c = Config::from_lookup(|_| None);
+        assert_eq!(c.url, "ws://127.0.0.1:9443");
+        assert_eq!(c.name, "daw");
+        assert!(!c.no_click);
+        let c = Config::from_lookup(|k| match k {
+            "JAMJAR_URL" => Some("wss://jam.example:9443".into()),
+            "JAMJAR_NAME" => Some("bob".into()),
+            _ => None,
+        });
+        assert_eq!(c.url, "wss://jam.example:9443");
+        assert_eq!(c.token, "letmein");
+        assert_eq!(c.name, "bob");
     }
 }

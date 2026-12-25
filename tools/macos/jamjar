@@ -8,6 +8,8 @@
 #   tools/macos/jamjar hub-stop   stop a background hub
 #   tools/macos/jamjar gate       headless end-to-end test (no DAW needed)
 #   tools/macos/jamjar reaper     launch REAPER wired up to the session
+#   tools/macos/jamjar host       wizard: hub + web dashboard + invite links
+#   tools/macos/jamjar join-app   install the jamjar:// click-to-join handler
 #   tools/macos/jamjar status     is the plugin loaded and connected?
 #   tools/macos/jamjar doctor     what's wrong with my setup?
 #
@@ -33,6 +35,8 @@ JJ_HUB_DIR=$(eval echo "${JJ_HUB_DIR:-$HOME/jj-hub}")
 
 HOST=${JAMJAR_URL#*//}; HOST=${HOST%%:*}
 PORT=${JAMJAR_URL##*:}
+PORT=${PORT%%/*}
+HTTPP=$((PORT+1))
 case "$HOST" in 127.0.0.1|localhost) BIND=127.0.0.1 ;; *) BIND=0.0.0.0 ;; esac
 
 BIN="$ROOT/target/release"
@@ -152,13 +156,26 @@ PLIST
 hub)
   need_bins
   exec "$BIN/jamjar-hub" --addr "$BIND:$PORT" --dir "$JJ_HUB_DIR" \
-      --token "$SKEY" --bpm "$JJ_HUB_BPM" --bpi "$JJ_HUB_BPI"
+      --token "$SKEY" --bpm "$JJ_HUB_BPM" --bpi "$JJ_HUB_BPI" \
+      --http "$BIND:$HTTPP"
+  ;;
+host)
+  # one-verb host setup: join handler, background hub with dashboard, browser
+  bash "$SELF/install-join.sh"
+  "$0" hub-bg
+  DASH="http://127.0.0.1:$HTTPP"
+  echo
+  echo "  dashboard: $DASH  (open it, hit 'save' with your session key,"
+  echo "  then 'create invite' per bandmate — they just click a link.)"
+  echo "  your own join: tools/macos/jamjar reaper"
+  command -v open >/dev/null && open "$DASH" || true
   ;;
 hub-bg)
   need_bins
   mkdir -p "$HOME/.jamjar"
   "$BIN/jamjar-hub" --addr "$BIND:$PORT" --dir "$JJ_HUB_DIR" \
       --token "$SKEY" --bpm "$JJ_HUB_BPM" --bpi "$JJ_HUB_BPI" \
+      --http "$BIND:$HTTPP" \
       > "$HOME/.jamjar/hub.log" 2>&1 &
   echo $! > "$PIDF"
   ok "hub running in background (pid $(cat "$PIDF"), stems in $JJ_HUB_DIR)"
@@ -219,6 +236,9 @@ gate)
     echo "GATE FAIL — logs kept in $DIR (run 'tools/macos/jamjar doctor')"
     exit 1
   fi
+  ;;
+join-app)
+  bash "$SELF/install-join.sh"
   ;;
 reaper)
   need_bins

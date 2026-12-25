@@ -35,6 +35,15 @@ their name filled in:
 Only the invite holder's name can join on that code, and only once; visitors
 without the host key can browse but change nothing.
 
+**Zero-terminal joining (macOS).** Bandmates install the free join handler
+once — `curl -fsSL
+https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh`
+— and from then on clicking an invite link's **Open in REAPER** button writes
+their session config to `~/.jamjar/config.env` and launches REAPER. The jamjar
+FX reads that file (explicit env vars still win), so there is nothing to type,
+ever, on either side. Hosts get the same simplicity: `tools/macos/jamjar host`
+installs the handler, starts the hub + dashboard, and opens your browser.
+
 A bundle is the post-jam product, built on demand by `jamjar-pkg`
 (also available standalone): grid-aligned **stems per player** (missed
 intervals stay silence — stems can never drift against each other), a

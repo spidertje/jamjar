@@ -64,6 +64,16 @@
 - Hosting plugins inside jamjar: multi-year DAW treadmill, not the product.
 
 ## Progress
+- **GUI-ized joining 2026-12-25**: macOS `Jamjar.app` join handler
+  (`tools/macos/install-join.sh`) registers the `jamjar://join?u&t&n` scheme;
+  writes `~/.jamjar/config.env` (0600, printf-assembled) and launches REAPER.
+  Plugin `Config::from_env` layers env > config file > defaults (unit-tested;
+  live-proven via clapcheck joining file-only as saxjoe, sent 5 intervals).
+  Hub `/join` page gained the one-click button (scheme derived from the page
+  location: https->wss) + install hint. Controller: `jamjar host` wizard
+  (handler + hub-bg + `--http` dashboard + browser), `jamjar join-app`.
+  Verified on Linux only — first run on real macOS (LaunchServices,
+  Gatekeeper, osascript notices) still pending with SSH access.
 - **P4 invites + kick + join links 2026-12-25**: hub holds single-use invite
   codes (10 chars from /dev/urandom, per-player, hour-scoped, max 32, pruned
   on create; `create_invite`/`revoke_invite`/`kick` in main.rs, broadcast kick
