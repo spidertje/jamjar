@@ -14,6 +14,10 @@
 //! v0 keeps the hub tempo authoritative (match your DAW tempo to the
 //! session bpm); host-tempo re-anchoring is the next P2 step. Audio
 //! assumes a realtime host (live playback), not offline bounce renders.
+use clack_extensions::audio_ports::{
+    AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
+    PluginAudioPortsImpl,
+};
 use clack_extensions::params::{
     ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, PluginAudioProcessorParams,
     PluginMainThreadParams, PluginParams,
@@ -53,6 +57,7 @@ impl Plugin for JamJarPlugin {
         _shared: Option<&Self::Shared<'_>>,
     ) {
         builder.register::<PluginParams>();
+        builder.register::<PluginAudioPorts>();
     }
 }
 
@@ -73,6 +78,52 @@ impl DefaultPluginFactory for JamJarPlugin {
         let s2 = Arc::clone(&session);
         std::thread::spawn(move || net_loop(s2));
         Ok(MainSess(session))
+    }
+}
+
+// Audio port layout: REAPER (and every proper CLAP host) only wires ports the
+// plugin explicitly declares, and only feeds the MAIN pair with track audio.
+// Without this declaration the plugin receives zero-channel buffers: process()
+// runs but reads and writes nothing (silent in REAPER, invisible to a
+// self-written harness that hands out buffers unconditionally).
+const N_AUDIO_INPUTS: u32 = 24;
+
+impl PluginAudioPortsImpl for MainSess {
+    fn count(&self, is_input: bool) -> u32 {
+        if is_input { N_AUDIO_INPUTS } else { 1 }
+    }
+
+    fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
+        if is_input {
+            if index == 0 {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(100),
+                    name: b"Main In",
+                    channel_count: 2,
+                    flags: AudioPortFlags::IS_MAIN,
+                    port_type: Some(AudioPortType::STEREO),
+                    in_place_pair: None,
+                });
+            } else {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(100 + index),
+                    name: b"Lane",
+                    channel_count: 1,
+                    flags: AudioPortFlags::empty(),
+                    port_type: Some(AudioPortType::MONO),
+                    in_place_pair: None,
+                });
+            }
+        } else {
+            writer.set(&AudioPortInfo {
+                id: ClapId::new(200),
+                name: b"Main Out",
+                channel_count: 2,
+                flags: AudioPortFlags::IS_MAIN,
+                port_type: Some(AudioPortType::STEREO),
+                in_place_pair: None,
+            });
+        }
     }
 }
 
@@ -266,6 +317,7 @@ fn apply_transport(st: &mut Inner, t: &TransportEvent) {
     }
     st.host_playing = playing;
     st.host_seen = true;
+    st.host_flags = t.flags.bits();
     if st.anchored && (bar_jump || play_edge) {
         st.anchored = false; // re-anchor at the next block
     }
@@ -314,6 +366,9 @@ struct Inner {
     host_playing: bool,
     host_was_playing: bool,
     host_seen: bool,
+    host_flags: u32,
+    // audio-callback liveness diagnostics (blocks processed by the host)
+    proc_blocks: u64,
     // one-shot render phase offset (frames) applied after the first rebuild
     init_pos: usize,
     init_pending: bool,
@@ -356,6 +411,8 @@ impl Session {
                 host_playing: false,
                 host_was_playing: false,
                 host_seen: false,
+                host_flags: 0,
+                proc_blocks: 0,
                 init_pos: 0,
                 init_pending: false,
                 host_warn_frame: 0,
@@ -524,9 +581,9 @@ fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Re
         if last_ping.elapsed() > Duration::from_secs(5) {
             last_ping = Instant::now();
             // heartbeat: prove we are alive and jamming (counters + ts)
-            let (sent, heard, dropouts, playing, host_seen, host_tempo) = {
+            let (sent, heard, dropouts, playing, host_seen, host_tempo, host_flags, blocks) = {
                 let st = session.inner.lock().unwrap();
-                (st.sent, st.heard, st.dropouts, st.host_playing, st.host_seen, st.host_tempo)
+                (st.sent, st.heard, st.dropouts, st.host_playing, st.host_seen, st.host_tempo, st.host_flags, st.proc_blocks)
             };
             write_state(
                 state,
@@ -534,6 +591,7 @@ fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Re
                     "bpm": grid.bpm, "bpi": grid.bpi, "t0_millis": t0_ms,
                     "sent": sent, "heard": heard, "dropouts": dropouts,
                     "playing": playing, "host_seen": host_seen, "host_tempo": host_tempo,
+                    "host_flags": host_flags, "blocks": blocks,
                     "pid": std::process::id(), "ts": unix_secs()}),
             );
             let t0 = unix_secs();
@@ -665,32 +723,63 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
             let mut st = session.inner.lock().unwrap();
             apply_transport(&mut st, t);
         }
+        // audio-callback liveness counter (exported via status heartbeat)
+        let blocks = {
+            let mut st = session.inner.lock().unwrap();
+            st.proc_blocks += 1;
+            st.proc_blocks
+        };
 
         // ---- pass 1: sum all input channels into a mono block ----
+        // REAPER runs its engine in 64-bit float and hands the plugin f64
+        // buffers; other hosts use f32. Handle both (an f32-only path is
+        // silently a no-op in REAPER: no capture, no output, pure silence).
         let mut mono: Vec<f32> = Vec::new();
-        for mut port in &mut audio {
-            let Ok(chs) = port.channels() else { continue };
-            let Some(pairs) = chs.into_f32() else {
-                continue;
-            };
-            for pair in pairs {
-                let inp: &[f32] = match pair {
-                    ChannelPair::InputOnly(i) => i,
-                    ChannelPair::InputOutput(i, _) => i,
-                    _ => continue,
-                };
+        let mut nports = 0usize;
+        let mut npairs = 0usize;
+        {
+            let acc = |mono: &mut Vec<f32>, inp: &[f32]| {
                 if inp.is_empty() {
-                    continue;
+                    return;
                 }
                 if mono.is_empty() {
-                    mono = vec![0.0; inp.len()];
+                    mono.resize(inp.len(), 0.0);
                 }
                 for (m, s) in mono.iter_mut().zip(inp) {
                     *m += *s;
                 }
+            };
+            for mut port in &mut audio {
+                nports += 1;
+                let Ok(chs) = port.channels() else { continue };
+                match chs {
+                    SampleType::F32(pairs) | SampleType::Both(pairs, _) => {
+                        for pair in pairs {
+                            npairs += 1;
+                            if let Some(inp) = pair.input() {
+                                acc(&mut mono, inp);
+                            }
+                        }
+                    }
+                    SampleType::F64(pairs) => {
+                        for pair in pairs {
+                            npairs += 1;
+                            if let Some(inp) = pair.input() {
+                                let conv: Vec<f32> = inp.iter().map(|s| *s as f32).collect();
+                                acc(&mut mono, &conv);
+                            }
+                        }
+                    }
+                }
             }
         }
         let n = mono.len();
+        if self.debug && (blocks <= 3 || blocks % 480 == 0) {
+            eprintln!(
+                "[jamjar-clap] process #{blocks} ports={nports} pairs={npairs} frames={n} transport={}",
+                process.transport.is_some()
+            );
+        }
         if n == 0 {
             return Ok(ProcessStatus::Continue);
         }
@@ -823,27 +912,22 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
         // ---- pass 2: write mono output to every output channel ----
         for mut port in &mut audio {
             let Ok(chs) = port.channels() else { continue };
-            let Some(pairs) = chs.into_f32() else {
-                continue;
-            };
-            for pair in pairs {
-                match pair {
-                    ChannelPair::OutputOnly(buf) => {
+            match chs {
+                SampleType::F32(pairs) | SampleType::Both(pairs, _) => {
+                    for mut pair in pairs {
+                        let Some(buf) = pair.output_mut() else { continue };
                         for (o, s) in buf.iter_mut().zip(out.iter()) {
                             *o = s.clamp(-1.0, 1.0);
                         }
                     }
-                    ChannelPair::InPlace(buf) => {
+                }
+                SampleType::F64(pairs) => {
+                    for mut pair in pairs {
+                        let Some(buf) = pair.output_mut() else { continue };
                         for (o, s) in buf.iter_mut().zip(out.iter()) {
-                            *o = s.clamp(-1.0, 1.0);
+                            *o = (*s as f64).clamp(-1.0, 1.0);
                         }
                     }
-                    ChannelPair::InputOutput(_, o) => {
-                        for (ob, s) in o.iter_mut().zip(out.iter()) {
-                            *ob = s.clamp(-1.0, 1.0);
-                        }
-                    }
-                    ChannelPair::InputOnly(_) => {}
                 }
             }
         }
