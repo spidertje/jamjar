@@ -64,6 +64,15 @@
 - Hosting plugins inside jamjar: multi-year DAW treadmill, not the product.
 
 ## Progress
+- **Sample-rate agnostic plugin 2026-12-25**: engine `resample::RateBridge`
+  (rubato Async poly, 256-frame staging both directions, rx primed to avoid
+  production-quantization holes) + plugin wiring: host sr from CLAP
+  `audio_config`, bridge built lazily on first process block, exact per-block
+  frame accounting via fraction carry (`rx_acc`). clapcheck gains `JJ_SR` and
+  SR-relative downbeat expectations. Dual-rate live gate: full clapcheck PASS
+  at 48 kHz AND 44.1 kHz (bridge active, downbeats 450x off-beat). Unit tests
+  for pitch + round-trip energy. Client still pins 48 kHz devices by design
+  (clear error otherwise). Opens the door to AU/GarageBand (44.1 hosts).
 - **GUI-ized joining 2026-12-25**: macOS `Jamjar.app` join handler
   (`tools/macos/install-join.sh`) registers the `jamjar://join?u&t&n` scheme;
   writes `~/.jamjar/config.env` (0600, printf-assembled) and launches REAPER.

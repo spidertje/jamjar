@@ -8,6 +8,7 @@ pub mod codec;
 pub mod frame;
 pub mod names;
 pub mod proto;
+pub mod resample;
 pub mod stems;
 
 pub use clock::Grid;

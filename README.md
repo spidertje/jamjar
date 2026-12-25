@@ -75,6 +75,10 @@ Session settings (URL, key, your name, hub folder, bpm) live in
 tools/macos/jamjar hub       # terminal A: the hub (Ctrl-C stops)
 tools/macos/jamjar gate      # headless proof the whole stack works
 tools/macos/jamjar reaper    # launches REAPER wired to the session
+
+The jamjar FX bridges any project sample rate (44.1 kHz GarageBand/Logic,
+96 kHz sessions…) to the hub's 48 kHz grid automatically — resampling
+happens inside the plugin, the grid stays exact.
 ```
 
 Then in REAPER:

@@ -309,6 +309,8 @@ pub struct Session {
     // CLAP parameter values as f64 bit patterns (audio<->main thread safe)
     click_level: AtomicU64,
     others_level: AtomicU64,
+    /// host sample rate (f64 bits) from the CLAP audio config, 0 = unknown
+    host_sr_bits: AtomicU64,
 }
 
 impl Session {
@@ -392,6 +394,10 @@ fn apply_transport(st: &mut Inner, t: &TransportEvent) {
 
 struct Inner {
     ready: bool,    // welcome + clock sync done
+    /// host<->grid sample-rate bridge, built lazily on first process block
+    bridge: Option<jamjar_engine::resample::RateBridge>,
+    /// fractional carry for host->grid frame accounting when bridged
+    rx_acc: f64,
     anchored: bool, // audio counters tied to the grid
     grid: Grid,
     click: Vec<f32>,
@@ -435,10 +441,13 @@ impl Session {
         Session {
             click_level: AtomicU64::new(1.0f64.to_bits()),
             others_level: AtomicU64::new(1.0f64.to_bits()),
+            host_sr_bits: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             cfg,
             inner: Mutex::new(Inner {
                 ready: false,
+                bridge: None,
+                rx_acc: 0.0,
                 anchored: false,
                 grid: Grid {
                     bpm: 120.0,
@@ -755,8 +764,11 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
         _host: HostAudioProcessorHandle<'a>,
         main: &MainSess,
         _shared: &'a SharedCfg,
-        _audio_config: PluginAudioConfiguration,
+        audio_config: PluginAudioConfiguration,
     ) -> Result<Self, PluginError> {
+        main.0
+            .host_sr_bits
+            .store(audio_config.sample_rate.to_bits(), Ordering::Relaxed);
         Ok(JamJarAudio {
             session: Arc::clone(&main.0),
             debug: std::env::var("JJ_DEBUG").is_ok(),
@@ -864,6 +876,15 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
                     0
                 };
                 st.init_pos = (fpi - host_wait).min(fpi - 1) as usize;
+                if std::env::var("JJ_DEBUG").is_ok() {
+                    eprintln!(
+                        "[jjdbg] anchor blk={} now={now} beats={:.4} wait={host_wait} init={} playing={}",
+                        st.proc_blocks,
+                        st.host_beats,
+                        st.init_pos,
+                        st.host_seen && st.host_playing
+                    );
+                }
                 st.init_pending = true;
                 st.render.clear();
                 st.render_pos = 0;
@@ -871,8 +892,38 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
             }
             if st.ready && st.anchored {
                 let fpi = st.grid.frames_per_interval();
-                st.cap_buf.extend_from_slice(&mono);
-                st.consumed_in += n as u64;
+                if st.bridge.is_none() {
+                    let hsr =
+                        f64::from_bits(session.host_sr_bits.load(Ordering::Relaxed));
+                    let gsr = st.grid.sample_rate as f64;
+                    if hsr.is_finite() && hsr > 1.0 && (hsr - gsr).abs() > 0.5 {
+                        st.bridge =
+                            Some(jamjar_engine::resample::RateBridge::new(hsr, gsr));
+                        eprintln!(
+                            "[jamjar-clap] resampling host {hsr} Hz <-> grid {gsr} Hz"
+                        );
+                    }
+                }
+                let inner = &mut *st; // split-field borrow through the guard
+                let cap_n = match (&mut inner.bridge, &mut inner.cap_buf) {
+                    (Some(b), cap) => {
+                        b.tx.push(&mono);
+                        let got = b.tx.drain_append(cap);
+                        if self.debug && inner.proc_blocks.is_multiple_of(200) {
+                            eprintln!(
+                                "[jjdbg] tx n={n} cap={got} txq={} consumed_in={}",
+                                b.tx.available(),
+                                inner.consumed_in
+                            );
+                        }
+                        got
+                    }
+                    (None, cap) => {
+                        cap.extend_from_slice(&mono);
+                        n
+                    }
+                };
+                st.consumed_in += cap_n as u64;
                 while st.consumed_in >= fpi {
                     let need = fpi as usize;
                     let have = st.cap_buf.len().min(need);
@@ -903,8 +954,30 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
                 let no_click = session.cfg.no_click;
                 let others_gain = session.level(PID_OTHERS_LEVEL).unwrap_or(1.0) as f32;
                 let click_gain = session.level(PID_CLICK_LEVEL).unwrap_or(1.0) as f32;
+                let hsr =
+                    f64::from_bits(session.host_sr_bits.load(Ordering::Relaxed));
+                let gsr = st.grid.sample_rate as f64;
+                let bridged = st.bridge.is_some();
+                // exactly the 48 kHz frames that yield n host frames this
+                // block (fraction carried across blocks); pushing any slack
+                // would grow the queue and accumulate latency block after
+                // block
+                let target = if bridged {
+                    let exact = (n as f64) * gsr / hsr + st.rx_acc;
+                    let m = exact as usize;
+                    st.rx_acc = exact - m as f64;
+                    m
+                } else {
+                    n
+                };
+                let mut buf48 = if bridged {
+                    vec![0.0f32; target]
+                } else {
+                    Vec::new()
+                };
+                let dst: &mut Vec<f32> = if bridged { &mut buf48 } else { &mut out };
                 let mut i = 0usize;
-                while i < n {
+                while i < target {
                     if st.render_pos >= st.render.len() {
                         // the render edge may be DAW-phase-shifted from the
                         // hub grid: pick the latest interval actually CLOSED
@@ -957,11 +1030,26 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
                             st.init_pending = false;
                         }
                     }
-                    let take = (st.render.len() - st.render_pos).min(n - i);
-                    out[i..i + take]
+                    let take = (st.render.len() - st.render_pos).min(target - i);
+                    dst[i..i + take]
                         .copy_from_slice(&st.render[st.render_pos..st.render_pos + take]);
                     st.render_pos += take;
                     i += take;
+                }
+                if bridged {
+                    let b = st.bridge.as_mut().expect("bridge present");
+                    b.rx.push(&buf48[..i]);
+                    let got = b.rx.take(&mut out);
+                    if self.debug && st.proc_blocks.is_multiple_of(200) {
+                        eprintln!(
+                            "[jjdbg] n={n} got={got} rxq={} consumed_out={}",
+                            b.rx.available(),
+                            st.consumed_out
+                        );
+                    }
+                    if got + 16 < n {
+                        st.dropouts += 1; // bridge still spinning up or starved
+                    }
                 }
                 st.consumed_out += n as u64;
             }

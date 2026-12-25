@@ -72,7 +72,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &host_info,
     )?;
 
-    const SR: f64 = 48000.0;
+    // JJ_SR simulates a host running at any sample rate (e.g. 44100 for
+    // GarageBand/Logic); the plugin must bridge to the 48 kHz hub grid.
+    #[allow(non_snake_case)] // used like the former const throughout
+    let SR: f64 = std::env::var("JJ_SR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(48000.0);
+    println!("[clapcheck] host sample rate {SR}");
     const BLOCK: usize = 512;
     let audio_configuration = PluginAudioConfiguration {
         sample_rate: SR,
@@ -300,10 +307,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the next grid boundary and every click downbeat (1500 Hz tick) must land
     // on the simulated bar lines at t ~= 4.67 + 2k s
     let db = |t: f64| goertzel(seg(t - 0.04, t + 0.12), 1500.0, SR);
-    let db1 = db(4.67);
-    let db2 = db(8.67);
-    let db_off = goertzel(seg(5.3, 5.46), 1500.0, SR);
-    println!("[clapcheck] downbeats: t4.67={db1:.5} t8.67={db2:.5} (off-beat={db_off:.5})");
+    // bar-1 landing is SR-dependent: the seek sits at block 320 and the next
+    // bar (beat 12) is 1.25 s of transport-time later
+    let bar1 = 320.0 * BLOCK as f64 / SR + 1.25;
+    if std::env::var("JJ_DEBUG").is_ok() {
+        let mut t = bar1 - 0.7;
+        while t < bar1 + 0.9 {
+            println!(
+                "[clapcheck] scan t={t:.2} 1500={:.5}",
+                goertzel(seg(t, t + 0.1), 1500.0, SR)
+            );
+            t += 0.1;
+        }
+    }
+    let db1 = db(bar1);
+    let db2 = db(bar1 + 2.0);
+    let db_off = goertzel(seg(bar1 + 0.63, bar1 + 0.79), 1500.0, SR);
+    println!("[clapcheck] expect downbeat at t~{bar1:.2}");
+    println!("[clapcheck] downbeats: t{bar1:.2}={db1:.5} t{:.2}={db2:.5} (off-beat={db_off:.5})", bar1 + 2.0);
     if db1 < db_off * 3.0 || db2 < db_off * 3.0 {
         println!("[clapcheck] FAIL: click downbeat not aligned to host bar grid after seek");
         fail = 1;
