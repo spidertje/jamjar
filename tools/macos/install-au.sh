@@ -18,6 +18,13 @@ PLIST="$DEST/Contents/Info.plist"
 SUB=$(plutil -extract AudioComponents.0.subtype raw "$PLIST")
 MAN=$(plutil -extract AudioComponents.0.manufacturer raw "$PLIST")
 
+# macOS caches the Audio Component database; without this the freshly
+# installed unit stays invisible to hosts (auval: "didn't find the
+# component") until the next login. Verified necessary on macOS 15.7.
+LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+[[ -x $LSREG ]] && "$LSREG" -f "$DEST"
+sleep 2
+
 echo "installed: $DEST"
 echo "validating (auval -v aufx $SUB $MAN) ..."
 if auval -v aufx "$SUB" "$MAN"; then
