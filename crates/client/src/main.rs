@@ -2,12 +2,21 @@
 //! semantics over cpal audio.
 //!
 //!   jamjar-client --name alice --url ws://HOST:9443 --token ***
-//!       [--in "dev name"] [--out "dev name"]
+//!       [--in "dev name|#N"] [--out "dev name|#N"] [--devices]
 //!
 //! You hear click + everyone else's PREVIOUS interval; your own playing
 //! reaches you physically through the cans. Capture for interval N is
 //! uploaded the moment N ends; the hub relays it and records the stem.
 //! P1 requires 48 kHz devices (resampling is a later phase).
+//!
+//! Input/output selection without opening OS settings:
+//!   * `--devices`  — print numbered input and output devices, exit.
+//!   * running in a terminal with no `--in`/`--out` → interactive
+//!     numbered picker (Enter keeps the system default).
+//!   * `--in`/`--out` accept a device number from `--devices` ("2") or a
+//!     case-insensitive name substring ("Focusrite").
+//!
+//! Scripts (piped stdin) never see a prompt; behavior is unchanged.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
@@ -32,6 +41,7 @@ struct Args {
     token: String,
     input: Option<String>,
     output: Option<String>,
+    devices: bool,
 }
 
 fn parse_args() -> Args {
@@ -41,6 +51,7 @@ fn parse_args() -> Args {
         token: std::env::var("JJ_TOKEN").unwrap_or_else(|_| "letmein".into()),
         input: None,
         output: None,
+        devices: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -50,6 +61,20 @@ fn parse_args() -> Args {
             "--token" => a.token = it.next().expect("--token"),
             "--in" => a.input = it.next(),
             "--out" => a.output = it.next(),
+            "--devices" => a.devices = true,
+            "--help" | "-h" => {
+                println!(
+                    r#"usage: jamjar-client [--name NAME] [--url ws://HOST:PORT]
+                       [--in "dev name|#N"] [--out "dev name|#N"] [--devices]
+
+  --devices   list numbered audio devices and exit
+  --in/--out  device number from --devices, or a name substring
+              (no flag + running in a terminal = interactive picker)
+
+  session key: --token or JAMJAR_TOKEN environment"#
+                );
+                std::process::exit(0);
+            }
             other => eprintln!("unknown arg: {other}"),
         }
     }
@@ -230,21 +255,113 @@ fn pick_config(
     Ok((cfg, fmt))
 }
 
-fn open_device(wanted: &Option<String>, input: bool) -> Result<cpal::Device, String> {
+fn device_list(input: bool) -> Result<Vec<cpal::Device>, String> {
     let host = cpal::default_host();
     let list: Box<dyn Iterator<Item = cpal::Device>> = if input {
         Box::new(host.input_devices().map_err(|e| e.to_string())?)
     } else {
         Box::new(host.output_devices().map_err(|e| e.to_string())?)
     };
-    let devices: Vec<cpal::Device> = list.collect();
+    Ok(list.collect())
+}
+
+fn default_name(input: bool) -> Option<String> {
+    let host = cpal::default_host();
+    let d = if input {
+        host.default_input_device()
+    } else {
+        host.default_output_device()
+    };
+    d.and_then(|d| d.name().ok())
+}
+
+fn device_name(d: &cpal::Device, i: usize) -> String {
+    d.name().unwrap_or_else(|_| format!("device #{}", i + 1))
+}
+
+/// Print numbered device list (`--devices`); same numbering the picker
+/// and `--in 2` use, so what you see is what you type.
+fn print_devices() -> Result<(), String> {
+    for input in [true, false] {
+        let noun = if input { "inputs" } else { "outputs" };
+        println!("{noun}:");
+        let dflt = default_name(input);
+        let devices = device_list(input)?;
+        if devices.is_empty() {
+            println!("  (none found)");
+        }
+        for (i, d) in devices.iter().enumerate() {
+            let name = device_name(d, i);
+            let mark = if Some(&name) == dflt.as_ref() {
+                "*"
+            } else {
+                " "
+            };
+            println!("  {mark}[{}] {name}", i + 1);
+        }
+    }
+    Ok(())
+}
+
+/// Terminal picker: numbered list, Enter = system default, digits pick a
+/// number, anything else is treated as a name substring. Skipped when a
+/// flag already decided, when stdin isn't a terminal (scripts/gates), or
+/// when the machine has no devices of that kind.
+fn choose_device(wanted: &Option<String>, input: bool) -> Result<Option<String>, String> {
+    use std::io::{IsTerminal, Write};
+    if wanted.is_some() || !std::io::stdin().is_terminal() {
+        return Ok(wanted.clone());
+    }
+    let devices = device_list(input)?;
+    if devices.is_empty() {
+        return Ok(None);
+    }
+    let noun = if input { "input" } else { "output" };
+    let dflt = default_name(input);
+    println!("{noun} devices:");
+    for (i, d) in devices.iter().enumerate() {
+        let name = device_name(d, i);
+        let mark = if Some(&name) == dflt.as_ref() {
+            "*"
+        } else {
+            " "
+        };
+        println!("  {mark}[{}] {name}", i + 1);
+    }
+    match &dflt {
+        Some(d) => write!(
+            std::io::stdout(),
+            "choose {noun} [enter = {d}, or number/name part]: "
+        )
+        .map_err(|e| e.to_string())?,
+        None => write!(std::io::stdout(), "choose {noun} [number or name part]: ")
+            .map_err(|e| e.to_string())?,
+    }
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let s = line.trim().to_string();
+    Ok((!s.is_empty()).then_some(s))
+}
+
+fn open_device(wanted: &Option<String>, input: bool) -> Result<cpal::Device, String> {
+    let host = cpal::default_host();
+    let devices = device_list(input)?;
     let noun = if input { "input" } else { "output" };
     if let Some(w) = wanted {
+        if let Ok(n) = w.trim().parse::<usize>() {
+            return devices
+                .into_iter()
+                .nth(n.saturating_sub(1))
+                .ok_or_else(|| format!("no {noun} device #{n} (see --devices)"));
+        }
         let wl = w.to_lowercase();
         return devices
             .into_iter()
             .find(|d| d.name().unwrap_or_default().to_lowercase().contains(&wl))
-            .ok_or_else(|| format!("no {noun} device matching {w}"));
+            .ok_or_else(|| format!("no {noun} device matching {w} (see --devices)"));
     }
     if input {
         host.default_input_device().ok_or("no default input".into())
@@ -273,6 +390,28 @@ where
 
 fn main() -> Result<(), String> {
     let args = parse_args();
+    if args.devices {
+        return print_devices();
+    }
+    // pick devices BEFORE connecting: no point joining a jam you can't
+    // hear or be heard from. (No-op for scripts and explicit flags.)
+    let in_sel = choose_device(&args.input, true)?;
+    let out_sel = choose_device(&args.output, false)?;
+    let in_dev = open_device(&in_sel, true)?;
+    let out_dev = open_device(&out_sel, false)?;
+    let (in_cfg, in_fmt) = pick_config(&in_dev, true)?;
+    let (out_cfg, out_fmt) = pick_config(&out_dev, false)?;
+    eprintln!(
+        "audio: in='{}' {}Hz/{:?} ch={} | out='{}' {}Hz/{:?} ch={}",
+        in_dev.name().map_err(|e| e.to_string())?,
+        in_cfg.sample_rate().0,
+        in_fmt,
+        in_cfg.channels(),
+        out_dev.name().map_err(|e| e.to_string())?,
+        out_cfg.sample_rate().0,
+        out_fmt,
+        out_cfg.channels(),
+    );
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
 
     // ---------- connect + join + clock-sync ----------
@@ -380,23 +519,6 @@ fn main() -> Result<(), String> {
             st.cap_n = st.grid.interval_at(st.in_anchor);
         }
     }
-
-    // ---------- devices ----------
-    let in_dev = open_device(&args.input, true)?;
-    let out_dev = open_device(&args.output, false)?;
-    let (in_cfg, in_fmt) = pick_config(&in_dev, true)?;
-    let (out_cfg, out_fmt) = pick_config(&out_dev, false)?;
-    eprintln!(
-        "audio: in='{}' {}Hz/{:?} ch={} | out='{}' {}Hz/{:?} ch={}",
-        in_dev.name().map_err(|e| e.to_string())?,
-        in_cfg.sample_rate().0,
-        in_fmt,
-        in_cfg.channels(),
-        out_dev.name().map_err(|e| e.to_string())?,
-        out_cfg.sample_rate().0,
-        out_fmt,
-        out_cfg.channels(),
-    );
 
     let err_fn = |e| eprintln!("audio stream error: {e}");
 

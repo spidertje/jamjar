@@ -157,9 +157,10 @@ the cheap-VPS option. Same flow afterwards for everyone.
   one stem).
 - **Standalone player:** your computer's **default input** is used
   automatically — which usually means "the microphone you just plugged in".
-  To pick a specific one, add its name:
-  `--in "Focusrite"` (a word from the device name is enough; the OS Sound
-  settings show the exact name).
+  Want another one? The player **asks you to pick from a numbered list**
+  the first time you start it in a terminal (Enter keeps the default).
+  Running it non-interactively? Add the device: `--in "Focusrite"` (a word
+  from the name) or `--in 2` (from `jamjar-client --devices`).
 - **What lands in your recording** is exactly what the input hears: your
   voice/instrument only — never the click or your bandmates.
 

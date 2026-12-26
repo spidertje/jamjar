@@ -187,8 +187,15 @@ or use WSL/Linux for the first test.
 
 ```sh
 ./target/release/jamjar-client --name alice --url ws://HUB-IP:9443
-# optional: --in "Focusrite" --out "HD681"   (substring match)
+# pick the mic interactively, or: --in 2   /  --in "Focusrite"
+# same for output:                      --out 1 / --out "HD681"
 ```
+
+**Which mic?** `jamjar-client --devices` prints every input/output with a
+number (`*` marks the system default). Run with no `--in`/`--out` in a
+terminal and the client shows a numbered picker — Enter keeps the default.
+`--in`/`--out` accept the number or a name substring; scripted runs (piped
+stdin) never get a prompt.
 
 You hear click + everyone else's previous interval. Stems land in
 `session1/<player>/interval_<N>.wav` exactly grid-aligned; merge per
