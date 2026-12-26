@@ -69,13 +69,12 @@ impl Dir {
             )
             .expect("in adapter");
             let olen = self.ovecs[0].len();
-            let mut out_ad =
-                rubato::audioadapter_buffers::direct::SequentialSliceOfVecs::new_mut(
-                    &mut self.ovecs,
-                    1,
-                    olen,
-                )
-                .expect("out adapter");
+            let mut out_ad = rubato::audioadapter_buffers::direct::SequentialSliceOfVecs::new_mut(
+                &mut self.ovecs,
+                1,
+                olen,
+            )
+            .expect("out adapter");
             let ok = self
                 .r
                 .process_into_buffer(&in_ad, &mut out_ad, None)
@@ -139,7 +138,10 @@ impl RateBridge {
         let mut rx = rx;
         let prime = vec![0.0f32; CHUNK * 2];
         rx.push(&prime);
-        RateBridge { tx: Dir::new(host_sr, grid_sr), rx }
+        RateBridge {
+            tx: Dir::new(host_sr, grid_sr),
+            rx,
+        }
     }
 }
 

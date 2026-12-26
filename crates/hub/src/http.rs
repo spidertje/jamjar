@@ -9,7 +9,7 @@
 //! traversal impossible. If the hub runs with --cert/--key the UI is served
 //! over HTTPS with the same certificate.
 
-use crate::{Hub, now_millis};
+use crate::{now_millis, Hub};
 use jamjar_engine::names::valid_name;
 use std::io;
 use std::pin::Pin;
@@ -61,7 +61,11 @@ impl AsyncRead for HttpFront {
     }
 }
 impl AsyncWrite for HttpFront {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             HttpFront::Plain(s) => Pin::new(s).poll_write(cx, buf),
             HttpFront::Tls(s) => Pin::new(s).poll_write(cx, buf),
@@ -115,14 +119,19 @@ where
             .lines()
             .find_map(|l| {
                 let l = l.to_ascii_lowercase();
-                l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+                l.strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
             })
             .unwrap_or(0);
         if clen == 0 || clen > 8192 {
             return respond(&mut stream, 400, "text/plain", b"bad body").await;
         }
         // bytes already buffered past the header end
-        let hdr_end = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let hdr_end = buf[..filled]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap()
+            + 4;
         let mut body = buf[hdr_end..filled].to_vec();
         while body.len() < clen {
             let mut tmp = [0u8; 1024];
@@ -276,11 +285,10 @@ async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
 
 /// Gather manifest + stem stats for one session dir; None if not a session.
 fn session_info(dir: &std::path::Path, name: &str, live: bool) -> Option<serde_json::Value> {
-    let manifest: serde_json::Value =
-        std::fs::read_to_string(dir.join("session.json"))
-            .ok()?
-            .parse()
-            .ok()?;
+    let manifest: serde_json::Value = std::fs::read_to_string(dir.join("session.json"))
+        .ok()?
+        .parse()
+        .ok()?;
     // players with at least one interval file on disk
     let mut players: Vec<String> = Vec::new();
     let mut intervals = 0u64;
@@ -381,7 +389,8 @@ fn newest_interval(dir: &std::path::Path) -> Option<std::time::SystemTime> {
                 for ie in id.flatten() {
                     if let Ok(m) = ie.metadata() {
                         if let Ok(t) = m.modified() {
-                            newest = Some(newest.map(|n: std::time::SystemTime| n.max(t)).unwrap_or(t));
+                            newest =
+                                Some(newest.map(|n: std::time::SystemTime| n.max(t)).unwrap_or(t));
                         }
                     }
                 }
@@ -390,7 +399,6 @@ fn newest_interval(dir: &std::path::Path) -> Option<std::time::SystemTime> {
     }
     newest
 }
-
 
 /// Percent-decode (minimal: %XX and +), for join-link query params.
 fn pct_decode(v: &str) -> String {
@@ -439,17 +447,26 @@ fn join_page(query: &str) -> (u16, &'static str, Vec<u8>) {
     let name = qparam(query, "n").unwrap_or_default();
     let addr_ok = addr.len() <= 200
         && !addr.contains('/')
-        && addr.chars().all(|c| c.is_ascii_alphanumeric() || ".-:_[]".contains(c));
-    let code_ok = (10..=64).contains(&code.len())
-        && code.chars().all(|c| c.is_ascii_alphanumeric());
+        && addr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-:_[]".contains(c));
+    let code_ok =
+        (10..=64).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric());
     if !addr_ok || !code_ok {
         return (400, "text/html", b"<h1>broken invite link</h1>".to_vec());
     }
-    let name = if valid_name(&name) { name } else { String::new() };
+    let name = if valid_name(&name) {
+        name
+    } else {
+        String::new()
+    };
     let html = JOINPAGE
         .replace("{{ADDR}}", &esc_html(&addr))
         .replace("{{NAME_RAW}}", &esc_html(&name))
-        .replace("{{NAME_OR}}", &esc_html(if name.is_empty() { "me" } else { &name }))
+        .replace(
+            "{{NAME_OR}}",
+            &esc_html(if name.is_empty() { "me" } else { &name }),
+        )
         .replace(
             "{{NAME}}",
             &if name.is_empty() {
@@ -467,11 +484,21 @@ fn join_page(query: &str) -> (u16, &'static str, Vec<u8>) {
 async fn admin(hub: &Hub, path: &str, body: &str, ws_hint: &str) -> (u16, &'static str, Vec<u8>) {
     let j: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
-        Err(_) => return (400, "application/json", b"{\"error\":\"bad json\"}".to_vec()),
+        Err(_) => {
+            return (
+                400,
+                "application/json",
+                b"{\"error\":\"bad json\"}".to_vec(),
+            )
+        }
     };
     let key = j.get("key").and_then(|k| k.as_str()).unwrap_or("");
     if !crate::ct_eq(key, &hub.room.lock().await.token) {
-        return (401, "application/json", b"{\"error\":\"host key required\"}".to_vec());
+        return (
+            401,
+            "application/json",
+            b"{\"error\":\"host key required\"}".to_vec(),
+        );
     }
     let json = |v: serde_json::Value| (200, "application/json", v.to_string().into_bytes());
     match path {
@@ -510,10 +537,18 @@ async fn admin(hub: &Hub, path: &str, body: &str, ws_hint: &str) -> (u16, &'stat
             if ok {
                 json(serde_json::json!({"ok": true}))
             } else {
-                (404, "application/json", b"{\"error\":\"not in the room\"}".to_vec())
+                (
+                    404,
+                    "application/json",
+                    b"{\"error\":\"not in the room\"}".to_vec(),
+                )
             }
         }
-        _ => (404, "application/json", b"{\"error\":\"no such endpoint\"}".to_vec()),
+        _ => (
+            404,
+            "application/json",
+            b"{\"error\":\"no such endpoint\"}".to_vec(),
+        ),
     }
 }
 
@@ -701,11 +736,17 @@ mod ui_tests {
     use jamjar_engine::{stems::StemWriter, Grid};
 
     fn mk_session(dir: &std::path::Path) {
-        let grid = Grid { bpm: 120.0, bpi: 4, sample_rate: 48000 };
+        let grid = Grid {
+            bpm: 120.0,
+            bpi: 4,
+            sample_rate: 48000,
+        };
         let fpi = grid.frames_per_interval() as usize;
         let sw = StemWriter::new(dir).unwrap();
-        sw.write_interval("alice", &grid, 0, &vec![0.1f32; fpi]).unwrap();
-        sw.write_interval("alice", &grid, 1, &vec![0.1f32; fpi]).unwrap();
+        sw.write_interval("alice", &grid, 0, &vec![0.1f32; fpi])
+            .unwrap();
+        sw.write_interval("alice", &grid, 1, &vec![0.1f32; fpi])
+            .unwrap();
         std::fs::write(
             dir.join("session.json"),
             serde_json::json!({"app":"jamjar","version":2,"bpm":120,"bpi":4,
@@ -747,7 +788,12 @@ mod ui_tests {
         assert!(names.contains(&"oldjam".to_string()), "{names:?}");
 
         // traversal and junk names are refused, never resolved
-        for bad in ["/bundle/..%2f..%2fetc", "/bundle/../uicurr", "/preview/%2e%2e", "/bundle/a%00b"] {
+        for bad in [
+            "/bundle/..%2f..%2fetc",
+            "/bundle/../uicurr",
+            "/preview/%2e%2e",
+            "/bundle/a%00b",
+        ] {
             let (st, _, _) = route(&hub, "GET", bad, "", "127.0.0.1:0").await;
             assert!(st == 400 || st == 404, "{bad} -> {st}");
         }
@@ -791,7 +837,10 @@ mod ui_tests {
         // the invite store is exactly what the API handed out:
         assert!({
             let r = hub.room.lock().await;
-            r.invites.get(&code).map(|(p, _)| p == "dave").unwrap_or(false)
+            r.invites
+                .get(&code)
+                .map(|(p, _)| p == "dave")
+                .unwrap_or(false)
         });
         let code2 = create_invite(&hub, "eva", 1.0).await.unwrap();
         assert_ne!(code, code2);
@@ -820,7 +869,10 @@ mod ui_tests {
         assert_eq!(st, 200);
         let page = String::from_utf8(b).unwrap();
         assert!(page.contains("jam.example:9443") && page.contains("qwertyuiop"));
-        assert!(page.contains("jamjar://join?u="), "no one-click handler link");
+        assert!(
+            page.contains("jamjar://join?u="),
+            "no one-click handler link"
+        );
         let (st, _, _) = route(&hub, "GET", "/join?u=evil.com/%2Fx/&t=short", "", "x").await;
         assert_eq!(st, 400);
         let (st, _, b) = route(

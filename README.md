@@ -118,6 +118,33 @@ all must hold:
 - [ ] after ~1 minute, the hub's session dir has `interval_*.wav` per
       player (default `~/jj-hub/`), exact-length and grid-aligned
 
+## GarageBand / Logic (Audio Unit)
+
+GarageBand and Logic only load Audio Units, so jamjar ships an AUv2
+component too. It runs the exact same session core as the CLAP plugin
+(same hub, same grid, same sample-rate bridge), installed per user with
+one script:
+
+```sh
+cargo build --release -p jamjar-au            # or download the CI artifact
+tools/macos/bundle-au.sh                      # -> dist/JamJar.component
+tools/macos/install-au.sh                     # installs + auval verification
+```
+
+In GarageBand: create an **Audio Track**, open the plugin list (Audio
+Units > Effects) and add **jamjar**. Join by clicking your invite link
+first — the plugin reads `~/.jamjar/config.env` at start, so start the
+host *after* joining (same zero-terminal flow as REAPER).
+
+Honest v1 limitation: AU jamjar follows the **hub** clock, not GarageBand's
+transport. Play along to jamjar's own click and keep the project tempo at
+the session bpm (default 120); the click you hear is the authority for the
+recording grid either way, so stems from GarageBand still line up with
+everyone else's.
+
+CI builds a universal (`arm64` + `Intel`) `JamJar.component` on every push
+and validates it with Apple's own `auval`.
+
 ## Standalone client (Linux/Windows/macOS, no DAW)
 
 ```sh

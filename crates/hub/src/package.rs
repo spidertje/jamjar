@@ -102,7 +102,12 @@ fn discover_players(session: &Path, manifest: &serde_json::Value) -> Vec<String>
     }
     // Keep only players that actually have stems on disk.
     set.into_iter()
-        .filter(|n| session.join(n).is_dir() && !player_intervals(&session.join(n)).unwrap_or_default().is_empty())
+        .filter(|n| {
+            session.join(n).is_dir()
+                && !player_intervals(&session.join(n))
+                    .unwrap_or_default()
+                    .is_empty()
+        })
         .collect()
 }
 
@@ -113,9 +118,7 @@ fn build_stem(session: &Path, player: &str, fpi: usize, count: u64) -> std::io::
         if n >= count {
             continue; // count is the global max; cannot happen, defensive
         }
-        let path = session
-            .join(player)
-            .join(format!("interval_{n:09}.wav"));
+        let path = session.join(player).join(format!("interval_{n:09}.wav"));
         let v = read_interval(&path, fpi)?;
         stem[n as usize * fpi..(n as usize + 1) * fpi].copy_from_slice(&v);
     }
@@ -150,7 +153,11 @@ fn write_preview(path: &Path, tracks: &[&[f32]], sample_rate: u32) -> std::io::R
     for s in buf {
         // soft knee: linear up to 0.9, then compress the tail into 0.1
         let t = s.abs();
-        let y = if t <= 0.9 { t } else { 0.9 + (t - 0.9).min(3.1) / 3.1 * 0.1 };
+        let y = if t <= 0.9 {
+            t
+        } else {
+            0.9 + (t - 0.9).min(3.1) / 3.1 * 0.1
+        };
         let s = y * s.signum();
         w.write_sample((s * 32767.0) as i16).map_err(eio)?;
     }
@@ -159,12 +166,7 @@ fn write_preview(path: &Path, tracks: &[&[f32]], sample_rate: u32) -> std::io::R
 
 /// Minimal REAPER project: every stem and the click at position 0. REAPER
 /// is forgiving about absent fields; items derive length from the file.
-fn write_rpp(
-    path: &Path,
-    grid: &Grid,
-    players: &[String],
-    frames: u64,
-) -> std::io::Result<()> {
+fn write_rpp(path: &Path, grid: &Grid, players: &[String], frames: u64) -> std::io::Result<()> {
     let dur = frames as f64 / grid.sample_rate as f64;
     let mut f = std::fs::File::create(path).map_err(eio)?;
     writeln!(f, "<REAPER_PROJECT 0.1 \"jamjar\" 0").map_err(eio)?;
@@ -203,8 +205,7 @@ fn write_rpp(
 pub fn package(session: &Path, out: &Path, opts: &BundleOpts) -> std::io::Result<Bundle> {
     let manifest_raw = std::fs::read_to_string(session.join("session.json"))
         .map_err(|e| eio(format!("{}: {}", session.join("session.json").display(), e)))?;
-    let manifest: serde_json::Value =
-        serde_json::from_str(&manifest_raw).map_err(eio)?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).map_err(eio)?;
     let get = |k: &str| -> std::io::Result<f64> {
         manifest
             .get(k)
@@ -266,7 +267,12 @@ pub fn package(session: &Path, out: &Path, opts: &BundleOpts) -> std::io::Result
     }
     write_preview(&bundle.join("mixdown.wav"), &tracks, grid.sample_rate)?;
 
-    write_rpp(&bundle.join("jamjar.rpp"), &grid, &players, fpi as u64 * count)?;
+    write_rpp(
+        &bundle.join("jamjar.rpp"),
+        &grid,
+        &players,
+        fpi as u64 * count,
+    )?;
     std::fs::copy(session.join("session.json"), bundle.join("session.json"))?;
 
     // Zip the whole bundle: single file to send to a bandmate.
@@ -281,12 +287,13 @@ pub fn package(session: &Path, out: &Path, opts: &BundleOpts) -> std::io::Result
         use zip::write::{SimpleFileOptions, ZipWriter};
         let zf = std::fs::File::create(&zip_path)?;
         let mut zw = ZipWriter::new(zf);
-        let zopt = SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let zopt =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let mut add = |name: &str, data: &[u8]| -> std::io::Result<()> {
             zw.start_file(name, zopt)
                 .map_err(|e| eio(format!("zip {name}: {e}")))?;
-            zw.write_all(data).map_err(|e| eio(format!("zip {name}: {e}")))
+            zw.write_all(data)
+                .map_err(|e| eio(format!("zip {name}: {e}")))
         };
         add("session.json", manifest_raw.as_bytes())?;
         add("jamjar.rpp", &std::fs::read(bundle.join("jamjar.rpp"))?)?;

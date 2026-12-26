@@ -19,7 +19,12 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--out" => out = PathBuf::from(args.next().unwrap_or_else(|| die("--out needs a value".into()))),
+            "--out" => {
+                out = PathBuf::from(
+                    args.next()
+                        .unwrap_or_else(|| die("--out needs a value".into())),
+                )
+            }
             "--click" => opts.include_click_in_mix = true,
             "-h" | "--help" => {
                 println!("usage: jamjar-pkg <session dir> [--out DIR] [--click]");
@@ -29,7 +34,8 @@ fn main() {
             s => die(format!("unexpected argument: {s}")),
         }
     }
-    let session = session.unwrap_or_else(|| die("usage: jamjar-pkg <session dir> [--out DIR] [--click]".into()));
+    let session = session
+        .unwrap_or_else(|| die("usage: jamjar-pkg <session dir> [--out DIR] [--click]".into()));
     match package::package(&session, &out, &opts) {
         Ok(b) => {
             println!(

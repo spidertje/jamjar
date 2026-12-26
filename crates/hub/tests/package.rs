@@ -5,9 +5,7 @@ use jamjar_hub::package::{self, BundleOpts};
 
 fn sine(n: usize, freq: f64) -> Vec<f32> {
     (0..n)
-        .map(|i| {
-            (0.5 * (2.0 * std::f64::consts::PI * freq * i as f64 / 96000.0)).sin() as f32
-        })
+        .map(|i| (0.5 * (2.0 * std::f64::consts::PI * freq * i as f64 / 96000.0)).sin() as f32)
         .collect()
 }
 
@@ -16,11 +14,16 @@ fn mk_session(dir: &std::path::Path, grid: Grid) {
     let sw = StemWriter::new(dir).unwrap();
     // alice plays everything; bob misses interval 1 (dropout) — his stem
     // must keep the gap as silence, not shift interval 2 left.
-    sw.write_interval("alice", &grid, 0, &sine(fpi, 440.0)).unwrap();
-    sw.write_interval("alice", &grid, 1, &sine(fpi, 440.0)).unwrap();
-    sw.write_interval("alice", &grid, 2, &sine(fpi, 440.0)).unwrap();
-    sw.write_interval("bob", &grid, 0, &sine(fpi, 330.0)).unwrap();
-    sw.write_interval("bob", &grid, 2, &sine(fpi, 330.0)).unwrap();
+    sw.write_interval("alice", &grid, 0, &sine(fpi, 440.0))
+        .unwrap();
+    sw.write_interval("alice", &grid, 1, &sine(fpi, 440.0))
+        .unwrap();
+    sw.write_interval("alice", &grid, 2, &sine(fpi, 440.0))
+        .unwrap();
+    sw.write_interval("bob", &grid, 0, &sine(fpi, 330.0))
+        .unwrap();
+    sw.write_interval("bob", &grid, 2, &sine(fpi, 330.0))
+        .unwrap();
     std::fs::write(
         dir.join("session.json"),
         serde_json::json!({
@@ -44,7 +47,11 @@ fn read_f32(p: &std::path::Path) -> Vec<f32> {
 
 #[test]
 fn bundle_is_grid_aligned_and_complete() {
-    let grid = Grid { bpm: 120.0, bpi: 4, sample_rate: 96000 };
+    let grid = Grid {
+        bpm: 120.0,
+        bpi: 4,
+        sample_rate: 96000,
+    };
     let fpi = grid.frames_per_interval() as usize;
     let tmp = std::env::temp_dir().join(format!("jj-pkg-{}", std::process::id()));
     let sess = tmp.join("sess");
@@ -64,7 +71,10 @@ fn bundle_is_grid_aligned_and_complete() {
     // bob's missed interval is silent, and his interval 2 did NOT shift
     assert!(bob[fpi..2 * fpi].iter().all(|s| *s == 0.0));
     let win = |v: &[f32]| v.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-    assert!(win(&bob[2 * fpi..]) > 0.3, "bob's interval 2 present at right place");
+    assert!(
+        win(&bob[2 * fpi..]) > 0.3,
+        "bob's interval 2 present at right place"
+    );
     assert!(win(&bob[..fpi]) > 0.3);
 
     // click track on the same grid
@@ -89,7 +99,9 @@ fn bundle_is_grid_aligned_and_complete() {
     // zip carries the whole bundle
     let zf = std::fs::File::open(&b.zip).unwrap();
     let mut z = zip::ZipArchive::new(zf).unwrap();
-    let mut names: Vec<_> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().to_string()).collect();
+    let mut names: Vec<_> = (0..z.len())
+        .map(|i| z.by_index(i).unwrap().name().to_string())
+        .collect();
     names.sort();
     assert_eq!(
         names,

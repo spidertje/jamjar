@@ -42,8 +42,8 @@ use tungstenite::{connect, stream::MaybeTlsStream, Error as WsError, Message as 
 const FRAMES_PER_MS: f64 = 48.0; // 48 kHz
 
 // CLAP parameter ids (stable; never reuse once shipped)
-const PID_CLICK_LEVEL: u32 = 1;
-const PID_OTHERS_LEVEL: u32 = 2;
+pub const PID_CLICK_LEVEL: u32 = 1;
+pub const PID_OTHERS_LEVEL: u32 = 2;
 
 pub struct JamJarPlugin;
 
@@ -74,9 +74,7 @@ impl DefaultPluginFactory for JamJarPlugin {
         _host: HostMainThreadHandle<'a>,
         shared: &'a Self::Shared<'a>,
     ) -> Result<Self::MainThread<'a>, PluginError> {
-        let session = Arc::new(Session::new(Arc::clone(&shared.0)));
-        let s2 = Arc::clone(&session);
-        std::thread::spawn(move || net_loop(s2));
+        let session = Session::spawn(Arc::clone(&shared.0));
         Ok(MainSess(session))
     }
 }
@@ -90,7 +88,11 @@ const N_AUDIO_INPUTS: u32 = 24;
 
 impl PluginAudioPortsImpl for MainSess {
     fn count(&self, is_input: bool) -> u32 {
-        if is_input { N_AUDIO_INPUTS } else { 1 }
+        if is_input {
+            N_AUDIO_INPUTS
+        } else {
+            1
+        }
     }
 
     fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
@@ -208,7 +210,7 @@ impl PluginMainThreadParams for MainSess {
 }
 
 impl Config {
-    fn from_env() -> Config {
+    pub fn from_env() -> Config {
         let file = file_config();
         let get = |k: &str, d: &str| {
             std::env::var(k)
@@ -220,7 +222,8 @@ impl Config {
             url: get("JAMJAR_URL", "ws://127.0.0.1:9443"),
             token: get("JAMJAR_TOKEN", "letmein"),
             name: get("JAMJAR_NAME", "daw"),
-            no_click: std::env::var("JAMJAR_NO_CLICK").is_ok() || file.contains_key("JAMJAR_NO_CLICK"),
+            no_click: std::env::var("JAMJAR_NO_CLICK").is_ok()
+                || file.contains_key("JAMJAR_NO_CLICK"),
         }
     }
     /// layered build with explicit lookup — testable without touching the env
@@ -322,7 +325,19 @@ impl Session {
         };
         Some(f64::from_bits(bits))
     }
-    fn set_level(&self, pid: u32, v: f64) {
+    /// Host callback rate, captured by the wrapper at activation (AU:
+    /// `ProcessSpec.sample_rate`). The grid stays at 48 kHz; the audio core
+    /// bridges when these differ.
+    pub fn set_host_sr(&self, sr: f64) {
+        self.host_sr_bits.store(sr.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Ask the net thread to stop (wrapper instance dropped).
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_level(&self, pid: u32, v: f64) {
         let v = v.clamp(0.0, 1.0);
         let bits = v.to_bits();
         match pid {
@@ -352,34 +367,45 @@ impl Session {
     }
 }
 
-/// Apply one transport snapshot to the grid state. CLAP hosts may deliver
-/// transport as main-thread events, as the per-block `Process` snapshot, or
-/// both — REAPER is snapshot-only, so every path must funnel through here
-/// (reading only the event queue leaves the plugin transport-blind in REAPER:
-/// no click, no capture, sent stays 0 while reception keeps working).
-fn apply_transport(st: &mut Inner, t: &TransportEvent) {
-    let playing = t.flags.contains(TransportFlags::IS_PLAYING);
-    let play_edge = playing && !st.host_was_playing;
+/// cached JJ_DEBUG flag (`env::var` allocates: never on the audio thread)
+pub fn jj_dbg() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JJ_DEBUG").is_ok())
+}
+
+/// Format-agnostic host transport snapshot (AU, standalone; CLAP maps its
+/// event flags onto this).
+#[derive(Clone, Copy, Debug)]
+pub struct HostTransport {
+    pub beats: Option<f64>,
+    pub bar: Option<f64>,
+    pub tempo: Option<f64>,
+    pub playing: bool,
+}
+
+/// Shared transport state machine, plain fields so every host wrapper can
+/// feed it; CLAP additionally passes its availability flags.
+fn apply_transport_fields(st: &mut Inner, t: &HostTransport, flags_bits: u32) {
+    let play_edge = t.playing && !st.host_was_playing;
     let mut bar_jump = false;
     // only trust beat fields when the host actually provides them
-    if t.flags.contains(TransportFlags::HAS_BEATS_TIMELINE) {
-        let bar = t.bar_start.to_float();
+    if let Some(beats) = t.beats {
+        let bar = t.bar.unwrap_or(st.host_bar);
         bar_jump = st.host_seen && (bar - st.host_bar).abs() > 2.0;
-        st.host_beats = t.song_pos_beats.to_float();
+        st.host_beats = beats;
         st.host_bar = bar;
     }
-    let has_tempo = t.flags.contains(TransportFlags::HAS_TEMPO);
-    if has_tempo {
-        st.host_tempo = t.tempo;
+    if let Some(tempo) = t.tempo {
+        st.host_tempo = tempo;
     }
-    st.host_playing = playing;
+    st.host_playing = t.playing;
     st.host_seen = true;
-    st.host_flags = t.flags.bits();
+    st.host_flags = flags_bits;
     if st.anchored && (bar_jump || play_edge) {
         st.anchored = false; // re-anchor at the next block
     }
     if st.ready
-        && has_tempo
+        && t.tempo.is_some()
         && (st.host_tempo - st.grid.bpm).abs() > 0.5
         && st.consumed_out > st.host_warn_frame
     {
@@ -389,11 +415,33 @@ fn apply_transport(st: &mut Inner, t: &TransportEvent) {
         );
         st.host_warn_frame = st.consumed_out + st.grid.frames_per_interval();
     }
-    st.host_was_playing = playing;
+    st.host_was_playing = t.playing;
+}
+
+/// Apply one transport snapshot to the grid state. CLAP hosts may deliver
+/// transport as main-thread events, as the per-block `Process` snapshot, or
+/// both — REAPER is snapshot-only, so every path must funnel through here
+/// (reading only the event queue leaves the plugin transport-blind in REAPER:
+/// no click, no capture, sent stays 0 while reception keeps working).
+fn apply_transport(st: &mut Inner, t: &TransportEvent) {
+    let has_beats = t.flags.contains(TransportFlags::HAS_BEATS_TIMELINE);
+    apply_transport_fields(
+        st,
+        &HostTransport {
+            beats: has_beats.then(|| t.song_pos_beats.to_float()),
+            bar: has_beats.then(|| t.bar_start.to_float()),
+            tempo: t
+                .flags
+                .contains(TransportFlags::HAS_TEMPO)
+                .then_some(t.tempo),
+            playing: t.flags.contains(TransportFlags::IS_PLAYING),
+        },
+        t.flags.bits(),
+    );
 }
 
 struct Inner {
-    ready: bool,    // welcome + clock sync done
+    ready: bool, // welcome + clock sync done
     /// host<->grid sample-rate bridge, built lazily on first process block
     bridge: Option<jamjar_engine::resample::RateBridge>,
     /// fractional carry for host->grid frame accounting when bridged
@@ -437,7 +485,16 @@ struct Inner {
 }
 
 impl Session {
-    fn new(cfg: Arc<Config>) -> Session {
+    /// Create a session and start its net thread (used by every wrapper:
+    /// CLAP, AU, harness tools).
+    pub fn spawn(cfg: Arc<Config>) -> Arc<Session> {
+        let s = Arc::new(Session::new(cfg));
+        let s2 = Arc::clone(&s);
+        std::thread::spawn(move || net_loop(s2));
+        s
+    }
+
+    pub fn new(cfg: Arc<Config>) -> Session {
         Session {
             click_level: AtomicU64::new(1.0f64.to_bits()),
             others_level: AtomicU64::new(1.0f64.to_bits()),
@@ -647,7 +704,16 @@ fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Re
             // heartbeat: prove we are alive and jamming (counters + ts)
             let (sent, heard, dropouts, playing, host_seen, host_tempo, host_flags, blocks) = {
                 let st = session.inner.lock().unwrap();
-                (st.sent, st.heard, st.dropouts, st.host_playing, st.host_seen, st.host_tempo, st.host_flags, st.proc_blocks)
+                (
+                    st.sent,
+                    st.heard,
+                    st.dropouts,
+                    st.host_playing,
+                    st.host_seen,
+                    st.host_tempo,
+                    st.host_flags,
+                    st.proc_blocks,
+                )
             };
             write_state(
                 state,
@@ -729,6 +795,219 @@ fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Re
 
 clack_export_entry!(SinglePluginEntry<JamJarPlugin>);
 
+impl Session {
+    /// Core audio step, format-agnostic: mono host-rate input -> mono
+    /// host-rate output (click + others), bridged internally when the host
+    /// sample rate differs from the hub grid. CLAP and AU wrappers do their
+    /// own channel up/down-mixing around this call.
+    pub fn process_frames(&self, mono: &[f32], out: &mut Vec<f32>) {
+        // audio-callback liveness counter (exported via status heartbeat)
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.proc_blocks += 1;
+        }
+        let n = out.len().min(mono.len());
+        if n == 0 {
+            return;
+        }
+        // ---- capture + interval shipping ----
+        {
+            let mut st = self.inner.lock().unwrap();
+            if st.ready && !st.anchored {
+                let fpi = st.grid.frames_per_interval();
+                let now = self.hub_frame_locked(&st);
+                st.anchored = true;
+                // capture boundaries stay aligned to the HUB grid (so our
+                // stems mix down aligned with everyone else's); only the
+                // RENDER phase (click downbeats + when we hear others) follows
+                // the DAW transport: init_pos shifts the first buffer so the
+                // click lands on the next host bar line
+                st.consumed_in = now % fpi;
+                st.boundary_n = now / fpi;
+                st.out_next = now / fpi;
+                let host_wait = if st.host_seen && st.host_playing {
+                    let (w, _) = st.grid.anchor_to_host(now, st.host_beats);
+                    w
+                } else {
+                    0
+                };
+                st.init_pos = (fpi - host_wait).min(fpi - 1) as usize;
+                if jj_dbg() {
+                    eprintln!(
+                        "[jjdbg] anchor blk={} now={now} beats={:.4} wait={host_wait} init={} playing={}",
+                        st.proc_blocks,
+                        st.host_beats,
+                        st.init_pos,
+                        st.host_seen && st.host_playing
+                    );
+                }
+                st.init_pending = true;
+                st.render.clear();
+                st.render_pos = 0;
+                st.cap_buf.clear();
+            }
+            if st.ready && st.anchored {
+                let fpi = st.grid.frames_per_interval();
+                if st.bridge.is_none() {
+                    let hsr = f64::from_bits(self.host_sr_bits.load(Ordering::Relaxed));
+                    let gsr = st.grid.sample_rate as f64;
+                    if hsr.is_finite() && hsr > 1.0 && (hsr - gsr).abs() > 0.5 {
+                        st.bridge = Some(jamjar_engine::resample::RateBridge::new(hsr, gsr));
+                        eprintln!("[jamjar-clap] resampling host {hsr} Hz <-> grid {gsr} Hz");
+                    }
+                }
+                let inner = &mut *st; // split-field borrow through the guard
+                let cap_n = match (&mut inner.bridge, &mut inner.cap_buf) {
+                    (Some(b), cap) => {
+                        b.tx.push(mono);
+                        let got = b.tx.drain_append(cap);
+                        if jj_dbg() && inner.proc_blocks.is_multiple_of(200) {
+                            eprintln!(
+                                "[jjdbg] tx n={n} cap={got} txq={} consumed_in={}",
+                                b.tx.available(),
+                                inner.consumed_in
+                            );
+                        }
+                        got
+                    }
+                    (None, cap) => {
+                        cap.extend_from_slice(mono);
+                        n
+                    }
+                };
+                st.consumed_in += cap_n as u64;
+                while st.consumed_in >= fpi {
+                    let need = fpi as usize;
+                    let have = st.cap_buf.len().min(need);
+                    let mut data: Vec<f32> = st.cap_buf.drain(..have).collect();
+                    if data.len() < need {
+                        // partial first interval: front-pad to full length
+                        data.splice(0..0, std::iter::repeat_n(0.0, need - data.len()));
+                    }
+                    st.consumed_in -= fpi;
+                    let n_abs = st.boundary_n;
+                    st.boundary_n += 1;
+                    if st.to_send.len() < 4 {
+                        st.to_send.push((n_abs, data));
+                    } else {
+                        st.dropouts += 1; // backpressure: hub too slow
+                    }
+                }
+            }
+        }
+
+        // ---- render = click + others[previous interval] ----
+        out.fill(0.0);
+        {
+            let mut guard = self.inner.lock().unwrap();
+            let st = &mut *guard;
+            if st.ready && st.anchored {
+                let fpi = st.grid.frames_per_interval() as usize;
+                let no_click = self.cfg.no_click;
+                let others_gain = self.level(PID_OTHERS_LEVEL).unwrap_or(1.0) as f32;
+                let click_gain = self.level(PID_CLICK_LEVEL).unwrap_or(1.0) as f32;
+                let hsr = f64::from_bits(self.host_sr_bits.load(Ordering::Relaxed));
+                let gsr = st.grid.sample_rate as f64;
+                let bridged = st.bridge.is_some();
+                // exactly the 48 kHz frames that yield n host frames this
+                // block (fraction carried across blocks); pushing any slack
+                // would grow the queue and accumulate latency block after
+                // block
+                let target = if bridged {
+                    let exact = (n as f64) * gsr / hsr + st.rx_acc;
+                    let m = exact as usize;
+                    st.rx_acc = exact - m as f64;
+                    m
+                } else {
+                    n
+                };
+                let mut buf48 = if bridged {
+                    vec![0.0f32; target]
+                } else {
+                    Vec::new()
+                };
+                let dst: &mut Vec<f32> = if bridged { &mut buf48 } else { out };
+                let mut i = 0usize;
+                while i < target {
+                    if st.render_pos >= st.render.len() {
+                        // the render edge may be DAW-phase-shifted from the
+                        // hub grid: pick the latest interval actually CLOSED
+                        // at this wall moment instead of incrementing a blind
+                        // counter (which would outrun the live hub relay)
+                        let now_f = self.hub_frame_locked(&*st);
+                        let closed = now_f / st.grid.frames_per_interval();
+                        st.out_next = closed;
+                        let prev = closed.saturating_sub(1);
+                        let mut r = vec![0.0f32; fpi];
+                        // if the freshest interval hasn't landed yet (upload
+                        // races the render edge by tens of ms), fall back one
+                        // interval instead of rendering silence
+                        let use_n = if st.others.contains_key(&prev) {
+                            prev
+                        } else {
+                            prev.saturating_sub(1)
+                        };
+                        if jj_dbg() {
+                            eprintln!(
+                                "[jamjar-clap] rebuild prev={prev} use={use_n} others?={} others_gain={others_gain} click_gain={click_gain}",
+                                st.others.contains_key(&use_n)
+                            );
+                        }
+                        let mut got = false;
+                        if let Some(src) = st.others.get(&use_n) {
+                            if others_gain > 0.0 {
+                                for (d, s) in r.iter_mut().zip(src) {
+                                    *d += *s * others_gain;
+                                }
+                            }
+                            got = true;
+                        }
+                        // exactly one dropout per degraded render (fell back
+                        // to an older interval, or rendered nothing)
+                        if (use_n != prev || !got) && st.out_next > 1 {
+                            st.dropouts += 1;
+                        }
+                        if !no_click && click_gain > 0.0 && st.click.len() == fpi {
+                            for (d, s) in r.iter_mut().zip(st.click.iter()) {
+                                *d += *s * click_gain;
+                            }
+                        }
+                        st.render = r;
+                        st.render_pos = 0;
+                        if st.init_pending {
+                            // first buffer only: start the render so the click
+                            // downbeat lands exactly on the anchored bar line
+                            st.render_pos = st.init_pos.min(fpi.saturating_sub(1));
+                            st.init_pending = false;
+                        }
+                    }
+                    let take = (st.render.len() - st.render_pos).min(target - i);
+                    dst[i..i + take]
+                        .copy_from_slice(&st.render[st.render_pos..st.render_pos + take]);
+                    st.render_pos += take;
+                    i += take;
+                }
+                if bridged {
+                    let b = st.bridge.as_mut().expect("bridge present");
+                    b.rx.push(&buf48[..i]);
+                    let got = b.rx.take(out);
+                    if jj_dbg() && st.proc_blocks.is_multiple_of(200) {
+                        eprintln!(
+                            "[jjdbg] n={n} got={got} rxq={} consumed_out={}",
+                            b.rx.available(),
+                            st.consumed_out
+                        );
+                    }
+                    if got + 16 < n {
+                        st.dropouts += 1; // bridge still spinning up or starved
+                    }
+                }
+                st.consumed_out += n as u64;
+            }
+        }
+    }
+}
+
 pub struct JamJarAudio {
     session: Arc<Session>,
     // JJ_DEBUG cached at activate: env::var allocates and is not audio-safe
@@ -793,10 +1072,9 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
             let mut st = session.inner.lock().unwrap();
             apply_transport(&mut st, t);
         }
-        // audio-callback liveness counter (exported via status heartbeat)
+        // (counter incremented inside process_frames)
         let blocks = {
-            let mut st = session.inner.lock().unwrap();
-            st.proc_blocks += 1;
+            let st = session.inner.lock().unwrap();
             st.proc_blocks
         };
 
@@ -854,206 +1132,8 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
             return Ok(ProcessStatus::Continue);
         }
 
-        // ---- capture + interval shipping ----
-        {
-            let mut st = session.inner.lock().unwrap();
-            if st.ready && !st.anchored {
-                let fpi = st.grid.frames_per_interval();
-                let now = session.hub_frame_locked(&st);
-                st.anchored = true;
-                // capture boundaries stay aligned to the HUB grid (so our
-                // stems mix down aligned with everyone else's); only the
-                // RENDER phase (click downbeats + when we hear others) follows
-                // the DAW transport: init_pos shifts the first buffer so the
-                // click lands on the next host bar line
-                st.consumed_in = now % fpi;
-                st.boundary_n = now / fpi;
-                st.out_next = now / fpi;
-                let host_wait = if st.host_seen && st.host_playing {
-                    let (w, _) = st.grid.anchor_to_host(now, st.host_beats);
-                    w
-                } else {
-                    0
-                };
-                st.init_pos = (fpi - host_wait).min(fpi - 1) as usize;
-                if std::env::var("JJ_DEBUG").is_ok() {
-                    eprintln!(
-                        "[jjdbg] anchor blk={} now={now} beats={:.4} wait={host_wait} init={} playing={}",
-                        st.proc_blocks,
-                        st.host_beats,
-                        st.init_pos,
-                        st.host_seen && st.host_playing
-                    );
-                }
-                st.init_pending = true;
-                st.render.clear();
-                st.render_pos = 0;
-                st.cap_buf.clear();
-            }
-            if st.ready && st.anchored {
-                let fpi = st.grid.frames_per_interval();
-                if st.bridge.is_none() {
-                    let hsr =
-                        f64::from_bits(session.host_sr_bits.load(Ordering::Relaxed));
-                    let gsr = st.grid.sample_rate as f64;
-                    if hsr.is_finite() && hsr > 1.0 && (hsr - gsr).abs() > 0.5 {
-                        st.bridge =
-                            Some(jamjar_engine::resample::RateBridge::new(hsr, gsr));
-                        eprintln!(
-                            "[jamjar-clap] resampling host {hsr} Hz <-> grid {gsr} Hz"
-                        );
-                    }
-                }
-                let inner = &mut *st; // split-field borrow through the guard
-                let cap_n = match (&mut inner.bridge, &mut inner.cap_buf) {
-                    (Some(b), cap) => {
-                        b.tx.push(&mono);
-                        let got = b.tx.drain_append(cap);
-                        if self.debug && inner.proc_blocks.is_multiple_of(200) {
-                            eprintln!(
-                                "[jjdbg] tx n={n} cap={got} txq={} consumed_in={}",
-                                b.tx.available(),
-                                inner.consumed_in
-                            );
-                        }
-                        got
-                    }
-                    (None, cap) => {
-                        cap.extend_from_slice(&mono);
-                        n
-                    }
-                };
-                st.consumed_in += cap_n as u64;
-                while st.consumed_in >= fpi {
-                    let need = fpi as usize;
-                    let have = st.cap_buf.len().min(need);
-                    let mut data: Vec<f32> = st.cap_buf.drain(..have).collect();
-                    if data.len() < need {
-                        // partial first interval: front-pad to full length
-                        data.splice(0..0, std::iter::repeat_n(0.0, need - data.len()));
-                    }
-                    st.consumed_in -= fpi;
-                    let n_abs = st.boundary_n;
-                    st.boundary_n += 1;
-                    if st.to_send.len() < 4 {
-                        st.to_send.push((n_abs, data));
-                    } else {
-                        st.dropouts += 1; // backpressure: hub too slow
-                    }
-                }
-            }
-        }
-
-        // ---- render = click + others[previous interval] ----
         let mut out = vec![0.0f32; n];
-        {
-            let mut guard = session.inner.lock().unwrap();
-            let st = &mut *guard;
-            if st.ready && st.anchored {
-                let fpi = st.grid.frames_per_interval() as usize;
-                let no_click = session.cfg.no_click;
-                let others_gain = session.level(PID_OTHERS_LEVEL).unwrap_or(1.0) as f32;
-                let click_gain = session.level(PID_CLICK_LEVEL).unwrap_or(1.0) as f32;
-                let hsr =
-                    f64::from_bits(session.host_sr_bits.load(Ordering::Relaxed));
-                let gsr = st.grid.sample_rate as f64;
-                let bridged = st.bridge.is_some();
-                // exactly the 48 kHz frames that yield n host frames this
-                // block (fraction carried across blocks); pushing any slack
-                // would grow the queue and accumulate latency block after
-                // block
-                let target = if bridged {
-                    let exact = (n as f64) * gsr / hsr + st.rx_acc;
-                    let m = exact as usize;
-                    st.rx_acc = exact - m as f64;
-                    m
-                } else {
-                    n
-                };
-                let mut buf48 = if bridged {
-                    vec![0.0f32; target]
-                } else {
-                    Vec::new()
-                };
-                let dst: &mut Vec<f32> = if bridged { &mut buf48 } else { &mut out };
-                let mut i = 0usize;
-                while i < target {
-                    if st.render_pos >= st.render.len() {
-                        // the render edge may be DAW-phase-shifted from the
-                        // hub grid: pick the latest interval actually CLOSED
-                        // at this wall moment instead of incrementing a blind
-                        // counter (which would outrun the live hub relay)
-                        let now_f = session.hub_frame_locked(&*st);
-                        let closed = now_f / st.grid.frames_per_interval();
-                        st.out_next = closed;
-                        let prev = closed.saturating_sub(1);
-                        let mut r = vec![0.0f32; fpi];
-                        // if the freshest interval hasn't landed yet (upload
-                        // races the render edge by tens of ms), fall back one
-                        // interval instead of rendering silence
-                        let use_n = if st.others.contains_key(&prev) {
-                            prev
-                        } else {
-                            prev.saturating_sub(1)
-                        };
-                        if self.debug {
-                            eprintln!(
-                                "[jamjar-clap] rebuild prev={prev} use={use_n} others?={} others_gain={others_gain} click_gain={click_gain}",
-                                st.others.contains_key(&use_n)
-                            );
-                        }
-                        let mut got = false;
-                        if let Some(src) = st.others.get(&use_n) {
-                            if others_gain > 0.0 {
-                                for (d, s) in r.iter_mut().zip(src) {
-                                    *d += *s * others_gain;
-                                }
-                            }
-                            got = true;
-                        }
-                        // exactly one dropout per degraded render (fell back
-                        // to an older interval, or rendered nothing)
-                        if (use_n != prev || !got) && st.out_next > 1 {
-                            st.dropouts += 1;
-                        }
-                        if !no_click && click_gain > 0.0 && st.click.len() == fpi {
-                            for (d, s) in r.iter_mut().zip(st.click.iter()) {
-                                *d += *s * click_gain;
-                            }
-                        }
-                        st.render = r;
-                        st.render_pos = 0;
-                        if st.init_pending {
-                            // first buffer only: start the render so the click
-                            // downbeat lands exactly on the anchored bar line
-                            st.render_pos = st.init_pos.min(fpi.saturating_sub(1));
-                            st.init_pending = false;
-                        }
-                    }
-                    let take = (st.render.len() - st.render_pos).min(target - i);
-                    dst[i..i + take]
-                        .copy_from_slice(&st.render[st.render_pos..st.render_pos + take]);
-                    st.render_pos += take;
-                    i += take;
-                }
-                if bridged {
-                    let b = st.bridge.as_mut().expect("bridge present");
-                    b.rx.push(&buf48[..i]);
-                    let got = b.rx.take(&mut out);
-                    if self.debug && st.proc_blocks.is_multiple_of(200) {
-                        eprintln!(
-                            "[jjdbg] n={n} got={got} rxq={} consumed_out={}",
-                            b.rx.available(),
-                            st.consumed_out
-                        );
-                    }
-                    if got + 16 < n {
-                        st.dropouts += 1; // bridge still spinning up or starved
-                    }
-                }
-                st.consumed_out += n as u64;
-            }
-        }
+        session.process_frames(&mono, &mut out);
 
         // ---- pass 2: write mono output to every output channel ----
         for mut port in &mut audio {
@@ -1061,7 +1141,9 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
             match chs {
                 SampleType::F32(pairs) | SampleType::Both(pairs, _) => {
                     for mut pair in pairs {
-                        let Some(buf) = pair.output_mut() else { continue };
+                        let Some(buf) = pair.output_mut() else {
+                            continue;
+                        };
                         for (o, s) in buf.iter_mut().zip(out.iter()) {
                             *o = s.clamp(-1.0, 1.0);
                         }
@@ -1069,7 +1151,9 @@ impl<'a> PluginAudioProcessor<'a, SharedCfg, MainSess> for JamJarAudio {
                 }
                 SampleType::F64(pairs) => {
                     for mut pair in pairs {
-                        let Some(buf) = pair.output_mut() else { continue };
+                        let Some(buf) = pair.output_mut() else {
+                            continue;
+                        };
                         for (o, s) in buf.iter_mut().zip(out.iter()) {
                             *o = (*s as f64).clamp(-1.0, 1.0);
                         }

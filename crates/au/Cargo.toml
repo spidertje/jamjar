@@ -1,0 +1,15 @@
+[package]
+name = "jamjar-au"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jamjar-clap = { path = "../plugin" }
+manguebyte-au = "0.2"
+manguebyte-core = "0.2"
+manguebyte-dsp = "0.2"
+manguebyte-params = "0.2"
+manguebyte-plugin = "0.2"

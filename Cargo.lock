@@ -589,6 +589,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jamjar-au"
+version = "0.1.0"
+dependencies = [
+ "jamjar-clap",
+ "manguebyte-au",
+ "manguebyte-core",
+ "manguebyte-dsp",
+ "manguebyte-params",
+ "manguebyte-plugin",
+]
+
+[[package]]
 name = "jamjar-clap"
 version = "0.1.0"
 dependencies = [
@@ -752,6 +764,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "manguebyte-au"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5570c13e3f099aa3b11c374bf5f6c90cb91ae5bcb066350174dc3c7fbcf28810"
+dependencies = [
+ "manguebyte-core",
+ "manguebyte-dsp",
+ "manguebyte-midi",
+ "manguebyte-params",
+ "manguebyte-plugin",
+]
+
+[[package]]
+name = "manguebyte-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c931d451061c6f0edfc0eff5bb71bc4fc98658f07d57f3fabfd7e7edfa3f9c3e"
+
+[[package]]
+name = "manguebyte-dsp"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "954b2fd22c0f8c6edc47a59cb5a1f74bd7f6eb8dde4df27c590e5feb2f31dc9c"
+dependencies = [
+ "manguebyte-core",
+ "manguebyte-midi",
+]
+
+[[package]]
+name = "manguebyte-midi"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "587e12267c8755f31eed405e6e92e8d164be612b2b7922bf40efdea5d0ee0cfd"
+
+[[package]]
+name = "manguebyte-params"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2752b9c74730106ff80ec7b31c7e1278224bc3bbb4a2b2234f3aed2a1b895ab8"
+dependencies = [
+ "manguebyte-core",
+]
+
+[[package]]
+name = "manguebyte-plugin"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d00821586214957d529afe52e3ecc7b9be2315f9fb102f1f066ffc5543bc697"
+dependencies = [
+ "manguebyte-core",
+ "manguebyte-dsp",
+ "manguebyte-midi",
+ "manguebyte-params",
 ]
 
 [[package]]

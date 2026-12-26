@@ -324,7 +324,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db2 = db(bar1 + 2.0);
     let db_off = goertzel(seg(bar1 + 0.63, bar1 + 0.79), 1500.0, SR);
     println!("[clapcheck] expect downbeat at t~{bar1:.2}");
-    println!("[clapcheck] downbeats: t{bar1:.2}={db1:.5} t{:.2}={db2:.5} (off-beat={db_off:.5})", bar1 + 2.0);
+    println!(
+        "[clapcheck] downbeats: t{bar1:.2}={db1:.5} t{:.2}={db2:.5} (off-beat={db_off:.5})",
+        bar1 + 2.0
+    );
     if db1 < db_off * 3.0 || db2 < db_off * 3.0 {
         println!("[clapcheck] FAIL: click downbeat not aligned to host bar grid after seek");
         fail = 1;

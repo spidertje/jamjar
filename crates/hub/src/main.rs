@@ -16,11 +16,11 @@ use jamjar_engine::{
 };
 use std::io;
 use std::pin::Pin;
-use tokio::io::{AsyncRead, AsyncWrite};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::error::RecvError;
@@ -244,7 +244,10 @@ async fn serve_ws(
         let r = hub.room.lock().await;
         (r.t0_millis, r.grid.bpm, r.grid.bpi)
     };
-    println!("jamjar-hub v2 {scheme}://{addr} dir={} bpm={bpm0} bpi={bpi0} t0={t0}", hub.dir);
+    println!(
+        "jamjar-hub v2 {scheme}://{addr} dir={} bpm={bpm0} bpi={bpi0} t0={t0}",
+        hub.dir
+    );
     while let Ok((stream, _)) = listener.accept().await {
         let hub = hub.clone();
         let acceptor = tls.clone();
@@ -330,7 +333,15 @@ where
             if !ok {
                 let known = r.invites.contains_key(&tok);
                 drop(r);
-                send_err(&mut sink, if known { "invite is spent, expired, or for another player" } else { "bad room or token" }).await;
+                send_err(
+                    &mut sink,
+                    if known {
+                        "invite is spent, expired, or for another player"
+                    } else {
+                        "bad room or token"
+                    },
+                )
+                .await;
                 return;
             }
             r.invites.remove(&tok); // spent
@@ -456,8 +467,10 @@ pub(crate) async fn create_invite(hub: &Hub, player: &str, hours: f64) -> Option
     if r.invites.len() >= 32 {
         return None;
     }
-    r.invites
-        .insert(code.clone(), (player.to_string(), now + (hours * 3.6e6) as u64));
+    r.invites.insert(
+        code.clone(),
+        (player.to_string(), now + (hours * 3.6e6) as u64),
+    );
     Some(code)
 }
 
@@ -473,9 +486,7 @@ pub(crate) async fn kick(hub: &Hub, name: &str, why: &str) -> bool {
     if !r.players.iter().any(|p| p == name) {
         return false;
     }
-    r.kick_tx
-        .send((name.to_string(), why.to_string()))
-        .ok();
+    r.kick_tx.send((name.to_string(), why.to_string())).ok();
     true
 }
 
@@ -553,9 +564,24 @@ fn main() -> std::io::Result<()> {
                     .unwrap_or_else(|_| die("--bpi must be an integer".into()));
                 bpi = v;
             }
-            "--cert" => cert = Some(args.next().unwrap_or_else(|| die("--cert needs a value".into()))),
-            "--key" => key = Some(args.next().unwrap_or_else(|| die("--key needs a value".into()))),
-            "--http" => http_addr = Some(args.next().unwrap_or_else(|| die("--http needs a value".into()))),
+            "--cert" => {
+                cert = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--cert needs a value".into())),
+                )
+            }
+            "--key" => {
+                key = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--key needs a value".into())),
+                )
+            }
+            "--http" => {
+                http_addr = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--http needs a value".into())),
+                )
+            }
             other => eprintln!("jamjar-hub: unknown arg: {other}"),
         }
     }
@@ -577,9 +603,7 @@ fn main() -> std::io::Result<()> {
         _ => die("--cert and --key must be given together".into()),
     };
     if tls.is_none()
-        && !(addr.starts_with("127.")
-            || addr.starts_with("[::1]")
-            || addr.contains("localhost"))
+        && !(addr.starts_with("127.") || addr.starts_with("[::1]") || addr.contains("localhost"))
     {
         eprintln!(
             "WARNING: plain ws:// on a non-loopback address — session key and audio \

@@ -17,3 +17,34 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  macos:
+    # Real compile/link against CoreAudio + Audio Unit bundle assembly.
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install opus pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Test plugin crates (links against real macOS audio frameworks)
+        run: cargo test -p jamjar-clap -p jamjar-au
+      - name: Release builds (arm64 + intel)
+        run: |
+          cargo build --release -p jamjar-au --target aarch64-apple-darwin
+          cargo build --release -p jamjar-au --target x86_64-apple-darwin
+      - name: Bundle JamJar.component
+        run: |
+          bash tools/macos/bundle-au.sh dist
+          plutil -lint dist/JamJar.component/Contents/Info.plist
+          codesign --verify --verbose dist/JamJar.component
+      - name: auval smoke check
+        timeout-minutes: 5
+        run: |
+          SUB=$(plutil -extract AudioComponents.0.subtype raw dist/JamJar.component/Contents/Info.plist)
+          MAN=$(plutil -extract AudioComponents.0.manufacturer raw dist/JamJar.component/Contents/Info.plist)
+          auval -v aufx "$SUB" "$MAN"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JamJar-au-universal
+          path: dist/JamJar.component
