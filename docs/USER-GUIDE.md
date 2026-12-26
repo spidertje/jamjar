@@ -148,6 +148,28 @@ the cheap-VPS option. Same flow afterwards for everyone.
 
 ---
 
+## Choosing what jamjar hears (your input)
+
+- **In REAPER / GarageBand / Logic:** jamjar sends **whatever your track
+  receives** — pick it in the track's input menu. Built-in microphone,
+  interface mic, guitar straight into an interface, even a software
+  instrument on that track. Stereo sources are folded to mono (you jam as
+  one stem).
+- **Standalone player:** your computer's **default input** is used
+  automatically — which usually means "the microphone you just plugged in".
+  To pick a specific one, add its name:
+  `--in "Focusrite"` (a word from the device name is enough; the OS Sound
+  settings show the exact name).
+- **What lands in your recording** is exactly what the input hears: your
+  voice/instrument only — never the click or your bandmates.
+
+Best practice: one mic or instrument per player, gain set on your interface
+(or in OS input settings), headphones wired. The built-in mic works in a
+pinch, but it can catch a little click bleed from your headphones — an
+interface input gives you clean stems and volume control.
+
+---
+
 ## If something's wrong
 
 | What you see/hear | What to do |

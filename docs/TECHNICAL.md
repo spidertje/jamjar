@@ -117,7 +117,12 @@ and the sim):
 
 ![audio path](img/audio-path.svg)
 
-**Capture (upload).** Incoming host audio is down-mixed to mono and pushed
+**Capture (upload).** Jamjar's "input" is defined per host: in a DAW it is
+whatever the plugin's track receives (mic, interface line/instrument, even
+a software instrument — the plugin owns no device); the standalone client
+opens the OS default input, or the device matched by `--in <substring>`
+(case-insensitive, hard error on no-match). All input channels are summed
+to mono (f32 and f64 host buffers both handled), then pushed
 through the TX resampler into a 48 kHz ring buffer. When the grid clock
 crosses an interval boundary the slot is sealed, Opus-encoded, and sent with
 its absolute number. Capture boundaries **always stay on the hub grid**,
@@ -210,6 +215,14 @@ rendered on the public dashboard pages), invites can't mint other invites,
 and the dashboard's host actions require the host key per request (kept in
 your browser's localStorage, never in URLs).
 
+The invite machinery as the host sees it:
+
+![dashboard invites](img/hub-invites.png)
+
+The bandmate's side of the same flow — the join page behind every invite:
+
+![join page](img/hub-join.png)
+
 ## 9. Hub internals
 
 * One room per hub process (`bpm/bpi/t0` fixed at start — changing tempo
@@ -234,6 +247,11 @@ zero client-side ceremony. The full recipe, including the OpenWrt box as
 home hub, is [INTERNET.md](INTERNET.md).
 
 ## 11. Recording → bundle
+
+The dashboard a session lives in — live room, per-session lengths, mixdown
+preview, bundle button:
+
+![session browser](img/hub-ui.png)
 
 `jamjar-pkg <session dir>` turns a finished jam into: per-player stems
 (grid-slot placement, gaps preserved as exact silence), a click reference
