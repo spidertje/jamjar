@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" font-family="system-ui, sans-serif">
+<rect width="100%" height="100%" fill="#161d2e"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#7aa2f7"/>
+    </marker>
+  </defs>
+
+  <!-- timeline -->
+  <g font-size="13" fill="#8a97b5">
+    <line x1="180" y1="60" x2="920" y2="60" stroke="#8a97b5" stroke-width="1.5"/>
+    <g stroke="#8a97b5">
+      <line x1="180" y1="54" x2="180" y2="66"/><line x1="365" y1="54" x2="365" y2="66"/>
+      <line x1="550" y1="54" x2="550" y2="66"/><line x1="735" y1="54" x2="735" y2="66"/>
+      <line x1="920" y1="54" x2="920" y2="66"/>
+    </g>
+    <text x="180" y="44" text-anchor="middle">bar 1</text><text x="365" y="44" text-anchor="middle">bar 2</text>
+    <text x="550" y="44" text-anchor="middle">bar 3</text><text x="735" y="44" text-anchor="middle">bar 4</text>
+    <text x="920" y="44" text-anchor="middle">bar 5</text>
+  </g>
+  <text x="20" y="65" font-size="13" fill="#dbe4ff" font-weight="bold">hub grid</text>
+
+  <!-- click -->
+  <g>
+    <text x="20" y="110" font-size="13" fill="#dbe4ff">everyone's click</text>
+    <g fill="#e0af68">
+      <path d="M180 96 l10 20 h-20 z"/><path d="M365 96 l10 20 h-20 z"/>
+      <path d="M550 96 l10 20 h-20 z"/><path d="M735 96 l10 20 h-20 z"/>
+    </g>
+    <text x="915" y="112" font-size="12" fill="#e0af68" text-anchor="end">shared click</text>
+  </g>
+
+  <!-- alice -->
+  <text x="20" y="170" font-size="13" fill="#dbe4ff" font-weight="bold">alice (plays)</text>
+  <g font-size="12" fill="#dbe4ff">
+    <rect x="180" y="150" width="185" height="28" rx="6" fill="#33415c" stroke="#f7768e"/>
+    <text x="272" y="168" text-anchor="middle">records interval 1</text>
+    <rect x="365" y="150" width="185" height="28" rx="6" fill="#33415c" stroke="#f7768e"/>
+    <text x="457" y="168" text-anchor="middle">records interval 2</text>
+    <rect x="550" y="150" width="185" height="28" rx="6" fill="#33415c" stroke="#f7768e"/>
+    <text x="642" y="168" text-anchor="middle">records interval 3</text>
+  </g>
+  <text x="20" y="212" font-size="13" fill="#9ece6a">alice (hears)</text>
+  <g font-size="12" fill="#dbe4ff">
+    <rect x="365" y="196" width="185" height="26" rx="6" fill="#26324a" stroke="#9ece6a"/>
+    <text x="457" y="213" text-anchor="middle">bob's interval 1</text>
+    <rect x="550" y="196" width="185" height="26" rx="6" fill="#26324a" stroke="#9ece6a"/>
+    <text x="642" y="213" text-anchor="middle">bob's interval 2</text>
+  </g>
+  <path d="M457 178 L 457 196" stroke="#7aa2f7" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <path d="M642 178 L 642 196" stroke="#7aa2f7" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+
+  <!-- bob -->
+  <text x="20" y="272" font-size="13" fill="#dbe4ff" font-weight="bold">bob (plays)</text>
+  <g font-size="12" fill="#dbe4ff">
+    <rect x="180" y="252" width="185" height="28" rx="6" fill="#33415c" stroke="#f7768e"/>
+    <text x="272" y="270" text-anchor="middle">records interval 1</text>
+    <rect x="365" y="252" width="185" height="28" rx="6" fill="#33415c" stroke="#f7768e"/>
+    <text x="457" y="270" text-anchor="middle">records interval 2</text>
+    <rect x="550" y="252" width="185" height="28" rx="6" fill="#33415c" stroke="#f7768e"/>
+    <text x="642" y="270" text-anchor="middle">records interval 3</text>
+  </g>
+  <text x="20" y="314" font-size="13" fill="#9ece6a">bob (hears)</text>
+  <g font-size="12" fill="#dbe4ff">
+    <rect x="365" y="298" width="185" height="26" rx="6" fill="#26324a" stroke="#9ece6a"/>
+    <text x="457" y="315" text-anchor="middle">alice's interval 1</text>
+    <rect x="550" y="298" width="185" height="26" rx="6" fill="#26324a" stroke="#9ece6a"/>
+    <text x="642" y="315" text-anchor="middle">alice's interval 2</text>
+  </g>
+
+  <!-- stems -->
+  <text x="20" y="372" font-size="13" fill="#dbe4ff" font-weight="bold">hub stems</text>
+  <g font-size="11" fill="#a9b8d8">
+    <rect x="180" y="356" width="370" height="22" rx="5" fill="none" stroke="#7aa2f7"/>
+    <text x="365" y="371" text-anchor="middle">alice/interval_000000001.wav · interval_000000002.wav …</text>
+    <rect x="550" y="356" width="185" height="22" rx="5" fill="none" stroke="#7aa2f7"/>
+    <text x="642" y="371" text-anchor="middle">bob/interval_3.wav</text>
+  </g>
+  <text x="20" y="400" font-size="12" fill="#a9b8d8">You always hear the previous interval: delay stops mattering, the bar is the buffer.</text>
+  <text x="20" y="416" font-size="12" fill="#a9b8d8">Stems land on fixed grid slots, so they align by construction — a missed interval is silence, never a shift.</text>
+</svg>

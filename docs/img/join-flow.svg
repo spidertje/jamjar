@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 335" font-family="system-ui, sans-serif">
+<rect width="100%" height="100%" fill="#161d2e"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#7aa2f7"/>
+    </marker>
+  </defs>
+  <text x="20" y="30" font-size="15" font-weight="bold" fill="#dbe4ff">Host side</text>
+  <text x="500" y="30" font-size="15" font-weight="bold" fill="#dbe4ff">Bandmate side (no terminal, ever)</text>
+
+  <!-- host steps -->
+  <g font-size="12" fill="#dbe4ff">
+    <rect x="20" y="50" width="200" height="54" rx="9" fill="#33415c" stroke="#e0af68"/>
+    <text x="120" y="73" text-anchor="middle" font-weight="bold">jamjar host</text>
+    <text x="120" y="91" text-anchor="middle" fill="#a9b8d8">starts hub + dashboard</text>
+
+    <rect x="20" y="130" width="200" height="54" rx="9" fill="#33415c" stroke="#e0af68"/>
+    <text x="120" y="153" text-anchor="middle" font-weight="bold">dashboard → New invite</text>
+    <text x="120" y="171" text-anchor="middle" fill="#a9b8d8">"saxjoe", 24 h, one use</text>
+
+    <rect x="20" y="210" width="200" height="54" rx="9" fill="#33415c" stroke="#e0af68"/>
+    <text x="120" y="233" text-anchor="middle" font-weight="bold">send the join link</text>
+    <text x="120" y="251" text-anchor="middle" fill="#a9b8d8">chat / e-mail — it just works</text>
+  </g>
+  <g stroke="#e0af68" stroke-width="2" fill="none">
+    <path d="M120 104 L 120 130" marker-end="url(#a)"/>
+    <path d="M120 184 L 120 210" marker-end="url(#a)"/>
+  </g>
+
+  <!-- bridge arrow -->
+  <path d="M220 237 C 330 237, 330 150, 430 120" stroke="#7aa2f7" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+  <text x="252" y="215" font-size="12" fill="#7aa2f7">https://hub/join?invite=***</text>
+
+  <!-- bandmate steps -->
+  <g font-size="12" fill="#dbe4ff">
+    <rect x="440" y="50" width="220" height="54" rx="9" fill="#33415c" stroke="#9ece6a"/>
+    <text x="550" y="73" text-anchor="middle" font-weight="bold">open link → join page</text>
+    <text x="550" y="91" text-anchor="middle" fill="#a9b8d8">[ Open in REAPER ] button</text>
+
+    <rect x="440" y="130" width="220" height="54" rx="9" fill="#33415c" stroke="#9ece6a"/>
+    <text x="550" y="153" text-anchor="middle" font-weight="bold">jamjar:// handled by Jamjar.app</text>
+    <text x="550" y="171" text-anchor="middle" fill="#a9b8d8">writes ~/.jamjar/config.env (0600)</text>
+
+    <rect x="440" y="210" width="220" height="54" rx="9" fill="#33415c" stroke="#9ece6a"/>
+    <text x="550" y="233" text-anchor="middle" font-weight="bold">DAW launches, plugin joins</text>
+    <text x="550" y="251" text-anchor="middle" fill="#a9b8d8">env ▸ config.env ▸ defaults</text>
+  </g>
+  <g stroke="#9ece6a" stroke-width="2" fill="none">
+    <path d="M550 104 L 550 130" marker-end="url(#a)"/>
+    <path d="M550 184 L 550 210" marker-end="url(#a)"/>
+    <path d="M660 237 C 760 237, 760 120, 830 100" marker-end="url(#a)"/>
+  </g>
+
+  <!-- hub verify -->
+  <rect x="760" y="50" width="180" height="76" rx="9" fill="#33415c" stroke="#7aa2f7"/>
+  <text x="850" y="76" text-anchor="middle" font-size="12" font-weight="bold" fill="#dbe4ff">hub verifies invite</text>
+  <text x="850" y="94" text-anchor="middle" font-size="11" fill="#a9b8d8">name-locked · single-use</text>
+  <text x="850" y="110" text-anchor="middle" font-size="11" fill="#a9b8d8">expires · revocable</text>
+  <text x="850" y="148" text-anchor="middle" font-size="12" fill="#9ece6a" font-weight="bold">in the jam ✓</text>
+
+  <text x="20" y="300" font-size="12" fill="#a9b8d8">First time only: the bandmate runs the one-line join-handler install (the join page shows it).</text>
+  <text x="20" y="316" font-size="12" fill="#a9b8d8">GarageBand users click the same link, then start GarageBand — the plugin reads the config file at launch.</text>
+</svg>

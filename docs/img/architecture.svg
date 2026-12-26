@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" font-family="system-ui, sans-serif">
+<rect width="100%" height="100%" fill="#161d2e"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#7aa2f7"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#9ece6a"/>
+    </marker>
+  </defs>
+
+  <!-- players -->
+  <g font-size="14" fill="#dbe4ff">
+    <rect x="20" y="24" width="200" height="66" rx="10" fill="#33415c" stroke="#7aa2f7" stroke-width="1.5"/>
+    <text x="120" y="50" text-anchor="middle" font-weight="bold">REAPER (macOS)</text>
+    <text x="120" y="72" text-anchor="middle" fill="#a9b8d8">jamjar CLAP plugin</text>
+
+    <rect x="20" y="106" width="200" height="66" rx="10" fill="#33415c" stroke="#7aa2f7" stroke-width="1.5"/>
+    <text x="120" y="132" text-anchor="middle" font-weight="bold">GarageBand / Logic</text>
+    <text x="120" y="154" text-anchor="middle" fill="#a9b8d8">jamjar AU component</text>
+
+    <rect x="20" y="188" width="200" height="66" rx="10" fill="#33415c" stroke="#7aa2f7" stroke-width="1.5"/>
+    <text x="120" y="214" text-anchor="middle" font-weight="bold">Standalone client</text>
+    <text x="120" y="236" text-anchor="middle" fill="#a9b8d8">Windows / Linux / macOS</text>
+  </g>
+
+  <!-- shared core note -->
+  <rect x="20" y="272" width="200" height="52" rx="10" fill="none" stroke="#9ece6a" stroke-dasharray="5 4"/>
+  <text x="120" y="293" text-anchor="middle" font-size="13" fill="#9ece6a" font-weight="bold">one shared session core</text>
+  <text x="120" y="311" text-anchor="middle" font-size="12" fill="#a9b8d8">grid · bridge · codec · net</text>
+
+  <!-- wire -->
+  <g stroke="#7aa2f7" stroke-width="2" fill="none">
+    <path d="M220 57 C 300 90, 330 150, 400 176" marker-end="url(#a)"/>
+    <path d="M220 139 L 400 190" marker-end="url(#a)"/>
+    <path d="M220 221 C 300 210, 330 205, 400 202" marker-end="url(#a)"/>
+  </g>
+  <text x="255" y="120" font-size="13" fill="#7aa2f7" font-weight="bold">ws:// · wss://</text>
+  <text x="255" y="138" font-size="12" fill="#a9b8d8">Opus + JSON</text>
+
+  <!-- hub -->
+  <rect x="405" y="60" width="250" height="270" rx="12" fill="#33415c" stroke="#e0af68" stroke-width="2"/>
+  <text x="530" y="90" text-anchor="middle" font-size="16" font-weight="bold" fill="#dbe4ff">jamjar-hub</text>
+  <text x="530" y="110" text-anchor="middle" font-size="12" fill="#a9b8d8">the single timing authority</text>
+  <g font-size="13" fill="#dbe4ff">
+    <rect x="425" y="128" width="210" height="34" rx="7" fill="#26324a"/>
+    <text x="530" y="150" text-anchor="middle">room relay (live fan-out)</text>
+    <rect x="425" y="170" width="210" height="34" rx="7" fill="#26324a"/>
+    <text x="530" y="192" text-anchor="middle">grid clock (bpm · bpi · t0)</text>
+    <rect x="425" y="212" width="210" height="34" rx="7" fill="#26324a"/>
+    <text x="530" y="234" text-anchor="middle">recorder (stem writers)</text>
+    <rect x="425" y="254" width="210" height="34" rx="7" fill="#26324a"/>
+    <text x="530" y="276" text-anchor="middle">auth · invites · kick</text>
+  </g>
+  <rect x="425" y="296" width="210" height="26" rx="7" fill="none" stroke="#7aa2f7"/>
+  <text x="530" y="314" text-anchor="middle" font-size="12" fill="#7aa2f7">--http dashboard / join page</text>
+
+  <!-- session dir + bundle -->
+  <g stroke="#9ece6a" stroke-width="2" fill="none">
+    <path d="M655 229 L 730 229" marker-end="url(#g)"/>
+    <path d="M845 229 L 770 300" marker-end="url(#g)"/>
+  </g>
+  <rect x="735" y="196" width="205" height="66" rx="10" fill="#33415c" stroke="#9ece6a" stroke-width="1.5"/>
+  <text x="837" y="222" text-anchor="middle" font-size="14" font-weight="bold" fill="#dbe4ff">session dir</text>
+  <text x="837" y="244" text-anchor="middle" font-size="12" fill="#a9b8d8">&lt;player&gt;/interval_N.wav</text>
+  <rect x="700" y="290" width="240" height="66" rx="10" fill="#33415c" stroke="#9ece6a" stroke-width="1.5"/>
+  <text x="820" y="316" text-anchor="middle" font-size="14" font-weight="bold" fill="#dbe4ff">jamjar-pkg bundle</text>
+  <text x="820" y="338" text-anchor="middle" font-size="12" fill="#a9b8d8">stems + click + mixdown + .rpp</text>
+
+  <!-- browser -->
+  <rect x="405" y="366" width="250" height="56" rx="10" fill="none" stroke="#7aa2f7" stroke-dasharray="5 4"/>
+  <text x="530" y="389" text-anchor="middle" font-size="13" fill="#7aa2f7" font-weight="bold">bandmate's browser</text>
+  <text x="530" y="407" text-anchor="middle" font-size="12" fill="#a9b8d8">dashboard · invites · one-click join</text>
+  <path d="M530 330 L 530 366" stroke="#7aa2f7" stroke-width="2" fill="none" marker-end="url(#a)"/>
+
+  <text x="20" y="450" font-size="12" fill="#a9b8d8">Every host format wraps the same core · every player hears the same hub grid · every stem aligned by construction.</text>
+</svg>

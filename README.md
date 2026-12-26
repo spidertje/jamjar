@@ -7,11 +7,24 @@ loop jamming (NINJAM lineage): you play interval N while hearing
 everyone's interval N−1 over a shared click grid. Latency stops mattering —
 the bar is the buffer — and stems are aligned **by construction**.
 
-Status: P2 done — hub + standalone client + CLAP plugin for REAPER;
-P3 (bundles + session browser) underway. Internet play: see
-[docs/INTERNET.md](docs/INTERNET.md). MIT.
+Status: hub + standalone client + **REAPER (CLAP)** + **GarageBand/Logic
+(Audio Unit)** plugins done — zero-terminal joining via invite links, session
+browser with one-click bundle export, sample-rate-agnostic audio, full AU
+chain verified on real macOS hardware (`auval` + live audio). Internet play:
+see [docs/INTERNET.md](docs/INTERNET.md). MIT.
 
 ![hub terminal](docs/img/hub-terminal.png)
+
+![architecture](docs/img/architecture.svg)
+
+## Documentation
+
+| Doc | For |
+|---|---|
+| **[Player's & host's guide](docs/USER-GUIDE.md)** | musicians — join a jam, run a session, get the recording. No programming knowledge needed |
+| **[Technical documentation](docs/TECHNICAL.md)** | how and *why* everything works — grid, clock sync, wire protocol, sample-rate bridge, formats, verification gates — with schematics |
+| **[Internet guide](docs/INTERNET.md)** | playing beyond the LAN: TLS, router setup, VPS option |
+| [PLAN.md](PLAN.md) | phase history and backlog |
 
 ## Session browser & bundles
 
@@ -142,8 +155,12 @@ the session bpm (default 120); the click you hear is the authority for the
 recording grid either way, so stems from GarageBand still line up with
 everyone else's.
 
-CI builds a universal (`arm64` + `Intel`) `JamJar.component` on every push
-and validates it with Apple's own `auval`.
+The macOS CI job (cross-build universal `JamJar.component` → `plutil` →
+codesign → `auval`) is ready in `.github/workflows` — note GitHub only runs
+macOS jobs on paid plans or self-hosted runners. The exact chain was
+verified on real Mac hardware: Apple's `auval` reports **AU VALIDATION
+SUCCEEDED** (macOS 15.7), and a live gate against a real hub proved audio
+through the installed component.
 
 ## Standalone client (Linux/Windows/macOS, no DAW)
 
@@ -194,13 +211,18 @@ then `source tools/env-macos.sh` before cargo commands.
 ## Layout
 
 - `crates/engine` — grid clock, Opus codec, binary frame protocol,
-  stems, click (pure, unit-tested)
-- `crates/hub` — WebSocket relay + recorder
+  stems, click, sample-rate bridge (pure, unit-tested)
+- `crates/hub` — WebSocket relay + recorder + dashboard/invites
 - `crates/client` — standalone app (cpal)
-- `crates/plugin` — CLAP plugin (REAPER); writes `~/.jamjar/status.json`
+- `crates/plugin` — CLAP plugin (REAPER); the shared session core;
+  writes `~/.jamjar/status.json`
+- `crates/au` — AUv2 component (GarageBand/Logic) over the same core
 - `crates/sim` — headless 3-player integration demo
 - `tools/macos/jamjar` — install / hub / gate / reaper / status / doctor
+- `tools/macos/bundle-au.sh`, `install-au.sh` — AU packaging & install
 - `tools/verify_session.py` — session bundle checker (frames + content)
+- `docs/` — user guide, technical doc, internet guide, screenshots,
+  schematics
 - `PLAN.md` — full phase plan
 
 ## Plugin status file
@@ -220,9 +242,10 @@ The CLAP plugin keeps `~/.jamjar/status.json` (override:
 - The session key is compared in constant time; supply it via `--token`
   or `JAMJAR_TOKEN`. Without one, the hub starts with the built-in demo
   key and prints a warning — never run that beyond a trusted LAN.
-- Wire traffic is plain `ws://` (audio is Opus, control is JSON). For
-  anything crossing untrusted networks, terminate TLS in front of the
-  hub (Caddy/nginx → `wss://` at the clients).
+- Wire traffic is Opus audio + JSON control over WebSocket. The hub speaks
+  `wss://`/HTTPS natively (rustls) with `--cert/--key`; plain `ws://` is
+  fine on a trusted LAN, anything crossing untrusted networks should use
+  the TLS mode (see [docs/INTERNET.md](docs/INTERNET.md)).
 - Player names are validated server-side (1–32 chars, `A-Za-z0-9_-`) —
   they map to stem directories, so separators and traversal are rejected;
   duplicate names are rejected too. Max 16 players per hub.
