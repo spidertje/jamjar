@@ -196,6 +196,11 @@ pub async fn route(
     };
     match path {
         "/" | "/index.html" => (200, "text/html; charset=utf-8", PAGE.as_bytes().to_vec()),
+        "/qr.js" => (
+            200,
+            "text/javascript; charset=utf-8",
+            include_str!("../assets/qrcode.js").as_bytes().to_vec(),
+        ),
         "/api/state" => (200, "application/json", state_json(hub, ws_hint).await),
         "/join" => join_page(query),
         p if p.starts_with("/bundle/") => bundle(hub, &p["/bundle/".len()..]).await,
@@ -517,6 +522,16 @@ async fn admin(hub: &Hub, path: &str, body: &str, ws_hint: &str) -> (u16, &'stat
                         code,
                         name
                     );
+                    if hub.tg.is_some() {
+                        let abs = crate::invite_link(&hub.public_url, ws_hint, &code, name);
+                        crate::tg_send(
+                            hub,
+                            format!(
+                                "\u{1F3B8} {name}, tap to join the jam (one-use link, \
+                                 good for {hours:.0} h):\n{abs}"
+                            ),
+                        );
+                    }
                     json(serde_json::json!({"code": code, "name": name, "link": link}))
                 }
                 None => (
@@ -619,6 +634,7 @@ const PAGE: &str = r##"<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>jamjar</title>
+<script src="/qr.js"></script>
 <style>
  :root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--dim:#8b949e;--acc:#f778ba;--ok:#3fb950}
  :root{color-scheme:dark}
@@ -718,9 +734,17 @@ async function mkinvite(){
  const out=document.getElementById('invout');
  if(r.error){out.innerHTML='<span style="color:#f85149">'+esc(r.error)+'</span>';return}
  const link=location.origin+r.link;
+ const txt='jamjar invite for '+r.name+' (one-use): '+link;
  out.innerHTML=`one-use invite for <b>${esc(r.name)}</b> (${h}h) &mdash; send this link:<br>
   <code style="user-select:all;font-size:12px;word-break:break-all">${esc(link)}</code>
-  <a class="btn sec" style="margin-top:6px" href="#" onclick="navigator.clipboard.writeText(this.dataset.l);this.textContent='copied';return false" data-l="${esc(link)}">copy</a>`;
+  <a class="btn sec" style="margin-top:6px" href="#" onclick="navigator.clipboard.writeText(this.dataset.l);this.textContent='copied';return false" data-l="${esc(link)}">copy</a>
+  <a class="btn sec" style="margin-top:6px" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(txt)}">WhatsApp</a>
+  <button class="btn sec" id="ishr" style="display:none;margin-top:6px">Share…</button><br>
+  <span id="qrbox" style="background:#fff;display:inline-block;padding:6px;border-radius:6px;margin-top:6px"><span style="color:#666;font-size:12px">scan on a phone</span></span>`;
+ try{const q=qrcode(0,'M');q.addData(link);q.make();
+  document.getElementById('qrbox').innerHTML=q.createSvgTag({cellSize:3,margin:1});}catch(e){}
+ const sh=document.getElementById('ishr');
+ if(navigator.share){sh.style.display='';sh.onclick=()=>navigator.share({text:txt}).catch(()=>{});}
  document.getElementById('iname').value=''
 }
 document.getElementById('hkey').value=getKey();
@@ -755,6 +779,62 @@ mod ui_tests {
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invite_pushes_telegram_message() {
+        use std::io::{Read, Write};
+        // dummy Telegram API: capture the one POST it receives
+        let lst = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = lst.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = lst.accept() {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                let mut acc = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&buf[..n]);
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+                let _ = tx.send(String::from_utf8_lossy(&acc).to_string());
+            }
+        });
+        use crate::{build_hub_tg, Tg};
+        let dir = std::env::temp_dir()
+            .join(format!("jjtg-{}", std::process::id()))
+            .to_string_lossy()
+            .to_string();
+        let hub = build_hub_tg(
+            &dir,
+            "secret",
+            120.0,
+            4,
+            Some(Tg {
+                token: "tok".into(),
+                chat: "4242".into(),
+                api: format!("http://127.0.0.1:{port}"),
+            }),
+            "https://jam.example".into(),
+        )
+        .unwrap();
+        let (status, _) = post(
+            &hub,
+            "/api/invite",
+            r#"{"key":"secret","name":"sax","hours":2}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let req = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("telegram POST arrived");
+        assert!(req.starts_with("POST /bottok/sendMessage"), "{req}");
+        assert!(req.contains("4242"), "chat id in body");
+        assert!(req.contains("https://jam.example/join?"), "absolute link");
+        assert!(req.contains("sax"), "player name");
     }
 
     #[tokio::test]

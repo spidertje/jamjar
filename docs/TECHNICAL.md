@@ -227,6 +227,14 @@ The bandmate's side of the same flow — the join page behind every invite:
 
 * One room per hub process (`bpm/bpi/t0` fixed at start — changing tempo
   mid-jam is a new session, by design: stems from one grid only).
+* **Invite notifier (optional):** `--tg-token`/`--tg-chat` (env
+  `JAMJAR_TG_TOKEN`/`JAMJAR_TG_CHAT`; `--tg-api` + `JAMJAR_TG_API` for
+  tests) POST each new invite — plus a session-open hello — to a Telegram
+  chat with `ureq` on a throwaway thread: a slow or dead API can never
+  stall the invite response (fire-and-forget; the link is always still on
+  the dashboard). Pushed links point at `--public-url` (or the bind
+  address, LAN-only). In the UI: copy / WhatsApp / QR (`/qr.js`, vendored
+  MIT qrcode-generator) / native share sheet.
 * Fan-out is a `tokio::sync::broadcast` channel; a slow consumer gets
   `Lagged` logged and skips intervals rather than backpressuring the room.
 * Recording happens **off** the async executor: a dedicated std thread

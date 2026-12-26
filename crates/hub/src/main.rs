@@ -123,6 +123,21 @@ struct Hub {
     room: Mutex<Room>,
     stems_tx: std::sync::mpsc::Sender<StemJob>,
     dir: String,
+    /// optional Telegram notifier: every invite gets pushed to the band
+    /// chat so nobody has to copy-paste links.
+    tg: Option<Tg>,
+    /// absolute base URL the bandmates reach this dashboard at, e.g.
+    /// https://jam.example.org — used in pushed messages. Falls back to
+    /// the local bind address (LAN only).
+    public_url: String,
+}
+
+#[derive(Clone)]
+struct Tg {
+    token: String,
+    chat: String,
+    /// API base; overridable for tests. https://api.telegram.org
+    api: String,
 }
 
 /// Length-constant-time string equality: never leaks the session key
@@ -265,6 +280,17 @@ async fn serve_ws(
 }
 
 fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<Hub>> {
+    build_hub_tg(dir, token, bpm, bpi, None, String::new())
+}
+
+fn build_hub_tg(
+    dir: &str,
+    token: &str,
+    bpm: f64,
+    bpi: u32,
+    tg: Option<Tg>,
+    public_url: String,
+) -> std::io::Result<Arc<Hub>> {
     std::fs::create_dir_all(dir)?;
     // grid starts at the next whole second after hub start
     let start = now_millis() + 1000;
@@ -287,6 +313,8 @@ fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<
         }),
         stems_tx: spawn_stem_writer(dir)?,
         dir: dir.to_string(),
+        tg,
+        public_url,
     }))
 }
 
@@ -515,6 +543,46 @@ fn gen_code() -> String {
         .collect()
 }
 
+/// Percent-encode everything outside RFC 3986 unreserved, for query params.
+fn pct(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Fire-and-forget Telegram push (blocking client on a small thread:
+/// a slow or dead API must never stall the hub or the invite response).
+fn tg_send(hub: &Hub, text: String) {
+    let Some(tg) = &hub.tg else { return };
+    let (api, token, chat) = (tg.api.clone(), tg.token.clone(), tg.chat.clone());
+    std::thread::spawn(move || {
+        let url = format!("{api}/bot{token}/sendMessage");
+        let body = serde_json::json!({ "chat_id": chat, "text": text });
+        match ureq::post(&url).send_json(body) {
+            Ok(_) => println!("telegram: pushed to band chat"),
+            Err(e) => eprintln!("telegram push failed: {e}"),
+        }
+    });
+}
+
+/// Absolute join link for a freshly minted invite, as pushed to Telegram.
+pub fn invite_link(public: &str, ws_hint: &str, code: &str, name: &str) -> String {
+    format!(
+        "{}/join?u={}&t={}&n={}",
+        public.trim_end_matches('/'),
+        pct(ws_hint),
+        code,
+        pct(name)
+    )
+}
+
 fn die(msg: String) -> ! {
     eprintln!("jamjar-hub: {msg}");
     std::process::exit(2);
@@ -529,6 +597,18 @@ fn main() -> std::io::Result<()> {
     let mut bpm = 120.0f64;
     let mut bpi = 4u32;
     let mut cert: Option<String> = None;
+    // Telegram notifier: token + chat required, api base overridable for tests
+    let mut tg_token: Option<String> = std::env::var("JAMJAR_TG_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let mut tg_chat: Option<String> = std::env::var("JAMJAR_TG_CHAT")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let mut tg_api =
+        std::env::var("JAMJAR_TG_API").unwrap_or_else(|_| "https://api.telegram.org".into());
+    let mut public_url: Option<String> = std::env::var("JAMJAR_PUBLIC_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut key: Option<String> = None;
     let mut http_addr: Option<String> = None;
     while let Some(a) = args.next() {
@@ -582,6 +662,29 @@ fn main() -> std::io::Result<()> {
                         .unwrap_or_else(|| die("--http needs a value".into())),
                 )
             }
+            "--tg-token" => {
+                tg_token = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--tg-token needs a value".into())),
+                )
+            }
+            "--tg-chat" => {
+                tg_chat = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--tg-chat needs a value".into())),
+                )
+            }
+            "--tg-api" => {
+                tg_api = args
+                    .next()
+                    .unwrap_or_else(|| die("--tg-api needs a value".into()));
+            }
+            "--public-url" => {
+                public_url = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--public-url needs a value".into())),
+                )
+            }
             other => eprintln!("jamjar-hub: unknown arg: {other}"),
         }
     }
@@ -596,6 +699,31 @@ fn main() -> std::io::Result<()> {
             "WARNING: using the built-in demo session key — set --token or JAMJAR_TOKEN \
              for anything beyond a trusted-LAN demo"
         );
+    }
+    let tg = match (tg_token, tg_chat) {
+        (Some(t), Some(c)) => Some(Tg {
+            token: t,
+            chat: c,
+            api: tg_api.trim_end_matches('/').to_string(),
+        }),
+        (None, None) => None,
+        _ => die("--tg-token and --tg-chat must be given together".into()),
+    };
+    let public = match (&public_url, &http_addr) {
+        (Some(u), _) => u.trim_end_matches('/').to_string(),
+        (None, Some(h)) => {
+            if tg.is_some() {
+                eprintln!(
+                    "note: no --public-url, Telegram links use http://{h} \
+       (bandmates off this LAN need the reachable URL)"
+                );
+            }
+            format!("http://{h}")
+        }
+        (None, None) => String::new(),
+    };
+    if tg.is_some() && http_addr.is_none() {
+        die("--tg-* needs --http (join links live on the dashboard)".into());
     }
     let tls = match (&cert, &key) {
         (Some(c), Some(k)) => Some(make_acceptor(c, k)?),
@@ -618,7 +746,7 @@ fn main() -> std::io::Result<()> {
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| addr.clone());
-        let hub = build_hub(&dir, &token, bpm, bpi)?;
+        let hub = build_hub_tg(&dir, &token, bpm, bpi, tg.clone(), public.clone())?;
         if let Some(h) = &http_addr {
             let hl = tokio::net::TcpListener::bind(h).await?;
             let hub2 = hub.clone();
@@ -632,6 +760,16 @@ fn main() -> std::io::Result<()> {
                 "jamjar session browser on {}{h}",
                 if tls.is_some() { "https://" } else { "http://" }
             );
+            if let Some(t) = &tg {
+                println!("telegram invite push: on (chat {})", t.chat);
+                tg_send(
+                    &hub,
+                    format!(
+                        "\u{1F3B6} jamjar session is open ({bpm} bpm, {bpi} beats per \
+                         interval).\nDashboard: {public}"
+                    ),
+                );
+            }
         }
         serve_ws(listener, hub, tls).await
     })

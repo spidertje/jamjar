@@ -41,7 +41,11 @@ stored only in your browser) and the dashboard gains host powers: create a
 expires on its own, revocable), **kick** anyone from the live room, revoke
 invites. Each invite comes with a **join link** — the bandmate opens it and
 gets copy-ready commands for REAPER (macOS) or the standalone client, with
-their name filled in:
+their name filled in. Getting the link out is its own menu: **copy**, a
+**WhatsApp** share button, a **QR code** to scan across the room, a native
+**Share…** sheet on phones — or, when the host runs the hub with a Telegram
+bot token and chat id, the hub **posts the invite to the band chat itself**
+the moment you mint it:
 
 ![join page](docs/img/hub-join.png)
 
@@ -68,6 +72,11 @@ there, tempo set, every track aligned at zero. One zip, no manual work.
 jamjar-hub --addr 127.0.0.1:9443 --dir ./sessions/live --http 127.0.0.1:9444
 # browse http://127.0.0.1:9444 — or package by hand:
 jamjar-pkg ./sessions/live --out ./bundles
+
+# optional: invites (and a session-open hello) auto-post to your band's
+# Telegram chat — create a bot with @BotFather, add it to the group:
+jamjar-hub --addr 127.0.0.1:9443 --dir ./sessions/live --http 127.0.0.1:9444 \
+           --tg-token <bot-token> --tg-chat <chat-id> --public-url <your-reachable-url>
 ```
 
 ## REAPER on macOS (the easy lane)

@@ -114,8 +114,13 @@ In the dashboard:
 
 1. Enter your **host key** top-right (once; only your browser remembers it).
 2. Click **New invite**, type the player's name, get their **join link**.
-3. Send it over chat. Each link works for **that name only, once**, and
-   expires on its own. Lost link? Revoke it, mint a new one.
+3. Get it to them however the band talks: press **WhatsApp** (a chat opens
+   with the message already written), **scan the QR code** with a phone
+   across the room, or **Share…** on your phone. If the host set up
+   **Telegram push** on the hub, you don't even send it — the link lands in
+   the band's Telegram chat the second you mint the invite.
+4. Each link works for **that name only, once**, and expires on its own.
+   Lost link? Revoke it, mint a new one.
 
 No one types a password, a port, or an IP. Ever.
 
