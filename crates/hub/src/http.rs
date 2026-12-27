@@ -441,6 +441,7 @@ fn esc_html(v: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 /// Join landing page: what a bandmate sees when they click an invite link.
@@ -822,7 +823,7 @@ async function mkinvite(){
  if(navigator.share){sh.style.display='';sh.onclick=()=>navigator.share({text:txt}).catch(()=>{});}
  document.getElementById('iname').value=''
 }
-function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function esc(s){return String(s).replace(/[&<>\"\']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;','\'':'&#39;'}[c]))}
 const k0=getKey();
 if(k0){fetch('/api/unlock',{method:'POST',headers:{'content-type':'application/json'},
  body:JSON.stringify({key:k0})}).then(r=>{if(r.ok)setHost(true);else localStorage.removeItem('jjkey')}).catch(()=>{});}
@@ -834,6 +835,16 @@ refresh();setInterval(refresh,2000);
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn escapers_cover_js_string_quotes() {
+        // Names ride inside onclick JS strings; both escapers must map
+        // ' too, else a hostile player name executes in the host console
+        // and reads the localStorage key.
+        assert!(PAGE.contains("&#39;"), "esc table lost &#39;");
+        assert!(esc_html("a'b").contains("&#39;"));
+        assert!(esc_html("a\"b").contains("&quot;"));
+    }
     use crate::{build_hub, create_invite};
     use jamjar_engine::{stems::StemWriter, Grid};
 
