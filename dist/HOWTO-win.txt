@@ -1,0 +1,10 @@
+jamjar -- internet jam sessions (Windows x86_64)
+
+1. Unzip this file (you get a folder 'jamjar-windows').
+2. First run: Windows SmartScreen may warn -- click 'More info' then 'Keep'.
+3. Open PowerShell in the folder and run the command from your join link, e.g.:
+   .\jamjar-client.exe --url ws://HUB-IP:PORT/ --token <invite-token> --name yourname
+4. Headphones on. Pick audio devices when asked (--devices lists them).
+
+Built with mingw-w64; no runtime installs needed. If Windows Defender quarantines
+the file, allow it (unsigned open-source build -- no malware, no installer).

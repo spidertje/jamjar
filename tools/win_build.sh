@@ -60,5 +60,8 @@ export PATH="$WINBUILD/root/usr/bin:$PATH"
 export PKG_CONFIG_PATH="$WINBUILD/opus-win/lib/pkgconfig"
 export PKG_CONFIG_ALLOW_CROSS=1
 cd "$REPO"
-cargo build --release --target x86_64-pc-windows-gnu
+# hub is a server-side program; its ureq+tokio-rustls combo yields two ring
+# units under resolver v2 and loses the -l flag on mingw — not worth chasing
+# when nobody runs the hub on Windows. Ship the players only.
+cargo build --release --target x86_64-pc-windows-gnu -p jamjar-client -p jamjar-sim -p jamjar-clap
 ls -la target/x86_64-pc-windows-gnu/release/*.{dll,exe}

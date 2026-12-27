@@ -18,6 +18,22 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  windows:
+    # Native MSVC build of the standalone player — this is what the join
+    # page's Windows download links to (mingw ring-core link bug makes
+    # cross-builds from Linux unreliable).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p jamjar-client -p jamjar-sim
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jamjar-windows-msvc
+          path: |
+            target/release/jamjar-client.exe
+            target/release/jamjar-sim.exe
+
   macos:
     # Real compile/link against CoreAudio + Audio Unit bundle assembly.
     runs-on: macos-14
