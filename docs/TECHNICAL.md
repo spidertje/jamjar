@@ -217,7 +217,7 @@ your browser's localStorage, never in URLs).
 
 The invite machinery as the host sees it:
 
-![dashboard invites](img/hub-invites.png)
+![host console: unlock state, invite with QR and share buttons](img/hub-console-host.png)
 
 The bandmate's side of the same flow — the join page behind every invite:
 
@@ -259,7 +259,7 @@ home hub, is [INTERNET.md](INTERNET.md).
 The dashboard a session lives in — live room, per-session lengths, mixdown
 preview, bundle button:
 
-![session browser](img/hub-ui.png)
+![host console](img/hub-console-host.png)
 
 `jamjar-pkg <session dir>` turns a finished jam into: per-player stems
 (grid-slot placement, gaps preserved as exact silence), a click reference

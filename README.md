@@ -33,7 +33,7 @@ runs with `--cert/--key`): the live room with connected players, every
 recorded session with length/size/player chips, an inline **mixdown
 preview** you can play right there, and a **bundle .zip** button.
 
-![jamjar session browser](docs/img/hub-ui.png)
+![jamjar host console](docs/img/hub-console-locked.png)
 
 **Invites, kick, join links.** Enter your host key once (top right — it is
 stored only in your browser) and the dashboard gains host powers: create a
@@ -47,7 +47,7 @@ their name filled in. Getting the link out is its own menu: **copy**, a
 bot token and chat id, the hub **posts the invite to the band chat itself**
 the moment you mint it:
 
-![join page](docs/img/hub-join.png)
+![invite dialog: QR, WhatsApp, share](docs/img/hub-console-host.png)
 
 Only the invite holder's name can join on that code, and only once; visitors
 without the host key can browse but change nothing.

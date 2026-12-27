@@ -507,6 +507,9 @@ async fn admin(hub: &Hub, path: &str, body: &str, ws_hint: &str) -> (u16, &'stat
     }
     let json = |v: serde_json::Value| (200, "application/json", v.to_string().into_bytes());
     match path {
+        // key gate passed above; this endpoint exists so the dashboard can
+        // show a real unlocked state instead of guessing
+        "/api/unlock" => json(serde_json::json!({"ok": true})),
         "/api/invite" => {
             let name = j.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let hours = j
@@ -592,27 +595,45 @@ const JOINPAGE: &str = r##"<!doctype html>
  a.big:hover{filter:brightness(1.1)}
 </style></head><body><main>
  <h1><span>jam</span>jar &mdash; you're in</h1>
- <div class="sub">Session hub <b>{{ADDR}}</b>{{NAME}} · this invite works once.</div>
- <a id="openbtn" class="big" href="#">Open in REAPER →</a>
- <div class="hint" style="margin:-8px 0 18px;text-align:center">needs the free jamjar app once:
-  <code>curl -fsSL https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh</code></div>
- <div class="card">
-  <div class="name">A · REAPER on macOS <span style="color:var(--mu);font-weight:400">(the easy way)</span></div>
-  <div class="hint">Needs the <code>jamjar</code> controller installed once (see the README). Then:</div>
-  <pre id="cmdA"></pre>
-  <button onclick="copy('cmdA',this)">copy</button> <button class="sec" onclick="toggle('nA')">first time on this Mac?</button>
-  <div id="nA" style="display:none;margin-top:10px"><div class="hint">One-time setup:</div>
-   <pre>curl -fsSL https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-macos.sh | sh</pre></div>
- </div>
- <div class="card">
-  <div class="name">B · Standalone client <span style="color:var(--mu);font-weight:400">(any OS, built from source)</span></div>
-  <pre id="cmdB"></pre>
-  <button onclick="copy('cmdB',this)">copy</button>
-  <div class="hint" style="margin-top:8px">Headphones on, keep phones out of mic range, start playing before the 4-bar click ends.</div>
- </div>
-<div class="card"><div class="name">your player name</div>
+<div class="sub">jamjar keeps everyone's recording perfectly aligned &mdash; you just play.
+ Nothing is sent anywhere until you press play.<br>
+ <span style="font-size:12px">hub <b>{{ADDR}}</b>{{NAME}} &middot; this invite works once &mdash;
+ but it is only spent when you actually connect, so a mis-click costs nothing.</span></div>
+<div class="row" style="gap:8px;margin:14px 0" id="signpost">
+ <a class="btn" href="#cMac" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Mac with REAPER</a>
+ <a class="btn" href="#cWin" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Windows / Linux</a>
+ <a class="btn" href="#cPhone" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Phone / tablet</a>
+</div>
+<a id="openbtn" class="big" href="#">Open in REAPER &rarr;</a>
+<div class="hint" style="margin:-8px 0 18px">needs REAPER and the free jamjar app installed once
+ &mdash; first time on this Mac? open the <b>Mac card</b> below and copy one line into Terminal.</div>
+<div class="card" id="cMac">
+ <div class="name" style="color:var(--ac)">Mac with REAPER</div>
+ <div class="hint">Easiest: the big button above. Or type it in a terminal yourself:</div>
+ <pre id="cmdA"></pre>
+ <button onclick="copy('cmdA',this)">copy</button> <button class="sec" onclick="toggle('nA')">first time on this Mac?</button>
+ <div id="nA" style="display:none;margin-top:10px">
+  <div class="hint">Run this <b>once</b> in Terminal &mdash; it installs the free jamjar app, which teaches
+  your Mac to open these invite links (and REAPER):</div>
+  <pre id="cmdSetup">curl -fsSL https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh</pre>
+  <button onclick="copy('cmdSetup',this)">copy setup line</button></div>
+</div>
+<div class="card" id="cWin">
+ <div class="name" style="color:var(--ac)">Windows or Linux computer</div>
+ <div class="hint">Uses the standalone jamjar client. Needs a terminal once &mdash; about two minutes;
+  your host can walk you through it over a call.</div>
+ <pre id="cmdB"></pre>
+ <button onclick="copy('cmdB',this)">copy</button>
+</div>
+<div class="card" id="cPhone">
+ <div class="name" style="color:var(--ac)">Phone or tablet</div>
+ <div class="hint">You can't play from a phone yet &mdash; open this invite later on the computer
+  you'll play on. Nothing is used up by looking around.</div>
+</div>
+<div class="hint" style="margin:2px 0 14px">Headphones on, keep phones out of mic range, start playing before the 4-bar click ends. Nobody counts in; the click is the conductor.</div>
+<div class="card"><div class="name">playing as</div>
  <input id="pname" placeholder="{{NAME_OR}}" oninput="render()">
- <div class="hint" style="margin-top:6px">letters, digits, dash, underscore — the commands above update live.</div></div>
+ <div class="hint" style="margin-top:6px">your host chose this name &mdash; it labels your track in the recording. letters, digits, dash, underscore; the commands update as you type.</div></div>
 <script>
 const ADDR="{{ADDR}}", CODE="{{CODE}}", NAME="{{NAME_RAW}}";
 function wsurl(){return (location.protocol==='https:'?'wss':'ws')+'://'+ADDR}
@@ -624,6 +645,14 @@ function render(){
  document.getElementById('cmdB').textContent=
   'jamjar-client --url '+wsurl()+' --token '+CODE+' --name '+n;
 }
+function signpost(){
+ const p=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent)?
+   (/iPhone|iPad/.test(navigator.userAgent)?'cPhone':'cMac'):'cWin';
+ const el=document.getElementById(p);
+ if(el){el.style.borderColor='var(--ac)';
+  if(p!=='cMac')document.getElementById('openbtn').style.display='none';}
+}
+signpost();
 function copy(id,b){navigator.clipboard.writeText(document.getElementById(id).textContent).then(()=>{b.textContent='copied ✓';setTimeout(()=>b.textContent='copy',1200)})}
 function toggle(id){const e=document.getElementById(id);e.style.display=e.style.display==='none'?'':'none'}
 render();
@@ -636,7 +665,7 @@ const PAGE: &str = r##"<!doctype html>
 <title>jamjar</title>
 <script src="/qr.js"></script>
 <style>
- :root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--dim:#8b949e;--acc:#f778ba;--ok:#3fb950}
+ :root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--dim:#8b949e;--acc:#f778ba;--ok:#3fb950;--warn:#d29922}
  :root{color-scheme:dark}
  *{box-sizing:border-box}
  body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,sans-serif}
@@ -648,57 +677,102 @@ const PAGE: &str = r##"<!doctype html>
  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px;margin-top:8px}
  .card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px}
  .card.live{border-color:var(--ok)}
- .name{font-weight:600;display:flex;align-items:center;gap:8px;margin-bottom:2px;word-break:break-all}
+ .name{font-weight:600;display:flex;align-items:center;gap:8px;margin-bottom:2px;word-break:break-all;flex-wrap:wrap}
  .badge{font:600 10px/1 system-ui;padding:3px 7px;border-radius:99px;background:#1f6f2f;color:#c8ffc8;text-transform:uppercase;letter-spacing:.6px}
  .meta{color:var(--dim);font-size:12.5px;margin-bottom:10px}
  .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
- .chip{background:#21262d;border:1px solid var(--bd);border-radius:99px;padding:2px 10px;font-size:12px}
- .row{display:flex;gap:8px;align-items:center}
+ .chip{background:#21262d;border:1px solid var(--bd);border-radius:99px;padding:2px 10px;font-size:12px;display:inline-flex;align-items:center;gap:6px}
+ .chip button{background:none;border:0;color:var(--dim);cursor:pointer;font-size:12px;padding:0 2px}
+ .chip button:hover{color:#f85149}
+ .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
  a.btn,a.btn:visited{display:inline-block;text-decoration:none;background:#238636;color:#fff;border-radius:6px;
    padding:6px 12px;font-size:13px;font-weight:600}
  a.btn.sec{background:#21262d;border:1px solid var(--bd);color:var(--tx);font-weight:400}
  audio{width:100%;margin-top:10px;height:32px}
  .empty{color:var(--dim);padding:40px 4px;text-align:center;border:1px dashed var(--bd);border-radius:10px;margin-top:16px}
- .playerslive{display:flex;gap:6px}
  .inp{background:#0d1117;border:1px solid var(--bd);color:var(--tx);border-radius:6px;padding:6px 10px;font-size:13px}
  button.btn2{background:#238636;color:#fff;border:0;border-radius:6px;padding:7px 14px;font-size:13px;font-weight:600;cursor:pointer}
  .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block;animation:p 1.6s infinite}
  @keyframes p{50%{opacity:.25}}
+ .ohcard{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px 16px;margin:6px 0 16px}
+ .steps{display:flex;gap:18px;flex-wrap:wrap;padding:10px 0 0}
+ .step{flex:1 1 210px;color:var(--dim);font-size:13px}
+ .step b{display:block;color:var(--tx)}
+ #hostbadge{color:var(--ok);font-weight:700;font-size:13px}
+ body:not(.host) .needs-host{display:none!important}
+ #reconnect{display:none;border-color:var(--warn);color:var(--warn)}
+ .hint2{color:var(--dim);font-size:12px;margin-top:6px}
 </style></head><body>
-<header><h1><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--acc);vertical-align:-3px"><path d="M4 14v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/></svg> <span>jam</span>jar</h1><div class="sub" id="gridinfo">&hellip;</div>
+<header><h1><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--acc);vertical-align:-3px"><path d="M4 14v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="6" rx="1.5"/><rect x="17" y="14" width="4" height="6" rx="1.5"/></svg> <span>jam</span>jar</h1>
+ <div class="sub">jam in sync &mdash; over the internet</div>
+ <div class="sub" id="gridinfo">&hellip;</div>
  <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
-  <input id="hkey" class="inp" type="password" placeholder="host key" style="width:130px">
-  <button class="btn2" onclick="saveKey()">save</button></span></header>
+  <span id="hostbadge" hidden>&#128275; host &middot; unlocked</span>
+  <span id="keybox" style="display:flex;gap:6px">
+   <input id="hkey" class="inp" type="password" placeholder="host password" style="width:140px"
+     onkeydown="if(event.key==='Enter')saveKey()">
+   <button class="btn2" onclick="saveKey()">unlock</button></span></span></header>
 <main>
+  <div id="reconnect" class="ohcard">reconnecting to the hub&hellip;</div>
+  <div id="oh" class="ohcard">
+   <div style="display:flex;justify-content:space-between;gap:8px">
+    <b>This is the host console &mdash; your jam's control room.</b>
+    <span style="cursor:pointer;color:var(--dim)" onclick="hideOh()" title="hide">&times;</span></div>
+   <div class="steps">
+    <div class="step"><b>1 &middot; invite</b>add a player, get a one-use link. No accounts, nothing to install for you.</div>
+    <div class="step"><b>2 &middot; they tap</b>the link tells each bandmate exactly what to do on their device.</div>
+    <div class="step"><b>3 &middot; press play</b>everyone hears everyone; every take is recorded aligned.</div></div>
+   <div class="hint2">Bandmate checking a link? There is nothing to do on this page &mdash; use the link your host sent you.</div>
+  </div>
   <div id="live"></div>
-  <div class="card" id="invitebox" style="margin-bottom:18px">
+  <div class="card needs-host" id="invitebox" style="margin-bottom:18px">
    <div class="name" style="font-size:14px">invite a player</div>
-   <div class="row" style="margin-top:8px;flex-wrap:wrap">
+   <div class="row" style="margin-top:8px">
     <input id="iname" class="inp" placeholder="name (e.g. guitar-bob)" style="width:220px">
-    <input id="ihours" class="inp" type="number" value="24" min="1" max="168" style="width:70px" title="hours valid">
-    <button class="btn2" onclick="mkinvite()">create invite</button></div>
+    <label style="display:flex;gap:4px;align-items:center;color:var(--dim);font-size:13px">expires in
+     <input id="ihours" class="inp" type="number" value="24" min="1" max="168" style="width:64px">h</label>
+    <button class="btn2" onclick="mkinvite()">create invite link</button></div>
    <div id="invout" style="margin-top:10px;font-size:13px"></div>
   </div>
   <div class="grid" id="sessions"></div>
-  <div class="empty" id="empty" hidden>No recorded sessions yet &mdash; join the live room and play.</div>
+  <div class="empty" id="empty">no recordings yet &mdash; invite the band, press play, and tonight's jam lands here.</div>
 </main>
 <script>
 const fmtDur=s=>s>=60?`${Math.floor(s/60)}m ${Math.round(s%60)}s`:`${Math.round(s)}s`;
 const fmtSize=b=>b>1048576?`${(b/1048576).toFixed(1)} MB`:`${Math.round(b/1024)} KB`;
+let host=false;
+function updOh(){document.getElementById('oh').style.display=
+  (!host&&localStorage.getItem('jjhint')!=='0')?'':'none'}
+function hideOh(){localStorage.setItem('jjhint','0');updOh()}
+function setHost(on){host=on;document.body.classList.toggle('host',on);
+ document.getElementById('hostbadge').hidden=!on;
+ document.getElementById('keybox').style.display=on?'none':'';updOh()}
+async function saveKey(){const v=document.getElementById('hkey').value.trim();
+ try{const r=await fetch('/api/unlock',{method:'POST',
+   headers:{'content-type':'application/json'},body:JSON.stringify({key:v})});
+  if(r.ok){localStorage.setItem('jjkey',v);setHost(true);refresh()}
+  else{document.getElementById('hkey').style.borderColor='#f85149';alert('that password was not accepted')}}
+ catch(e){alert('hub unreachable')}}
 async function refresh(){
- let st;try{st=await (await fetch('/api/state')).json()}catch(e){return}
+ let st;
+ try{const r=await fetch('/api/state');if(!r.ok)throw 0;st=await r.json()}
+ catch(e){document.getElementById('reconnect').style.display='';return}
+ document.getElementById('reconnect').style.display='none';
+ try{render(st)}catch(e){/* keep the last good view */}
+}
+function render(st){
  const fpi=st.grid?60/st.grid.bpm*st.grid.bpi:2;
  document.getElementById('gridinfo').textContent=
-   st.grid?`${st.grid.bpm} BPM \u00b7 ${st.grid.bpi} beats/interval`:'disconnected';
+   st.grid?`${st.grid.bpm} BPM \u00b7 a new loop every ${st.grid.bpi} beats (${Math.round(fpi*10)/10}s)`:'disconnected';
  const live=document.getElementById('live');
  if(st.live){
   const p=st.live.players||[];
   live.innerHTML=`<div class="card live" style="margin-bottom:16px">
-   <div class="name">${esc(st.live.name)} <span class="badge">live</span>
-    <span class="playerslive" style="margin-left:auto">${p.map(()=>'<span class="dot"></span>').join('')}</span></div>
-   <div class="meta">${p.length} player${p.length===1?'':'s'} right now \u00b7 intervals recorded: ${st.live.intervals}</div>
-   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}">download bundle (.zip)</a></div>
-   ${p.length?`<div class="row" style="margin-top:4px">${p.map(x=>`<a class="btn sec" onclick="kickPlayer('${esc(x)}')">kick ${esc(x)}</a>`).join('')}</div>`:''}
+   <div class="name">this jam is live <span class="badge">live</span></div>
+   <div class="meta">${p.length} player${p.length===1?'':'s'} in the room right now \u00b7 ${st.live.intervals} loops recorded</div>
+   ${p.length?`<div class="chips">${p.map(x=>`<span class="chip"><span class="dot"></span>${esc(x)}<button class="needs-host" title="remove from session" onclick="kickPlayer('${esc(x)}')">remove</button></span>`).join('')}</div>`:''}
+   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}">download recording (.zip)</a></div>
+   <div class="hint2">all tracks + the click, aligned &mdash; drop them into any DAW. folder: ${esc(st.live.name)}</div>
   </div>`;
  } else live.innerHTML='';
  const box=document.getElementById('sessions');
@@ -709,20 +783,21 @@ async function refresh(){
   const dur=s.intervals*fpi;
   const el=document.createElement('div');el.className='card';
   el.innerHTML=`<div class="name">${esc(s.name)}</div>
-   <div class="meta">${s.intervals} intervals \u00b7 ${fmtDur(dur)} \u00b7 ${fmtSize(s.bytes)}${s.bpm?' \u00b7 '+s.bpm+' bpm':''}</div>
+   <div class="meta">${s.intervals} loops \u00b7 ${fmtDur(dur)} \u00b7 ${fmtSize(s.bytes)}${s.bpm?' \u00b7 '+s.bpm+' bpm':''}</div>
    <div class="chips">${(s.players||[]).map(p=>`<span class="chip">${esc(p)}</span>`).join('')}</div>
-   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(s.name)}">bundle .zip</a>
-   <a class="btn sec" href="/preview/${encodeURIComponent(s.name)}" target="_blank">mixdown</a></div>
+   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(s.name)}">download recording</a>
+   <a class="btn sec" href="/preview/${encodeURIComponent(s.name)}" target="_blank">preview \u25b6</a></div>
    <audio controls preload="none" src="/preview/${encodeURIComponent(s.name)}"></audio>`;
   box.appendChild(el);
  }
 }
 const getKey=()=>localStorage.getItem('jjkey')||'';
-function saveKey(){localStorage.setItem('jjkey',document.getElementById('hkey').value.trim());refresh()}
 async function api(p,obj){
  const send=k=>fetch(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key:k,...obj})});
  let r=await send(getKey());
- if(r.status===401){const k=prompt('Host key for this session:');if(!k)return{error:'no key'};localStorage.setItem('jjkey',k);r=await send(k)}
+ if(r.status===401){setHost(false);const k=prompt('host password for this session:');
+   if(!k)return{error:'no key'};localStorage.setItem('jjkey',k);r=await send(k);
+   if(r.status!==401)setHost(true)}
  return await r.json().catch(()=>({error:'request failed'}))
 }
 async function kickPlayer(nm){const r=await api('/api/kick',{name:nm});if(r.error)alert(r.error);refresh()}
@@ -747,8 +822,11 @@ async function mkinvite(){
  if(navigator.share){sh.style.display='';sh.onclick=()=>navigator.share({text:txt}).catch(()=>{});}
  document.getElementById('iname').value=''
 }
-document.getElementById('hkey').value=getKey();
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+const k0=getKey();
+if(k0){fetch('/api/unlock',{method:'POST',headers:{'content-type':'application/json'},
+ body:JSON.stringify({key:k0})}).then(r=>{if(r.ok)setHost(true);else localStorage.removeItem('jjkey')}).catch(()=>{});}
+updOh();
 refresh();setInterval(refresh,2000);
 </script></body></html>
 "##;
@@ -907,6 +985,12 @@ mod ui_tests {
         // host key gate
         let (st, _) = post(&hub, "/api/invite", r#"{"key":"wrong","name":"dave"}"#).await;
         assert_eq!(st, 401);
+        // unlock endpoint mirrors the gate: wrong 401, right 200
+        let (st, _) = post(&hub, "/api/unlock", r#"{"key":"wrong"}"#).await;
+        assert_eq!(st, 401);
+        let (st, body) = post(&hub, "/api/unlock", r#"{"key":"apitok"}"#).await;
+        assert_eq!(st, 200);
+        assert!(body.contains("true"));
         // create an invite for dave
         let (st, body) = post(&hub, "/api/invite", r#"{"key":"apitok","name":"dave"}"#).await;
         assert_eq!(st, 200, "{body}");
