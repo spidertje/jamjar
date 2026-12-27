@@ -84,8 +84,12 @@ pub fn load_or_create(dir: &Path, names: &[String]) -> io::Result<SelfTls> {
     std::fs::write(&cert_p, &cert_pem)?;
     std::fs::write(&key_p, leaf_key.serialize_pem())?;
     std::fs::write(&ca_p, ca.pem())?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&key_p, std::fs::Permissions::from_mode(0o600))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_p, std::fs::Permissions::from_mode(0o600))?;
+    }
+    // windows: NTFS inherits private-per-user by default; nothing portable to do.
 
     Ok(SelfTls {
         fingerprint: fp(&cert_pem)?,
