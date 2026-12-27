@@ -30,6 +30,7 @@ use tokio_tungstenite::{accept_async, WebSocketStream};
 
 mod guard;
 mod http;
+mod tls;
 
 type Sink<S> = futures_util::stream::SplitSink<WebSocketStream<S>, Message>;
 type StemJob = (String, Grid, u64, Vec<f32>);
@@ -82,15 +83,23 @@ impl tokio::io::AsyncWrite for Front {
 /// TLS acceptor from PEM files (Let's Encrypt fullchain.pem + privkey.pem,
 /// or a private CA for a LAN domain).
 fn make_acceptor(cert_pem: &str, key_pem: &str) -> io::Result<tokio_rustls::TlsAcceptor> {
-    let mut c = io::BufReader::new(std::fs::File::open(cert_pem)?);
+    acceptor_from_pem(
+        &std::fs::read_to_string(cert_pem)?,
+        &std::fs::read_to_string(key_pem)?,
+    )
+}
+
+/// Same, from PEM text (the self-signed generator keeps certs in memory).
+fn acceptor_from_pem(cert_pem: &str, key_pem: &str) -> io::Result<tokio_rustls::TlsAcceptor> {
+    let mut c = io::BufReader::new(cert_pem.as_bytes());
     let certs: Result<Vec<_>, _> = rustls_pemfile::certs(&mut c).collect();
-    let certs = certs.map_err(|e| io::Error::other(format!("{cert_pem}: {e}")))?;
+    let certs = certs.map_err(|e| io::Error::other(format!("certs: {e}")))?;
     if certs.is_empty() {
-        return Err(io::Error::other(format!("{cert_pem}: no certificates")));
+        return Err(io::Error::other("no certificates in pem"));
     }
-    let mut k = io::BufReader::new(std::fs::File::open(key_pem)?);
+    let mut k = io::BufReader::new(key_pem.as_bytes());
     let key = rustls_pemfile::private_key(&mut k)?
-        .ok_or_else(|| io::Error::other(format!("{key_pem}: no private key")))?;
+        .ok_or_else(|| io::Error::other("no private key in pem"))?;
     // ring provider: aws-lc (the PQ-capable default) needs cmake; ring is
     // the portable choice here and TLS 1.2/1.3 is fully sufficient for us.
     #[allow(deprecated)]
@@ -656,6 +665,26 @@ pub(crate) fn resolve_hint(
     )
 }
 
+/// Host part of an address/URL for certificate SANs (best effort).
+pub(crate) fn san_host(s: &str) -> Option<String> {
+    let s = s.split_once("://").map_or(s, |(_, r)| r);
+    let s = s.split('/').next().unwrap_or("");
+    if let Some(rest) = s.strip_prefix('[') {
+        return rest
+            .split(']')
+            .next()
+            .filter(|h| !h.is_empty())
+            .map(str::to_string);
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            Some(host.to_string())
+        }
+        _ if !s.is_empty() => Some(s.to_string()),
+        _ => None,
+    }
+}
+
 pub fn invite_link(public: &str, ws_hint: &str, code: &str, name: &str) -> String {
     format!(
         "{}/join?u={}&t={}&n={}",
@@ -695,6 +724,13 @@ fn main() -> std::io::Result<()> {
     let mut ws_url: Option<String> = std::env::var("JAMJAR_WS_URL")
         .ok()
         .filter(|s| !s.is_empty());
+    let mut self_signed = matches!(
+        std::env::var("JAMJAR_SELF_SIGNED")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    );
     let mut key: Option<String> = None;
     let mut http_addr: Option<String> = None;
     while let Some(a) = args.next() {
@@ -777,6 +813,7 @@ fn main() -> std::io::Result<()> {
                         .unwrap_or_else(|| die("--ws-url needs a value".into())),
                 )
             }
+            "--self-signed" => self_signed = true,
             other => eprintln!("jamjar-hub: unknown arg: {other}"),
         }
     }
@@ -819,6 +856,35 @@ fn main() -> std::io::Result<()> {
     }
     let tls = match (&cert, &key) {
         (Some(c), Some(k)) => Some(make_acceptor(c, k)?),
+        (None, None) if self_signed => {
+            // SAN names: whatever we announce + concrete bind host; the
+            // wildcard bind itself is meaningless in a certificate.
+            let mut names: Vec<String> = Vec::new();
+            for src in [
+                ws_url.as_deref(),
+                public_url.as_deref(),
+                Some(addr.as_str()),
+            ] {
+                if let Some(h) = src.and_then(san_host) {
+                    if h != "0.0.0.0" && h != "::" && !names.contains(&h) {
+                        names.push(h);
+                    }
+                }
+            }
+            let st = tls::load_or_create(std::path::Path::new(&dir), &names)?;
+            let acc = acceptor_from_pem(&st.cert_pem, &st.key_pem)?;
+            eprintln!(
+                "{} self-signed tls (private ca, 390-day leaf) for {} — https + wss",
+                if st.created { "generated" } else { "reusing" },
+                names.join(", ")
+            );
+            eprintln!("  the browser warns once; pin sha256:{}", st.fingerprint);
+            eprintln!(
+                "  players can verify instead of warning: hand out {dir}/tls/ca.pem, \
+                 then start clients with JAMJAR_CA=<path to ca.pem>"
+            );
+            Some(acc)
+        }
         (None, None) => None,
         _ => die("--cert and --key must be given together".into()),
     };
@@ -872,6 +938,18 @@ fn main() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn san_host_extracts_hosts() {
+        assert_eq!(san_host("127.0.0.1:9443").as_deref(), Some("127.0.0.1"));
+        assert_eq!(san_host("[::1]:9443").as_deref(), Some("::1"));
+        assert_eq!(
+            san_host("https://jam.example/x").as_deref(),
+            Some("jam.example")
+        );
+        assert_eq!(san_host("jam.example").as_deref(), Some("jam.example"));
+        assert_eq!(san_host(""), None);
+    }
 
     #[test]
     fn hint_prefers_explicit_announce() {

@@ -14,6 +14,10 @@ services:
       # JAMJAR_TG_CHAT: <chat-id>
       # JAMJAR_PUBLIC_URL: https://jam.yourdomain.example
       # JAMJAR_WS_URL: jam.yourdomain.example  # only if a reverse proxy terminates wss elsewhere
+      # https + wss with an auto self-signed cert: generated once into the
+      # data volume at tls/ca.pem; browser warns once (pin shown at boot);
+      # bandmates verify fully with JAMJAR_CA=<path>/ca.pem on their client:
+      # JAMJAR_SELF_SIGNED: "1"
     volumes:
       - jamjar-data:/data # recorded sessions (named volume = rights just work;
       # for a bind mount, chown the host dir to uid 10001)

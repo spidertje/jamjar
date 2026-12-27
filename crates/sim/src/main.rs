@@ -41,7 +41,39 @@ fn unix_secs() -> f64 {
 
 async fn player(name: String, freq: f32, intervals: u64) {
     let url = std::env::var("JJ_URL").unwrap_or_else(|_| "ws://127.0.0.1:9443".into());
-    let (ws, _) = connect_async(&url).await.expect("connect");
+    let ca = std::env::var("JAMJAR_CA")
+        .or_else(|_| std::env::var("JJ_CA"))
+        .ok()
+        .filter(|s| !s.is_empty());
+    let (ws, _) = match &ca {
+        Some(path) => {
+            let pem = std::fs::read(path).expect("read ca");
+            let mut roots = rustls::RootCertStore::empty();
+            for c in rustls_pemfile::certs(&mut pem.as_slice()) {
+                roots.add(c.expect("parse ca")).expect("add ca");
+            }
+            let cfg = std::sync::Arc::new(
+                // ring, not aws-lc: portable build (no cmake); TLS 1.2/1.3 is plenty
+                #[allow(deprecated)]
+                rustls::ClientConfig::builder_with_provider(
+                    rustls::crypto::ring::default_provider().into(),
+                )
+                .with_safe_default_protocol_versions()
+                .expect("tls version")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+            );
+            tokio_tungstenite::connect_async_tls_with_config(
+                &url,
+                None,
+                false,
+                Some(tokio_tungstenite::Connector::Rustls(cfg)),
+            )
+            .await
+            .expect("connect (ca)")
+        }
+        None => connect_async(&url).await.expect("connect"),
+    };
     let (mut sink, mut src) = ws.split();
     let token = std::env::var("JJ_TOKEN").unwrap_or_else(|_| "letmein".into());
     let join = Msg::Join {

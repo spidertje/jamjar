@@ -584,7 +584,58 @@ fn net_loop(session: Arc<Session>) {
 
 fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Result<(), String> {
     let cfg = &session.cfg;
-    let (mut ws, _) = connect(&cfg.url).map_err(|e| e.to_string())?;
+    // wss:// against a jamjar hub with the built-in self-signed cert: hand
+    // the band one ca.pem and start REAPER with JAMJAR_CA=/path/ca.pem — the
+    // chain verifies properly (private CA), this is not a bypass.
+    let ca = std::env::var("JAMJAR_CA")
+        .or_else(|_| std::env::var("JJ_CA"))
+        .ok()
+        .filter(|s| !s.is_empty());
+    let (mut ws, _) = match (&ca, cfg.url.starts_with("wss://")) {
+        (Some(path), true) => {
+            use tungstenite::client::IntoClientRequest;
+            let pem = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let mut roots = rustls::RootCertStore::empty();
+            let mut n = 0;
+            for c in rustls_pemfile::certs(&mut pem.as_slice()) {
+                roots
+                    .add(c.map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+                n += 1;
+            }
+            if n == 0 {
+                return Err(format!("{path}: no certificates"));
+            }
+            let tls = std::sync::Arc::new(
+                // ring, not aws-lc: portable build (no cmake); TLS 1.2/1.3 is plenty
+                #[allow(deprecated)]
+                rustls::ClientConfig::builder_with_provider(
+                    rustls::crypto::ring::default_provider().into(),
+                )
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+            );
+            let req = cfg
+                .url
+                .as_str()
+                .into_client_request()
+                .map_err(|e| e.to_string())?;
+            let host = req.uri().host().ok_or("wss url without host")?.to_string();
+            let port = req.uri().port_u16().unwrap_or(443);
+            let tcp = std::net::TcpStream::connect((host.as_str(), port))
+                .map_err(|e| format!("{host}:{port}: {e}"))?;
+            tungstenite::client_tls_with_config(
+                req,
+                tcp,
+                None,
+                Some(tungstenite::Connector::Rustls(tls)),
+            )
+            .map_err(|e| e.to_string())?
+        }
+        _ => connect(&cfg.url).map_err(|e| e.to_string())?,
+    };
     if let MaybeTlsStream::Plain(s) = ws.get_ref() {
         s.set_read_timeout(Some(Duration::from_millis(60)))
             .map_err(|e| e.to_string())?;

@@ -42,6 +42,37 @@ struct Args {
     input: Option<String>,
     output: Option<String>,
     devices: bool,
+    /// PEM file whose CA chain alone is trusted (jamjar self-signed hubs)
+    ca: Option<String>,
+}
+
+/// A rustls client config trusting ONLY the CA file given by --ca/JAMJAR_CA
+/// (jamjar's self-signed hub: private ca + leaf, verified chain, pinned
+/// roots — not a verification bypass).
+fn ca_config(path: &str) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    let pem = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut roots = rustls::RootCertStore::empty();
+    let mut n = 0;
+    for c in rustls_pemfile::certs(&mut pem.as_slice()) {
+        roots
+            .add(c.map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    if n == 0 {
+        return Err(format!("{path}: no certificates"));
+    }
+    Ok(std::sync::Arc::new(
+        // ring, not aws-lc: portable build (no cmake); TLS 1.2/1.3 is plenty
+        #[allow(deprecated)]
+        rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    ))
 }
 
 fn parse_args() -> Args {
@@ -52,6 +83,10 @@ fn parse_args() -> Args {
         input: None,
         output: None,
         devices: false,
+        ca: std::env::var("JAMJAR_CA")
+            .or_else(|_| std::env::var("JJ_CA"))
+            .ok()
+            .filter(|s| !s.is_empty()),
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -62,10 +97,12 @@ fn parse_args() -> Args {
             "--in" => a.input = it.next(),
             "--out" => a.output = it.next(),
             "--devices" => a.devices = true,
+            "--ca" => a.ca = Some(it.next().expect("--ca")),
             "--help" | "-h" => {
                 println!(
                     r#"usage: jamjar-client [--name NAME] [--url ws://HOST:PORT]
                        [--in "dev name|#N"] [--out "dev name|#N"] [--devices]
+                       [--ca CA.pem]
 
   --devices   list numbered audio devices and exit
   --in/--out  device number from --devices, or a name substring
@@ -418,7 +455,20 @@ fn main() -> Result<(), String> {
     let (bpm, bpi, t0_millis, sync, mut sink, mut src) = rt.block_on(async {
         use tokio_tungstenite::connect_async;
         use tokio_tungstenite::tungstenite::Message;
-        let (ws, _) = connect_async(&args.url).await.map_err(|e| e.to_string())?;
+        let (ws, _) = match &args.ca {
+            Some(ca) => {
+                let cfg = ca_config(ca)?;
+                tokio_tungstenite::connect_async_tls_with_config(
+                    &args.url,
+                    None,
+                    false,
+                    Some(tokio_tungstenite::Connector::Rustls(cfg)),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            }
+            None => connect_async(&args.url).await.map_err(|e| e.to_string())?,
+        };
         let (mut sink, mut src) = ws.split();
         let join = Msg::Join {
             room: "session".into(),

@@ -100,6 +100,16 @@ links advertise `yourdomain:9443` instead; if a reverse proxy terminates wss
 somewhere else, be explicit with `--ws-url host[:port]` / `JAMJAR_WS_URL`.
 The startup log always prints what is being announced.
 
+**No domain yet? `JAMJAR_SELF_SIGNED=1`** (or `--self-signed`) makes the hub
+generate a private CA + 390-day leaf cert on first boot into the data
+volume (`tls/`) and serve **https + wss** with it. The browser shows the
+expected one-time warning — the log prints the `sha256` fingerprint to pin
+against. Players who'd rather verify than warn copy `tls/ca.pem` off the
+server once and start their client with `JAMJAR_CA=/path/to/ca.pem` (also
+`--ca`); the REAPER/AU plugin reads the same env var. A real certificate
+(`--cert/--key`, free via Let's Encrypt) remains the zero-warning option —
+self-signed is the fast path, not the final one.
+
 The container serves **audio on 9443** (wss with certs) and the **session
 browser on 9444** — forward/firewall both. The runtime user is uid
 **10001**: named volumes just work; for a bind mount, `chown 10001 <dir>`
