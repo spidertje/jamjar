@@ -601,6 +601,61 @@ fn tg_send(hub: &Hub, text: String) {
 }
 
 /// Absolute join link for a freshly minted invite, as pushed to Telegram.
+/// What invite links and join commands advertise as the room address —
+/// the place bandmates actually reach, which on a VPS is NOT the bind
+/// address. Priority: explicit `--ws-url` (used verbatim, scheme optional);
+/// a concrete bind address; the host from `--public-url` keeping the WS
+/// port (the documented docker recipe); otherwise wildcard + a warning.
+pub(crate) fn resolve_hint(
+    ws_url: Option<&str>,
+    local: std::net::SocketAddr,
+    public: Option<&str>,
+) -> (String, Option<String>) {
+    if let Some(u) = ws_url {
+        let h = u
+            .split_once("://")
+            .map_or(u, |(_, rest)| rest)
+            .trim_end_matches('/');
+        return (h.to_string(), None);
+    }
+    if !local.ip().is_unspecified() {
+        return (local.to_string(), None);
+    }
+    if let Some(p) = public {
+        let hostport = p
+            .split_once("://")
+            .map_or(p, |(_, rest)| rest)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if !hostport.is_empty() {
+            let shown = if hostport.contains(':') {
+                hostport.to_string()
+            } else {
+                format!(
+                    "{}:{}",
+                    hostport.split(':').next().unwrap_or(hostport),
+                    local.port()
+                )
+            };
+            return (
+                shown.clone(),
+                Some(format!(
+                    "note: rooms announce {shown} (from --public-url); if a reverse proxy \
+                     terminates wss on a different port, pass --ws-url <host:port>"
+                )),
+            );
+        }
+    }
+    (
+        local.to_string(),
+        Some(format!(
+            "WARNING: bound to {local} (all interfaces) with no --ws-url/--public-url — \
+             invite links will advertise {local} and fail for everyone else"
+        )),
+    )
+}
+
 pub fn invite_link(public: &str, ws_hint: &str, code: &str, name: &str) -> String {
     format!(
         "{}/join?u={}&t={}&n={}",
@@ -635,6 +690,9 @@ fn main() -> std::io::Result<()> {
     let mut tg_api =
         std::env::var("JAMJAR_TG_API").unwrap_or_else(|_| "https://api.telegram.org".into());
     let mut public_url: Option<String> = std::env::var("JAMJAR_PUBLIC_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let mut ws_url: Option<String> = std::env::var("JAMJAR_WS_URL")
         .ok()
         .filter(|s| !s.is_empty());
     let mut key: Option<String> = None;
@@ -713,6 +771,12 @@ fn main() -> std::io::Result<()> {
                         .unwrap_or_else(|| die("--public-url needs a value".into())),
                 )
             }
+            "--ws-url" => {
+                ws_url = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--ws-url needs a value".into())),
+                )
+            }
             other => eprintln!("jamjar-hub: unknown arg: {other}"),
         }
     }
@@ -770,10 +834,13 @@ fn main() -> std::io::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        let ws_hint = listener
+        let local = listener
             .local_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| addr.clone());
+            .unwrap_or_else(|_| addr.parse().unwrap_or(([127, 0, 0, 1], 9443).into()));
+        let (ws_hint, hint_note) = resolve_hint(ws_url.as_deref(), local, public_url.as_deref());
+        if let Some(n) = hint_note {
+            eprintln!("{n}");
+        }
         let hub = build_hub_tg(&dir, &token, bpm, bpi, tg.clone(), public.clone())?;
         if let Some(h) = &http_addr {
             let hl = tokio::net::TcpListener::bind(h).await?;
@@ -805,6 +872,37 @@ fn main() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn hint_prefers_explicit_announce() {
+        let local = "0.0.0.0:9443".parse().unwrap();
+        assert_eq!(
+            resolve_hint(Some("wss://jam.example:443/"), local, None).0,
+            "jam.example:443"
+        );
+        assert_eq!(
+            resolve_hint(Some("jam.example"), local, None).0,
+            "jam.example"
+        );
+    }
+
+    #[test]
+    fn hint_falls_back_for_wildcard_bind() {
+        let local = "0.0.0.0:9443".parse().unwrap();
+        let (h, note) = resolve_hint(None, local, Some("https://jam.example/join"));
+        assert_eq!(h, "jam.example:9443");
+        assert!(note.unwrap().contains("reverse"));
+        let (h2, note2) = resolve_hint(None, local, None);
+        assert_eq!(h2, "0.0.0.0:9443");
+        assert!(note2.unwrap().contains("WARNING"));
+    }
+
+    #[test]
+    fn concrete_bind_needs_no_announce() {
+        let (h, note) = resolve_hint(None, "192.168.55.179:9443".parse().unwrap(), None);
+        assert_eq!(h, "192.168.55.179:9443");
+        assert!(note.is_none(), "LAN binds must stay silent");
+    }
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpStream as TokioTcp;

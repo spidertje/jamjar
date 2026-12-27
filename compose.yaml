@@ -13,6 +13,7 @@ services:
       # JAMJAR_TG_TOKEN: <bot-token>
       # JAMJAR_TG_CHAT: <chat-id>
       # JAMJAR_PUBLIC_URL: https://jam.yourdomain.example
+      # JAMJAR_WS_URL: jam.yourdomain.example  # only if a reverse proxy terminates wss elsewhere
     volumes:
       - jamjar-data:/data # recorded sessions (named volume = rights just work;
       # for a bind mount, chown the host dir to uid 10001)

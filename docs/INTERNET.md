@@ -93,6 +93,13 @@ docker run -d --name jamjar-hub --restart unless-stopped \
     --public-url https://jam.yourdomain.example
 ```
 
+**Address announcing.** Invite links carry the address players should reach
+(`u=` in the link). It defaults to the bind address — which on a VPS is
+`0.0.0.0` and therefore useless. Give the hub a `--public-url` (as above) and
+links advertise `yourdomain:9443` instead; if a reverse proxy terminates wss
+somewhere else, be explicit with `--ws-url host[:port]` / `JAMJAR_WS_URL`.
+The startup log always prints what is being announced.
+
 The container serves **audio on 9443** (wss with certs) and the **session
 browser on 9444** — forward/firewall both. The runtime user is uid
 **10001**: named volumes just work; for a bind mount, `chown 10001 <dir>`
