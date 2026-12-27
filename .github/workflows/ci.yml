@@ -26,7 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # bundled libopus ships cmake_minimum_required(<3.5); CMake 4 on the
+      # runner needs the policy floor to build it via the cmake crate.
+      # (no ${{ }} interpolation anywhere in this workflow by policy)
       - run: cargo build --release -p jamjar-client -p jamjar-sim
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
       - uses: actions/upload-artifact@v4
         with:
           name: jamjar-windows-msvc

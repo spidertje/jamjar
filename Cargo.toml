@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
 members = ["crates/engine", "crates/hub", "crates/sim", "crates/client", "crates/plugin",
-    "crates/wasm", "crates/clapcheck", "crates/au"]
+    "crates/wasm", "crates/clapcheck", "crates/au", "crates/vst3core"]

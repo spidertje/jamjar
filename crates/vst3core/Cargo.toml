@@ -1,0 +1,12 @@
+[package]
+name = "jamjar-vst3core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "C ABI between the C++ VST3 shell and the clap-free jamjar session core"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jamjar-clap = { path = "../plugin" }

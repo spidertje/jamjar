@@ -805,6 +805,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "jamjar-vst3core"
+version = "0.1.0"
+dependencies = [
+ "jamjar-clap",
+]
+
+[[package]]
 name = "jamjar-wasm"
 version = "0.1.0"
 dependencies = [

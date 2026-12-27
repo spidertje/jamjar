@@ -309,6 +309,9 @@ pub struct Session {
     inner: Mutex<Inner>,
     // net-thread lifecycle: set when the plugin instance goes away
     shutdown: AtomicBool,
+    /// Set by net_loop when it has left its loop; module-unloading wrappers
+    /// (VST3 shells) poll this before dlclose can happen.
+    stopped: AtomicBool,
     // CLAP parameter values as f64 bit patterns (audio<->main thread safe)
     click_level: AtomicU64,
     others_level: AtomicU64,
@@ -317,7 +320,7 @@ pub struct Session {
 }
 
 impl Session {
-    fn level(&self, pid: u32) -> Option<f64> {
+    pub fn level(&self, pid: u32) -> Option<f64> {
         let bits = match pid {
             PID_CLICK_LEVEL => self.click_level.load(Ordering::Relaxed),
             PID_OTHERS_LEVEL => self.others_level.load(Ordering::Relaxed),
@@ -332,9 +335,31 @@ impl Session {
         self.host_sr_bits.store(sr.to_bits(), Ordering::Relaxed);
     }
 
+    /// Transport snapshot API for non-CLAP wrappers (VST3 shell); mirrors
+    /// what the CLAP glue feeds through apply_transport_fields. flags_bits
+    /// uses the CLAP bit layout for the shared diagnostics: 1 tempo,
+    /// 2 beats-timeline, 4 time-timeline, 8 song-pos, 16 playing.
+    pub fn set_transport(&self, t: &HostTransport, flags_bits: u32) {
+        let mut st = self.inner.lock().unwrap();
+        apply_transport_fields(&mut st, t, flags_bits);
+    }
+
+    /// Debug aid for wrappers without stderr (VST3 shells in closed DAWs):
+    /// the last heartbeat JSON exactly as written to ~/.jamjar/status.json.
+    pub fn status_json(&self) -> String {
+        state_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default()
+    }
+
     /// Ask the net thread to stop (wrapper instance dropped).
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    /// True once the network thread has left its loop.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 
     pub fn set_level(&self, pid: u32, v: f64) {
@@ -500,6 +525,7 @@ impl Session {
             others_level: AtomicU64::new(1.0f64.to_bits()),
             host_sr_bits: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             cfg,
             inner: Mutex::new(Inner {
                 ready: false,
@@ -553,6 +579,7 @@ fn net_loop(session: Arc<Session>) {
     let mut backoff = 1u64;
     loop {
         if session.shutdown.load(Ordering::Relaxed) {
+            session.stopped.store(true, Ordering::SeqCst);
             write_state(
                 &state,
                 serde_json::json!({"state": "stopped", "name": session.cfg.name,
@@ -576,7 +603,14 @@ fn net_loop(session: Arc<Session>) {
                 st.ready = false;
                 st.anchored = false;
             }
-            std::thread::sleep(Duration::from_secs(backoff));
+            // interruptible backoff: unload-polling wrappers must not have to
+            // wait out the full sleep.
+            for _ in 0..(backoff * 10) {
+                if session.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
             backoff = (backoff * 2).min(15);
         }
     }
