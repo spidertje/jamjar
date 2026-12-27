@@ -27,19 +27,29 @@ pub async fn serve_http(
     ws_hint: String,
 ) -> io::Result<()> {
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
         let hub = hub.clone();
         let tls = tls.clone();
         let hint = ws_hint.clone();
+        let ip = peer.ip().to_string();
+        // cap concurrency per IP (64 is generous for NAT houses and
+        // reverse proxies; blocked IPs still get a proper 429 below)
+        let Some(cg) = hub.guard.conn_open(&ip) else {
+            continue;
+        };
         tokio::spawn(async move {
-            match tls {
+            let front = match tls {
                 Some(a) => {
-                    if let Ok(s) = a.accept(stream).await {
-                        handle(HttpFront::Tls(Box::new(s)), hub, hint).await
+                    match tokio::time::timeout(std::time::Duration::from_secs(10), a.accept(stream))
+                        .await
+                    {
+                        Ok(Ok(s)) => HttpFront::Tls(Box::new(s)),
+                        _ => return,
                     }
                 }
-                None => handle(HttpFront::Plain(stream), hub, hint).await,
-            }
+                None => HttpFront::Plain(stream),
+            };
+            handle(front, hub, hint, ip, cg).await;
         });
     }
 }
@@ -85,18 +95,28 @@ impl AsyncWrite for HttpFront {
     }
 }
 
-async fn handle<S>(mut stream: S, hub: Arc<Hub>, ws_hint: String)
-where
+async fn handle<S>(
+    mut stream: S,
+    hub: Arc<Hub>,
+    ws_hint: String,
+    ip: String,
+    _cg: crate::guard::ConnGuard,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     // read the request head only; a GET line + headers fits easily in 4 KiB
     let mut buf = vec![0u8; 4096];
     let mut filled = 0;
     let head = loop {
-        let n = match stream.read(&mut buf[filled..]).await {
-            Ok(0) => return,
-            Ok(n) => n,
-            Err(_) => return,
+        let n = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read(&mut buf[filled..]),
+        )
+        .await
+        {
+            Ok(Ok(0)) | Err(_) => return,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => return,
         };
         filled += n;
         if let Some(p) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
@@ -135,10 +155,15 @@ where
         let mut body = buf[hdr_end..filled].to_vec();
         while body.len() < clen {
             let mut tmp = [0u8; 1024];
-            let n = match stream.read(&mut tmp).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
+            let n = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                stream.read(&mut tmp),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) => break,
             };
             body.extend_from_slice(&tmp[..n]);
         }
@@ -146,7 +171,7 @@ where
     } else {
         String::new()
     };
-    let (status, ctype, body) = route(&hub, &method, &path, &req_body, &ws_hint).await;
+    let (status, ctype, body) = route(&hub, &method, &path, &req_body, &ws_hint, &ip).await;
     respond(&mut stream, status, ctype, &body).await;
 }
 
@@ -183,9 +208,10 @@ pub async fn route(
     path: &str,
     body: &str,
     ws_hint: &str,
+    ip: &str,
 ) -> (u16, &'static str, Vec<u8>) {
     if method == "POST" {
-        return admin(hub, path, body, ws_hint).await;
+        return admin(hub, path, body, ws_hint, ip).await;
     }
     if method != "GET" {
         return (405, "text/plain", b"GET/POST only".to_vec());
@@ -487,7 +513,20 @@ fn join_page(query: &str) -> (u16, &'static str, Vec<u8>) {
 
 /// Admin POST endpoints. All gated on the host key (= session key):
 /// visitors may browse, only the host may invite, revoke or kick.
-async fn admin(hub: &Hub, path: &str, body: &str, ws_hint: &str) -> (u16, &'static str, Vec<u8>) {
+async fn admin(
+    hub: &Hub,
+    path: &str,
+    body: &str,
+    ws_hint: &str,
+    ip: &str,
+) -> (u16, &'static str, Vec<u8>) {
+    if let Some(secs) = hub.guard.blocked(ip) {
+        return (
+            429,
+            "application/json",
+            format!("{{\"error\":\"too many failed attempts; retry in {secs}s\"}}").into_bytes(),
+        );
+    }
     let j: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => {
@@ -500,12 +539,14 @@ async fn admin(hub: &Hub, path: &str, body: &str, ws_hint: &str) -> (u16, &'stat
     };
     let key = j.get("key").and_then(|k| k.as_str()).unwrap_or("");
     if !crate::ct_eq(key, &hub.room.lock().await.token) {
+        hub.guard.fail(ip);
         return (
             401,
             "application/json",
             b"{\"error\":\"host key required\"}".to_vec(),
         );
     }
+    hub.guard.ok(ip);
     let json = |v: serde_json::Value| (200, "application/json", v.to_string().into_bytes());
     match path {
         // key gate passed above; this endpoint exists so the dashboard can
@@ -939,11 +980,11 @@ mod ui_tests {
         mk_session(&rec);
         let hub = build_hub(cur.to_str().unwrap(), "tok", 120.0, 4).unwrap();
 
-        let (st, _, body) = route(&hub, "GET", "/", "", "127.0.0.1:0").await;
+        let (st, _, body) = route(&hub, "GET", "/", "", "127.0.0.1:0", "testip").await;
         assert_eq!(st, 200);
         assert!(String::from_utf8_lossy(&body).contains("<title>jamjar"));
 
-        let (st, _, body) = route(&hub, "GET", "/api/state", "", "127.0.0.1:0").await;
+        let (st, _, body) = route(&hub, "GET", "/api/state", "", "127.0.0.1:0", "testip").await;
         let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(st, 200);
         assert_eq!(j["live"]["name"], "uicurr");
@@ -963,23 +1004,52 @@ mod ui_tests {
             "/preview/%2e%2e",
             "/bundle/a%00b",
         ] {
-            let (st, _, _) = route(&hub, "GET", bad, "", "127.0.0.1:0").await;
+            let (st, _, _) = route(&hub, "GET", bad, "", "127.0.0.1:0", "testip").await;
             assert!(st == 400 || st == 404, "{bad} -> {st}");
         }
 
         // on-demand packaging produces a real zip + preview
-        let (st, _, body) = route(&hub, "GET", "/bundle/uicurr", "", "127.0.0.1:0").await;
+        let (st, _, body) = route(&hub, "GET", "/bundle/uicurr", "", "127.0.0.1:0", "testip").await;
         assert_eq!(st, 200);
         assert_eq!(&body[..2], b"PK", "zip magic");
-        let (st, ct, _) = route(&hub, "GET", "/preview/uicurr", "", "127.0.0.1:0").await;
+        let (st, ct, _) = route(&hub, "GET", "/preview/uicurr", "", "127.0.0.1:0", "testip").await;
         assert_eq!((st, ct), (200, "audio/wav"));
 
         std::fs::remove_dir_all(&root).ok();
     }
 
     async fn post(hub: &Hub, path: &str, body: &str) -> (u16, String) {
-        let (st, _, b) = route(hub, "POST", path, body, "127.0.0.1:9443").await;
+        post_ip(hub, path, body, "127.0.0.1:0").await
+    }
+
+    async fn post_ip(hub: &Hub, path: &str, body: &str, ip: &str) -> (u16, String) {
+        let (st, _, b) = route(hub, "POST", path, body, "127.0.0.1:9443", ip).await;
         (st, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[tokio::test]
+    async fn repeated_wrong_keys_get_the_ip_blocked() {
+        let hub = build_hub(
+            &std::env::temp_dir()
+                .join(format!("jjrl{}", std::process::id()))
+                .to_string_lossy(),
+            "rltok",
+            120.0,
+            4,
+        )
+        .unwrap();
+        hub.guard.set_test();
+        for _ in 0..2 {
+            let (st, _) = post_ip(&hub, "/api/unlock", r#"{"key":"nope"}"#, "9.9.9.9").await;
+            assert_eq!(st, 401);
+        }
+        let (st, body) = post_ip(&hub, "/api/unlock", r#"{"key":"rltok"}"#, "9.9.9.9").await;
+        assert_eq!(
+            st, 429,
+            "blocked ip refused even with the right key: {body}"
+        );
+        let (st, _) = post_ip(&hub, "/api/unlock", r#"{"key":"rltok"}"#, "8.8.8.8").await;
+        assert_eq!(st, 200, "other ips unaffected");
     }
 
     #[tokio::test]
@@ -1039,6 +1109,7 @@ mod ui_tests {
             "/join?u=jam.example:9443&t=qwertyuiop&n=dave",
             "",
             "x",
+            "testip",
         )
         .await;
         assert_eq!(st, 200);
@@ -1048,7 +1119,15 @@ mod ui_tests {
             page.contains("jamjar://join?u="),
             "no one-click handler link"
         );
-        let (st, _, _) = route(&hub, "GET", "/join?u=evil.com/%2Fx/&t=short", "", "x").await;
+        let (st, _, _) = route(
+            &hub,
+            "GET",
+            "/join?u=evil.com/%2Fx/&t=short",
+            "",
+            "x",
+            "testip",
+        )
+        .await;
         assert_eq!(st, 400);
         let (st, _, b) = route(
             &hub,
@@ -1056,6 +1135,7 @@ mod ui_tests {
             "/join?u=a.b:1&t=qwertyuiop&n=%3Cscript%3E",
             "",
             "x",
+            "testip",
         )
         .await;
         assert_eq!(st, 200); // bad name falls back, page renders

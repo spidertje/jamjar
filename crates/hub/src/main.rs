@@ -28,6 +28,7 @@ use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_async, WebSocketStream};
 
+mod guard;
 mod http;
 
 type Sink<S> = futures_util::stream::SplitSink<WebSocketStream<S>, Message>;
@@ -130,6 +131,8 @@ struct Hub {
     /// https://jam.example.org — used in pushed messages. Falls back to
     /// the local bind address (LAN only).
     public_url: String,
+    /// per-IP abuse defences: failed-auth lockouts + conn caps
+    guard: std::sync::Arc<guard::RateGuard>,
 }
 
 #[derive(Clone)]
@@ -263,16 +266,34 @@ async fn serve_ws(
         "jamjar-hub v2 {scheme}://{addr} dir={} bpm={bpm0} bpi={bpi0} t0={t0}",
         hub.dir
     );
-    while let Ok((stream, _)) = listener.accept().await {
+    while let Ok((stream, peer)) = listener.accept().await {
         let hub = hub.clone();
         let acceptor = tls.clone();
+        let ip = peer.ip().to_string();
+        // per-IP slot for the whole session; blocked IPs never get a
+        // handshake at all (the host itself never speaks WS)
+        let Some(cg) = hub.guard.conn_open(&ip) else {
+            continue;
+        };
+        if hub.guard.blocked(&ip).is_some() {
+            continue;
+        }
         tokio::spawn(async move {
-            match acceptor {
-                Some(a) => match a.accept(stream).await {
-                    Ok(t) => handle_conn(Front::Tls(Box::new(t)), hub).await,
-                    Err(e) => eprintln!("tls handshake: {e}"),
-                },
-                None => handle_conn(Front::Plain(stream), hub).await,
+            let front = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                match acceptor {
+                    Some(a) => a
+                        .accept(stream)
+                        .await
+                        .map(|t| Front::Tls(Box::new(t)))
+                        .map_err(|e| e.to_string()),
+                    None => Ok(Front::Plain(stream)),
+                }
+            })
+            .await;
+            match front {
+                Ok(Ok(f)) => handle_conn(f, hub, ip, cg).await,
+                Ok(Err(e)) => eprintln!("tls handshake: {e}"),
+                Err(_) => eprintln!("tls handshake timeout from {ip}"),
             }
         });
     }
@@ -315,22 +336,26 @@ fn build_hub_tg(
         dir: dir.to_string(),
         tg,
         public_url,
+        guard: std::sync::Arc::new(guard::RateGuard::new()),
     }))
 }
 
-async fn handle_conn<S>(stream: S, hub: Arc<Hub>)
+async fn handle_conn<S>(stream: S, hub: Arc<Hub>, ip: String, _cg: guard::ConnGuard)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let ws = match accept_async(stream).await {
-        Ok(w) => w,
-        Err(e) => return eprintln!("ws handshake: {e}"),
+    let ws = match tokio::time::timeout(std::time::Duration::from_secs(10), accept_async(stream))
+        .await
+    {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => return eprintln!("ws handshake: {e}"),
+        Err(_) => return eprintln!("ws handshake timeout from {ip}"),
     };
     let (mut sink, mut src) = ws.split();
 
     // --- join handshake (text JSON): first frame must be Join ---
-    let first = match src.next().await {
-        Some(Ok(Message::Text(t))) => t,
+    let first = match tokio::time::timeout(std::time::Duration::from_secs(15), src.next()).await {
+        Ok(Some(Ok(Message::Text(t)))) => t,
         _ => return,
     };
     let (room_name, tok, name) = match serde_json::from_str::<Msg>(&first) {
@@ -347,6 +372,7 @@ where
         let mut r = hub.room.lock().await;
         if room_name != "session" {
             drop(r);
+            hub.guard.fail(&ip);
             send_err(&mut sink, "bad room or token").await;
             return;
         }
@@ -361,6 +387,7 @@ where
             if !ok {
                 let known = r.invites.contains_key(&tok);
                 drop(r);
+                hub.guard.fail(&ip);
                 send_err(
                     &mut sink,
                     if known {
@@ -375,6 +402,7 @@ where
             r.invites.remove(&tok); // spent
         }
     }
+    hub.guard.ok(&ip);
 
     let welcome = {
         let mut r = hub.room.lock().await;
@@ -833,9 +861,13 @@ mod tests {
         {
             let h = hub.clone();
             tokio::spawn(async move {
-                while let Ok((s, _)) = listener.accept().await {
+                while let Ok((s, peer)) = listener.accept().await {
                     let h = h.clone();
-                    tokio::spawn(async move { handle_conn(s, h).await });
+                    let ip = peer.ip().to_string();
+                    let Some(cg) = h.guard.conn_open(&ip) else {
+                        continue;
+                    };
+                    tokio::spawn(async move { handle_conn(s, h, ip, cg).await });
                 }
             });
         }

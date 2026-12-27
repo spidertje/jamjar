@@ -130,6 +130,13 @@ displays the session token**. Host actions (invite, revoke, kick) are
 POST endpoints gated on the host key sent by *your* browser — guests
 without it can only browse, so forwarding 9444 is safe to hand to bandmates.
 
+The hub ships with basic abuse defences for an open port: failed key or
+invite attempts are rate-limited **per IP** (8 failures in a minute starts
+a 30-second block that doubles on repeat; a success clears it), handshakes
+time out after 10 s, and each IP gets at most 64 concurrent connections.
+Behind a reverse proxy all clients share the proxy's IP — set
+`max-conn`/rate rules there too if you expect strangers.
+
 Best practice for joining people over the internet: create a **one-use
 invite** per person instead of sharing the session key. The invite page
 offers **Open in REAPER** for players who installed the macOS join handler
