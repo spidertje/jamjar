@@ -1,2 +1,3 @@
 target/
 jamjar.env
+core.[0-9]*

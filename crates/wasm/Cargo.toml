@@ -1,0 +1,19 @@
+[package]
+name = "jamjar-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = { version = "=0.2.100", features = ["std"] }
+js-sys = { version = "0.3", features = ["std"] }
+# pure-Rust Opus: no C library, wasm32-safe. The hub (libopus) speaks the
+# same wire; packets here stay 20 ms/960 samples @48k mono, length-prefixed
+# u32 LE exactly like jamjar-engine's codec blobs.
+rusty-opus = "1.2"
+
+[dev-dependencies]
+jamjar-engine = { path = "../engine" }

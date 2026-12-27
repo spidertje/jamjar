@@ -53,8 +53,7 @@ async fn player(name: String, freq: f32, intervals: u64) {
                 roots.add(c.expect("parse ca")).expect("add ca");
             }
             let cfg = std::sync::Arc::new(
-                // ring, not aws-lc: portable build (no cmake); TLS 1.2/1.3 is plenty
-                #[allow(deprecated)]
+                #[allow(deprecated)] // ring provider is deliberate: mingw-portable
                 rustls::ClientConfig::builder_with_provider(
                     rustls::crypto::ring::default_provider().into(),
                 )

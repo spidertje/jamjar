@@ -607,7 +607,9 @@ fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Re
                 return Err(format!("{path}: no certificates"));
             }
             let tls = std::sync::Arc::new(
-                // ring, not aws-lc: portable build (no cmake); TLS 1.2/1.3 is plenty
+                // default provider (aws-lc-rs): the one that cross-builds
+                // ring provider: matches tungstenite's webpki-roots
+                // resolution in this graph (single provider, mingw-safe).
                 #[allow(deprecated)]
                 rustls::ClientConfig::builder_with_provider(
                     rustls::crypto::ring::default_provider().into(),

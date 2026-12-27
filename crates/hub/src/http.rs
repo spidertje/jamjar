@@ -229,6 +229,22 @@ pub async fn route(
         ),
         "/api/state" => (200, "application/json", state_json(hub, ws_hint).await),
         "/join" => join_page(query),
+        "/jam" => (200, "text/html; charset=utf-8", JAMPAGE.as_bytes().to_vec()),
+        "/jam.js" => (
+            200,
+            "text/javascript; charset=utf-8",
+            include_str!("../assets/jam.js").as_bytes().to_vec(),
+        ),
+        "/jamjam.js" => (
+            200,
+            "text/javascript; charset=utf-8",
+            include_str!("../assets/jamjam.js").as_bytes().to_vec(),
+        ),
+        "/jamjam_bg.wasm" => (
+            200,
+            "application/wasm",
+            include_bytes!("../assets/jamjam_bg.wasm").to_vec(),
+        ),
         p if p.starts_with("/bundle/") => bundle(hub, &p["/bundle/".len()..]).await,
         p if p.starts_with("/preview/") => {
             let name = &p["/preview/".len()..];
@@ -612,6 +628,36 @@ async fn admin(
     }
 }
 
+/// Browser jam session (beta): plays and uploads entirely in the page
+/// using the jamjar-wasm module. Same invite params as /join.
+const JAMPAGE: &str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jamjar &mdash; in the browser</title>
+<style>
+body{background:#14161a;color:#e6e6e6;font:16px/1.5 system-ui;margin:0;
+ display:grid;place-items:center;min-height:100vh}
+main{max-width:560px;padding:24px;text-align:center}
+button{font:inherit;padding:12px 22px;border-radius:10px;border:0;
+ background:#7bd88f;color:#10231a;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5}
+#st{margin-top:14px;color:#9aa4ae}
+</style>
+</head>
+<body>
+<main>
+ <h1>jamjar</h1>
+ <p id="who">&hellip;</p>
+ <button id="go">Join</button>
+ <button id="stop" hidden>Leave</button>
+ <p id="st">headphones on &mdash; the mic permission comes next.</p>
+</main>
+<script type="module" src="/jam.js"></script>
+</body>
+</html>"##;
+
 const JOINPAGE: &str = r##"<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -642,8 +688,9 @@ const JOINPAGE: &str = r##"<!doctype html>
  <span style="font-size:12px">hub <b>{{ADDR}}</b>{{NAME}} &middot; this invite works once &mdash;
  but it is only spent when you actually connect, so a mis-click costs nothing.</span></div>
 <div class="row" style="gap:8px;margin:14px 0" id="signpost">
- <a class="btn" href="#cMac" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Mac with REAPER</a>
- <a class="btn" href="#cWin" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Windows / Linux</a>
+ <a class="btn" href="#cMac" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Mac</a>
+ <a class="btn" href="#cWin" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Windows</a>
+ <a class="btn" href="#cLinux" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Linux</a>
  <a class="btn" href="#cPhone" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Phone / tablet</a>
 </div>
 <a id="openbtn" class="big" href="#">Open in REAPER &rarr;</a>
@@ -651,7 +698,9 @@ const JOINPAGE: &str = r##"<!doctype html>
  &mdash; first time on this Mac? open the <b>Mac card</b> below and copy one line into Terminal.</div>
 <div class="card" id="cMac">
  <div class="name" style="color:var(--ac)">Mac with REAPER</div>
- <div class="hint">Easiest: the big button above. Or type it in a terminal yourself:</div>
+ <div class="hint">Easiest: the big button above. Or type it in a terminal yourself.
+  Don&rsquo;t use REAPER? jamjar runs as a standalone app on Mac too &mdash; ask your host
+  for the one-time 10-minute setup.</div>
  <pre id="cmdA"></pre>
  <button onclick="copy('cmdA',this)">copy</button> <button class="sec" onclick="toggle('nA')">first time on this Mac?</button>
  <div id="nA" style="display:none;margin-top:10px">
@@ -661,16 +710,36 @@ const JOINPAGE: &str = r##"<!doctype html>
   <button onclick="copy('cmdSetup',this)">copy setup line</button></div>
 </div>
 <div class="card" id="cWin">
- <div class="name" style="color:var(--ac)">Windows or Linux computer</div>
- <div class="hint">Uses the standalone jamjar client. Needs a terminal once &mdash; about two minutes;
-  your host can walk you through it over a call.</div>
+ <div class="name" style="color:var(--ac)">Windows 10/11</div>
+ <div class="hint"><b>1.</b> download the jamjar app (free &mdash; nothing to install):
+  <a style="color:var(--ac);font-weight:600" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-windows-x86_64.zip">jamjar-windows.zip</a><br>
+ <b>2.</b> unzip it anywhere. Windows may warn it&rsquo;s from an &ldquo;unknown publisher&rdquo;
+  &mdash; that just means nobody paid Microsoft for a signature: <b>More info &rarr; Keep</b>.<br>
+ <b>3.</b> open <b>PowerShell</b> (press the Start key, type &ldquo;powershell&rdquo;), paste
+  these two lines and press Enter:</div>
  <pre id="cmdB"></pre>
  <button onclick="copy('cmdB',this)">copy</button>
+ <div class="hint" style="margin-top:6px">headphones on before the second line. the command
+  updates itself with your name below.</div>
+</div>
+<div class="card" id="cLinux">
+ <div class="name" style="color:var(--ac)">Linux</div>
+ <div class="hint"><b>1.</b> download
+  <a style="color:var(--ac);font-weight:600" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-linux-x86_64.tar.gz">jamjar-linux.tar.gz</a>
+  and unpack it.<br>
+ <b>2.</b> in a terminal, inside the unpacked folder:</div>
+ <pre id="cmdL"></pre>
+ <button onclick="copy('cmdL',this)">copy</button>
 </div>
 <div class="card" id="cPhone">
  <div class="name" style="color:var(--ac)">Phone or tablet</div>
- <div class="hint">You can't play from a phone yet &mdash; open this invite later on the computer
-  you'll play on. Nothing is used up by looking around.</div>
+ <div class="hint"><b>jam in the browser</b> (beta): works on any phone, tablet or
+  computer &mdash; nothing to install. Headphones are a hard requirement; for the
+  mic your browser needs a secure hub address (https or localhost), otherwise
+  the page joins and listens. A computer with REAPER still sounds and feels
+  better. This link stays valid either way.</div>
+ <a class="btn" id="jamlink" style="background:var(--ac);color:#10231a;font-weight:600"
+  href="#">Open in the browser</a>
 </div>
 <div class="hint" style="margin:2px 0 14px">Headphones on, keep phones out of mic range, start playing before the 4-bar click ends. Nobody counts in; the click is the conductor.</div>
 <div class="card"><div class="name">playing as</div>
@@ -685,11 +754,18 @@ function render(){
  document.getElementById('cmdA').textContent=
   'jamjar reaper --url '+wsurl()+' --token '+CODE+' --name '+n;
  document.getElementById('cmdB').textContent=
-  'jamjar-client --url '+wsurl()+' --token '+CODE+' --name '+n;
+  'cd Downloads\\jamjar-windows\n.\\jamjar-client.exe --url '
+  +wsurl()+' --token '+CODE+' --name '+n
+ document.getElementById('jamlink').href=
+  '/jam?u='+ADDR+'&t='+CODE+'&n='+encodeURIComponent(n||'web');
+ document.getElementById('cmdL').textContent=
+  './jamjar-client --url '+wsurl()+' --token '+CODE+' --name '+n
 }
 function signpost(){
- const p=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent)?
-   (/iPhone|iPad/.test(navigator.userAgent)?'cPhone':'cMac'):'cWin';
+ const ua=navigator.userAgent||'', pl=navigator.platform||'';
+ const p=/iPhone|iPad|Android/.test(ua)?'cPhone'
+  :(/Mac/.test(pl+ua)?'cMac'
+  :(/Linux|X11/.test(pl+ua)?'cLinux':'cWin'));
  const el=document.getElementById(p);
  if(el){el.style.borderColor='var(--ac)';
   if(p!=='cMac')document.getElementById('openbtn').style.display='none';}
@@ -877,6 +953,18 @@ refresh();setInterval(refresh,2000);
 
 #[cfg(test)]
 mod ui_tests {
+
+    #[test]
+    fn joinpage_offers_prebuilt_downloads() {
+        // first-click bandmates have NOTHING installed; both desktop cards
+        // must start with a prebuilt download from the latest release.
+        assert!(JOINPAGE.contains("releases/latest/download/jamjar-windows-x86_64.zip"));
+        assert!(JOINPAGE.contains("releases/latest/download/jamjar-linux-x86_64.tar.gz"));
+        assert!(JOINPAGE.contains("id=\"cLinux\""));
+        assert!(JOINPAGE.contains("jamjar-client.exe"));
+        assert!(JOINPAGE.contains("id=\"jamlink\""));
+        assert!(JAMPAGE.contains("/jam.js") && JAMPAGE.contains("id=\"go\""));
+    }
 
     #[test]
     fn copy_buttons_work_over_plain_http() {

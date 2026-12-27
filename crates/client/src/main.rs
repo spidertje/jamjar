@@ -63,8 +63,9 @@ fn ca_config(path: &str) -> Result<std::sync::Arc<rustls::ClientConfig>, String>
         return Err(format!("{path}: no certificates"));
     }
     Ok(std::sync::Arc::new(
-        // ring, not aws-lc: portable build (no cmake); TLS 1.2/1.3 is plenty
-        #[allow(deprecated)]
+        // ring provider, matching what tungstenite's webpki-roots
+        // feature resolves in this graph (single provider: ring).
+        #[allow(deprecated)] // ring provider: mingw-portable, deliberate
         rustls::ClientConfig::builder_with_provider(
             rustls::crypto::ring::default_provider().into(),
         )
