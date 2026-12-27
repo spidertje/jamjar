@@ -695,7 +695,8 @@ function signpost(){
   if(p!=='cMac')document.getElementById('openbtn').style.display='none';}
 }
 signpost();
-function copy(id,b){navigator.clipboard.writeText(document.getElementById(id).textContent).then(()=>{b.textContent='copied ✓';setTimeout(()=>b.textContent='copy',1200)})}
+function cpText(t){if(navigator.clipboard&&window.isSecureContext)return navigator.clipboard.writeText(t);return new Promise(function(ok,no){try{var ta=document.createElement('textarea');ta.value=t;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.opacity='0';document.body.appendChild(ta);ta.focus();ta.setSelectionRange(0,t.length);ta.select();var done=document.execCommand('copy');ta.remove();done?ok():no(new Error('copy blocked'))}catch(e){no(e)}})}
+function copy(id,b){cpText(document.getElementById(id).textContent).then(()=>{b.textContent='copied ✓';setTimeout(()=>b.textContent='copy',1200)}).catch(()=>{b.textContent='select + Ctrl+C';setTimeout(()=>b.textContent='copy',1600)})}
 function toggle(id){const e=document.getElementById(id);e.style.display=e.style.display==='none'?'':'none'}
 render();
 </script>
@@ -854,7 +855,7 @@ async function mkinvite(){
  const txt='jamjar invite for '+r.name+' (one-use): '+link;
  out.innerHTML=`one-use invite for <b>${esc(r.name)}</b> (${h}h) &mdash; send this link:<br>
   <code style="user-select:all;font-size:12px;word-break:break-all">${esc(link)}</code>
-  <a class="btn sec" style="margin-top:6px" href="#" onclick="navigator.clipboard.writeText(this.dataset.l);this.textContent='copied';return false" data-l="${esc(link)}">copy</a>
+  <a class="btn sec" style="margin-top:6px" href="#" onclick="cpText(this.dataset.l).then(()=>{this.textContent='copied'}).catch(()=>{this.textContent='select + Ctrl+C'});return false" data-l="${esc(link)}">copy</a>
   <a class="btn sec" style="margin-top:6px" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(txt)}">WhatsApp</a>
   <button class="btn sec" id="ishr" style="display:none;margin-top:6px">Share…</button><br>
   <span id="qrbox" style="background:#fff;display:inline-block;padding:6px;border-radius:6px;margin-top:6px"><span style="color:#666;font-size:12px">scan on a phone</span></span>`;
@@ -865,6 +866,7 @@ async function mkinvite(){
  document.getElementById('iname').value=''
 }
 function esc(s){return String(s).replace(/[&<>\"\']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;','\'':'&#39;'}[c]))}
+function cpText(t){if(navigator.clipboard&&window.isSecureContext)return navigator.clipboard.writeText(t);return new Promise(function(ok,no){try{var ta=document.createElement('textarea');ta.value=t;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.opacity='0';document.body.appendChild(ta);ta.focus();ta.setSelectionRange(0,t.length);ta.select();var done=document.execCommand('copy');ta.remove();done?ok():no(new Error('copy blocked'))}catch(e){no(e)}})}
 const k0=getKey();
 if(k0){fetch('/api/unlock',{method:'POST',headers:{'content-type':'application/json'},
  body:JSON.stringify({key:k0})}).then(r=>{if(r.ok)setHost(true);else localStorage.removeItem('jjkey')}).catch(()=>{});}
@@ -875,6 +877,15 @@ refresh();setInterval(refresh,2000);
 
 #[cfg(test)]
 mod ui_tests {
+
+    #[test]
+    fn copy_buttons_work_over_plain_http() {
+        // navigator.clipboard only exists on https/localhost; LAN users hit
+        // http://<ip>, so BOTH pages must route copies through the fallback.
+        assert!(PAGE.contains("cpText") && PAGE.contains("execCommand"));
+        assert!(JOINPAGE.contains("cpText") && JOINPAGE.contains("execCommand"));
+        assert!(PAGE.contains("cpText(this.dataset.l)"));
+    }
     use super::*;
 
     #[test]
