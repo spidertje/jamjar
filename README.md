@@ -77,6 +77,10 @@ jamjar-pkg ./sessions/live --out ./bundles
 # Telegram chat — create a bot with @BotFather, add it to the group:
 jamjar-hub --addr 127.0.0.1:9443 --dir ./sessions/live --http 127.0.0.1:9444 \
            --tg-token <bot-token> --tg-chat <chat-id> --public-url <your-reachable-url>
+
+# or in a container (image builds on CI, details in docs/INTERNET.md):
+docker run -p 9443:9443 -p 9444:9444 -e JAMJAR_TOKEN=<session-…-key> \
+           ghcr.io/spidertje/jamjar-hub:latest
 ```
 
 ## REAPER on macOS (the easy lane)

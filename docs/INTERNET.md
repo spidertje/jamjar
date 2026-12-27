@@ -70,14 +70,35 @@ systemd unit below ships the cert paths as a template.
 
 ## Docker (either option)
 
+Prebuilt image (published on every push to main, and per version tag):
+
 ```sh
-docker build -t jamjar-hub .
-docker run -d --name jamjar-hub --restart unless-stopped \
-  -p 9443:9443 -v /srv/jamjar:/data \
-  -v /etc/letsencrypt:/etc/letsencrypt:ro \
-  -e JAMJAR_TOKEN="pick-a-str…-one" \
-  jamjar-hub --addr 0.0.0.0:9443 --cert /etc/letsencrypt/live/jam.yourdomain.example/fullchain.pem --key /etc/letsencrypt/live/jam.yourdomain.example/privkey.pem
+docker pull ghcr.io/spidertje/jamjar-hub:latest   # or: docker build -t jamjar-hub .
 ```
+
+(The image package inherits this repo's visibility; flip the `jamjar-hub`
+package to **public** on GitHub if bandmates should be able to pull it.)
+
+Internet-facing jam:
+
+```sh
+docker run -d --name jamjar-hub --restart unless-stopped \
+  -p 9443:9443 -p 9444:9444 \
+  -v jamjar-data:/data \
+  -v /etc/letsencrypt:/etc/letsencrypt:ro \
+  -e JAMJAR_TOKEN=<session-…e> \
+  ghcr.io/spidertje/jamjar-hub:latest \
+    --cert /etc/letsencrypt/live/jam.yourdomain.example/fullchain.pem \
+    --key  /etc/letsencrypt/live/jam.yourdomain.example/privkey.pem \
+    --public-url https://jam.yourdomain.example
+```
+
+The container serves **audio on 9443** (wss with certs) and the **session
+browser on 9444** — forward/firewall both. The runtime user is uid
+**10001**: named volumes just work; for a bind mount, `chown 10001 <dir>`
+first. Add `--tg-chat`/`--tg-token` (or the `JAMJAR_TG_*` env) for Telegram
+invite push. There is a commented `compose.yaml` at the repo root for the
+same thing: `docker compose up -d`.
 
 ## Sharing a jam
 

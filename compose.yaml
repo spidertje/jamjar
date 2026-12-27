@@ -1,0 +1,33 @@
+# one-command jam: docker compose up -d
+# docker pull ghcr.io/spidertje/jamjar-hub:latest   (or: docker build -t jamjar-hub .)
+services:
+  jamjar:
+    image: ghcr.io/spidertje/jamjar-hub:latest
+    ports:
+      - "9443:9443" # hub audio/control (ws; wss when certs are passed)
+      - "9444:9444" # session browser dashboard
+    environment:
+      # the session key your band types once (or uses invites instead):
+      JAMJAR_TOKEN: <session-key>
+      # optional Telegram invite push — see README:
+      # JAMJAR_TG_TOKEN: <bot-token>
+      # JAMJAR_TG_CHAT: <chat-id>
+      # JAMJAR_PUBLIC_URL: https://jam.yourdomain.example
+    volumes:
+      - jamjar-data:/data # recorded sessions (named volume = rights just work;
+      # for a bind mount, chown the host dir to uid 10001)
+      # TLS for internet play (docs/INTERNET.md):
+      # - /etc/letsencrypt:/etc/letsencrypt:ro
+    command:
+      # recommended: the URL your bandmates actually reach (used in invite
+      # links and Telegram pushes):
+      # - --public-url
+      # - https://jam.yourdomain.example
+      # with certs:
+      # - --cert
+      # - /etc/letsencrypt/live/jam.yourdomain.example/fullchain.pem
+      # - --key
+      # - /etc/letsencrypt/live/jam.yourdomain.example/privkey.pem
+    restart: unless-stopped
+volumes:
+  jamjar-data:
