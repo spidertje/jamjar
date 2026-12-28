@@ -24,12 +24,13 @@ COPY crates/engine/Cargo.toml crates/engine/
 COPY crates/hub/Cargo.toml crates/hub/
 COPY crates/sim/Cargo.toml crates/sim/
 COPY crates/client/Cargo.toml crates/client/
+COPY crates/play/Cargo.toml crates/play/
 COPY crates/plugin/Cargo.toml crates/plugin/
 COPY crates/clapcheck/Cargo.toml crates/clapcheck/
 COPY crates/au/Cargo.toml crates/au/
 COPY crates/wasm/Cargo.toml crates/wasm/
 COPY crates/vst3core/Cargo.toml crates/vst3core/
-RUN for c in engine hub sim client plugin clapcheck au wasm vst3core; do \
+RUN for c in engine hub sim client play plugin clapcheck au wasm vst3core; do \
         mkdir -p "crates/$c/src/bin"; \
         echo 'pub fn __stub() {}' > "crates/$c/src/lib.rs"; \
         echo 'fn main() {}' > "crates/$c/src/main.rs"; \
