@@ -15,13 +15,19 @@ pub type CodecError = String;
 
 impl Codec {
     pub fn new() -> Result<Self, CodecError> {
+        Self::with_bitrate(BITRATE)
+    }
+
+    /// Same codec, encoder pinned to `bps` bits/s (hub broadcasts the rate
+    /// in Welcome so the whole band encodes alike).
+    pub fn with_bitrate(bps: i32) -> Result<Self, CodecError> {
         let mut enc = opus::Encoder::new(
             crate::proto::SR,
             opus::Channels::Mono,
             opus::Application::Audio,
         )
         .map_err(|e| e.to_string())?;
-        enc.set_bitrate(opus::Bitrate::Bits(BITRATE))
+        enc.set_bitrate(opus::Bitrate::Bits(bps))
             .map_err(|e| e.to_string())?;
         enc.set_vbr(true).map_err(|e| e.to_string())?;
         enc.set_signal(opus::Signal::Music)

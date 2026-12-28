@@ -6,9 +6,11 @@ pub mod clock;
 pub mod clocksync;
 pub mod codec;
 pub mod frame;
+pub mod gate;
 pub mod names;
 pub mod proto;
 pub mod resample;
 pub mod stems;
+pub mod wav;
 
 pub use clock::Grid;

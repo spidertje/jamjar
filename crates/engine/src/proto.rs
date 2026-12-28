@@ -19,6 +19,10 @@ pub enum Msg {
         bpm: f64,
         bpi: u32,
         t0_millis: u64, // unix ms of grid frame 0
+        /// wire bitrate the hub expects, bits/s. Default keeps old clients
+        /// (which never send the field) at the historic 96 kbps.
+        #[serde(default = "default_bitrate")]
+        bitrate: u32,
     },
     Ping {
         t0: f64, // client local clock (s)
@@ -27,6 +31,18 @@ pub enum Msg {
         t0: f64,
         t1: f64, // hub recv (s)
         t2: f64, // hub send (s)
+    },
+    /// per-client network/report card, sent every few seconds; the hub
+    /// relays a merged snapshot to everyone as `room_stats`
+    Stats {
+        sent: u64,
+        heard: u64,
+        dropouts: u64,
+        rtt_ms: f64,
+    },
+    /// hub broadcast: latest Stats per player (mixer-visible network story)
+    RoomStats {
+        players: Vec<PlayerNet>,
     },
     Error {
         why: String,
@@ -40,6 +56,20 @@ pub enum Msg {
     Kick {
         why: String,
     },
+}
+
+/// One player's slice of the network story (round-trip + audio counters).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerNet {
+    pub name: String,
+    pub rtt_ms: f64,
+    pub heard: u64,
+    pub sent: u64,
+    pub dropouts: u64,
+}
+
+pub fn default_bitrate() -> u32 {
+    96_000
 }
 
 /// Clients must reject nonsensical grids (bpm=0/NaN panics frame math).
