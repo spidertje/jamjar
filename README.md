@@ -53,6 +53,17 @@ invite to the band chat itself** the moment you mint it:
 Only the invite holder's name can join on that code, and only once; visitors
 without the host key can browse but change nothing.
 
+**Or play right in the browser.** A bandmate with nothing installed can open
+the invite link in a phone, tablet, or laptop browser and choose the browser
+client: allow the microphone, press Join, play. The hub serves https on any
+non-localhost bind by default — browsers only hand out the mic on an
+encrypted page, so this works out of the box.
+
+<table><tr>
+<td><img src="docs/img/jam-web-idle.png" width="420" alt="browser jam page before joining"></td>
+<td><img src="docs/img/jam-web-live.png" width="420" alt="browser jam in session"></td>
+</tr></table>
+
 **Zero-terminal joining (macOS).** Bandmates install the free join handler
 once — `curl -fsSL
 https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh`
@@ -210,6 +221,11 @@ number (`*` marks the system default). Run with no `--in`/`--out` in a
 terminal and the client shows a numbered picker — Enter keeps the default.
 `--in`/`--out` accept the number or a name substring; scripted runs (piped
 stdin) never get a prompt.
+
+A real session on macOS — device picker (webcam mic chosen by name
+substring), a bandmate joining mid-jam, and per-interval stats on exit:
+
+![standalone client on macOS](docs/img/client-terminal.png)
 
 You hear click + everyone else's previous interval. Stems land in
 `session1/<player>/interval_<N>.wav` exactly grid-aligned; merge per
