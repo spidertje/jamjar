@@ -64,18 +64,20 @@ async function onWelcome(m) {
   bpm = m.bpm; bpi = m.bpi; t0 = m.t0_millis;
   iv = bpi * 60 / bpm;
   frames = Math.round(iv * 48000);
-  st.textContent = 'syncing clocks…';
-  await syncClocks();
+  st.textContent = 'syncing clocks\u2026';
+  try { await syncClocks(); } catch (e) { console.warn('sync', e); }
   started = true;
   nextBeat = Math.max(0, Math.ceil((hubNow() - t0 / 1000) / (60 / bpm)));
   bucketN = bucketIndex();
   micBucket = new Float32Array(frames);
   micPos = 0;
-  startCapture();
   setInterval(tick, 250);
   st.textContent = 'in session as ' + NAME + (TONE ? ' [test tone]' : '') +
-    ' — play when the click starts';
+    ' \u2014 play when the click starts';
   $('stop').hidden = false;
+  // capture is best-effort: without it we still hear everyone (listen-only),
+  // and a failure here must never strand the status text above.
+  try { startCapture(); } catch (e) { micDenied(e); }
 }
 
 async function syncClocks() {
@@ -129,6 +131,19 @@ function clickAt(at, accent) {
 
 const bucketIndex = () => Math.floor((hubNow() - t0 / 1000) / iv);
 
+function micDenied(e) {
+  // insecure origins have NO navigator.mediaDevices at all (it is undefined,
+  // not a rejected promise) — the browser only hands the mic to https or
+  // localhost. Degrade to listen-only instead of stranding the join flow.
+  const insecure = !window.isSecureContext;
+  st.textContent += insecure
+    ? ' \u2014 browser blocks the mic on plain http, so: listening only. '
+      + 'Ask your host for the https link (hub flag --self-signed), or open '
+      + 'the jam through localhost.'
+    : ' \u2014 no mic (' + ((e && e.name) || 'denied')
+      + '), listening only';
+}
+
 function startCapture() {
   if (TONE) {
     setInterval(() => {
@@ -153,9 +168,7 @@ function startCapture() {
           w.port.onmessage = (e) => pushChunk(e.data);
         });
     })
-    .catch(() => {
-      st.textContent = st.textContent + ' — no mic, listening only';
-    });
+    .catch((e) => micDenied(e));
 }
 
 function pushChunk(chunk) {

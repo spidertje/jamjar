@@ -653,6 +653,11 @@ button:disabled{opacity:.5}
  <button id="go">Join</button>
  <button id="stop" hidden>Leave</button>
  <p id="st">headphones on &mdash; the mic permission comes next.</p>
+ <p id="warn" hidden style="color:#e8a03c">this page is plain http, so the browser
+  will not hand out the microphone here &mdash; you can listen, but not be heard. for
+  two-way jamming use the host&rsquo;s https link (hub flag <code>--self-signed</code>)
+  or open the jam through localhost.</p>
+ <script>if (!window.isSecureContext) document.getElementById('warn').hidden = false;</script>
 </main>
 <script type="module" src="/jam.js"></script>
 </body>
@@ -1045,6 +1050,29 @@ mod ui_tests {
         assert!(JOINPAGE.contains("jamjar-client.exe"));
         assert!(JOINPAGE.contains("id=\"jamlink\""));
         assert!(JAMPAGE.contains("/jam.js") && JAMPAGE.contains("id=\"go\""));
+        // insecure origins get a visible heads-up BEFORE joining
+        assert!(JAMPAGE.contains("isSecureContext") && JAMPAGE.contains("id=\"warn\""));
+    }
+
+    #[test]
+    fn jamjs_degrades_without_secure_context() {
+        // navigator.mediaDevices is UNDEFINED on plain-http non-localhost
+        // origins; calling it threw synchronously and stranded the page on
+        // "syncing clocks\u2026". The status must advance to the session line
+        // before capture is attempted, and every mic failure must degrade to
+        // listen-only via the shared guard.
+        let js = include_str!("../assets/jam.js");
+        assert!(js.contains("micDenied"), "mic guard missing");
+        assert!(
+            js.contains("isSecureContext"),
+            "insecure-origin hint missing"
+        );
+        let in_session = js.find("'in session as '").expect("status line missing");
+        let capture = js.find("startCapture();").expect("capture call missing");
+        assert!(
+            in_session < capture,
+            "capture may strand the join status again"
+        );
     }
 
     #[test]
