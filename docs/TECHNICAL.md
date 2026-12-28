@@ -232,9 +232,18 @@ The bandmate's side of the same flow — the join page behind every invite:
   tests) POST each new invite — plus a session-open hello — to a Telegram
   chat with `ureq` on a throwaway thread: a slow or dead API can never
   stall the invite response (fire-and-forget; the link is always still on
-  the dashboard). Pushed links point at `--public-url` (or the bind
-  address, LAN-only). In the UI: copy / WhatsApp / QR (`/qr.js`, vendored
-  MIT qrcode-generator) / native share sheet.
+  the dashboard).  Pushed links point at `--public-url` (or the bind
+  address, LAN-only). In the UI: copy / WhatsApp / Telegram share / QR
+  (`/qr.js`, vendored MIT qrcode-generator) / native share sheet / email.
+* **Invite mailer (optional):** `--mail-key`/`--mail-from` (env
+  `JAMJAR_MAIL_KEY`/`JAMJAR_MAIL_FROM`; `--mail-api` + `JAMJAR_MAIL_API`
+  override endpoint, default Resend) enables `POST /api/email` (host-key
+  gated, rate-guarded, address shape-checked): looks the code up in the
+  invite registry, rebuilds the absolute link, and POSTs Resend-shape JSON
+  with a bearer key on a helper thread — the handler waits off-executor
+  (`spawn_blocking` on an mpsc recv, 12 s cap) so a slow provider cannot
+  stall the jam runtime. The UI reports sent/failed inline; sending does
+  NOT spend the invite.
 * Fan-out is a `tokio::sync::broadcast` channel; a slow consumer gets
   `Lagged` logged and skips intervals rather than backpressuring the room.
 * Recording happens **off** the async executor: a dedicated std thread

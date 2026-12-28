@@ -42,10 +42,11 @@ expires on its own, revocable), **kick** anyone from the live room, revoke
 invites. Each invite comes with a **join link** — the bandmate opens it and
 gets copy-ready commands for REAPER (macOS) or the standalone client, with
 their name filled in. Getting the link out is its own menu: **copy**, a
-**WhatsApp** share button, a **QR code** to scan across the room, a native
-**Share…** sheet on phones — or, when the host runs the hub with a Telegram
-bot token and chat id, the hub **posts the invite to the band chat itself**
-the moment you mint it:
+**WhatsApp** share button, a **Telegram** share button, a **QR code** to
+scan across the room, a native **Share…** sheet on phones — or just type an
+address and **email it** (hub started with a mail-provider key) — and when
+the host runs the hub with a Telegram bot token and chat id, it **posts the
+invite to the band chat itself** the moment you mint it:
 
 ![invite dialog: QR, WhatsApp, share](docs/img/hub-console-host.png)
 

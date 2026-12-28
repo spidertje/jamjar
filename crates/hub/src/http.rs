@@ -602,6 +602,70 @@ async fn admin(
                 ),
             }
         }
+        "/api/email" => {
+            let code = j.get("code").and_then(|c| c.as_str()).unwrap_or("");
+            let to = j
+                .get("to")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let Some(mail) = hub.mail.clone() else {
+                return (
+                    400,
+                    "application/json",
+                    b"{\"error\":\"email invites are off: start the hub with --mail-key and --mail-from\"}".to_vec(),
+                );
+            };
+            if !crate::valid_email(&to) {
+                return (
+                    400,
+                    "application/json",
+                    b"{\"error\":\"that email address looks off\"}".to_vec(),
+                );
+            }
+            let found = {
+                let r = hub.room.lock().await;
+                r.invites.get(code).cloned()
+            };
+            let Some((name, exp)) = found else {
+                return (
+                    404,
+                    "application/json",
+                    b"{\"error\":\"invite expired or unknown - create a fresh one\"}".to_vec(),
+                );
+            };
+            let hours = ((exp.saturating_sub(crate::now_millis())) / 3_600_000).max(1);
+            let abs = crate::invite_link(&hub.public_url, ws_hint, code, &name);
+            let (subject, text) = crate::invite_mail(&name, &abs, hours);
+            // provider POST on a helper thread; the wait runs off-executor
+            // so a slow mail service can never stall the jam runtime
+            let (tx, rx) = std::sync::mpsc::channel();
+            let to2 = to.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::mail_send(&mail, &to2, &subject, &text));
+            });
+            match tokio::task::spawn_blocking(move || {
+                rx.recv_timeout(std::time::Duration::from_secs(12))
+            })
+            .await
+            {
+                Ok(Ok(Ok(()))) => {
+                    println!("invite emailed to {to} ({name})");
+                    json(serde_json::json!({"ok": true}))
+                }
+                Ok(Ok(Err(e))) => (
+                    502,
+                    "application/json",
+                    serde_json::json!({"error": e}).to_string().into_bytes(),
+                ),
+                _ => (
+                    504,
+                    "application/json",
+                    b"{\"error\":\"mail provider did not answer in time\"}".to_vec(),
+                ),
+            }
+        }
         "/api/revoke" => {
             let code = j.get("code").and_then(|c| c.as_str()).unwrap_or("");
             let ok = crate::revoke_invite(hub, code).await;
@@ -1019,13 +1083,29 @@ async function mkinvite(){
   <code style="user-select:all;font-size:12px;word-break:break-all">${esc(link)}</code>
   <a class="btn sec" style="margin-top:6px" href="#" onclick="cpText(this.dataset.l).then(()=>{this.textContent='copied'}).catch(()=>{this.textContent='select + Ctrl+C'});return false" data-l="${esc(link)}">copy</a>
   <a class="btn sec" style="margin-top:6px" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(txt)}">WhatsApp</a>
+  <a class="btn sec" style="margin-top:6px" target="_blank" rel="noopener" href="https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(txt)}">Telegram</a>
   <button class="btn sec" id="ishr" style="display:none;margin-top:6px">Share…</button><br>
+  <span style="display:inline-flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap">
+   <input class="inp" id="imail" type="email" placeholder="or email it: name@band.example" style="width:250px">
+   <button class="btn sec" id="imailbtn" onclick="mailinv('${r.code}')">email invite</button>
+   <span id="imailst" style="font-size:12px"></span></span><br>
   <span id="qrbox" style="background:#fff;display:inline-block;padding:6px;border-radius:6px;margin-top:6px"><span style="color:#666;font-size:12px">scan on a phone</span></span>`;
  try{const q=qrcode(0,'M');q.addData(link);q.make();
   document.getElementById('qrbox').innerHTML=q.createSvgTag({cellSize:3,margin:1});}catch(e){}
  const sh=document.getElementById('ishr');
  if(navigator.share){sh.style.display='';sh.onclick=()=>navigator.share({text:txt}).catch(()=>{});}
  document.getElementById('iname').value=''
+}
+async function mailinv(code){
+ const to=(document.getElementById('imail').value||'').trim();
+ const st=document.getElementById('imailst');
+ if(!to){st.textContent='enter an email first';st.style.color='#f85149';return}
+ const b=document.getElementById('imailbtn');
+ b.disabled=true;st.textContent='sending…';st.style.color='var(--dim)';
+ const r=await api('/api/email',{code,to});
+ b.disabled=false;
+ if(r.error){st.textContent=r.error;st.style.color='#f85149'}
+ else{st.textContent='sent ✓';st.style.color='#3fb950';document.getElementById('imail').value=''}
 }
 function esc(s){return String(s).replace(/[&<>\"\']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;','\'':'&#39;'}[c]))}
 function cpText(t){if(navigator.clipboard&&window.isSecureContext)return navigator.clipboard.writeText(t);return new Promise(function(ok,no){try{var ta=document.createElement('textarea');ta.value=t;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.opacity='0';document.body.appendChild(ta);ta.focus();ta.setSelectionRange(0,t.length);ta.select();var done=document.execCommand('copy');ta.remove();done?ok():no(new Error('copy blocked'))}catch(e){no(e)}})}
@@ -1156,6 +1236,7 @@ mod ui_tests {
                 chat: "4242".into(),
                 api: format!("http://127.0.0.1:{port}"),
             }),
+            None,
             "https://jam.example".into(),
         )
         .unwrap();
@@ -1173,6 +1254,133 @@ mod ui_tests {
         assert!(req.contains("4242"), "chat id in body");
         assert!(req.contains("https://jam.example/join?"), "absolute link");
         assert!(req.contains("sax"), "player name");
+    }
+
+    #[test]
+    fn valid_email_shape() {
+        assert!(crate::valid_email("a@b.co"));
+        assert!(crate::valid_email(" guitar.bob@band.example "));
+        assert!(!crate::valid_email("a@b")); // no dot in domain
+        assert!(!crate::valid_email("a b@x.co"));
+        assert!(!crate::valid_email("@x.co"));
+        assert!(!crate::valid_email("a@@x.co"));
+        assert!(!crate::valid_email("a@x.co,x@y.org")); // bulk stuffing
+    }
+
+    #[test]
+    fn invite_mail_carries_link_and_once_rule() {
+        let (subject, body) = crate::invite_mail("sax", "https://jam.test/join?t=abc", 3);
+        assert!(subject.contains("sax"));
+        assert!(body.contains("https://jam.test/join?t=abc"));
+        assert!(body.contains("once"));
+        assert!(body.contains("3 h"));
+    }
+
+    #[test]
+    fn invite_ui_offers_telegram_and_email() {
+        assert!(PAGE.contains("t.me/share/url"), "telegram share row");
+        assert!(PAGE.contains("mailinv(") && PAGE.contains("id=\"imail\""));
+    }
+
+    #[tokio::test]
+    async fn email_invite_posts_to_dummy_provider() {
+        use std::io::{Read, Write};
+        let lst = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = lst.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = lst.accept() {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                let mut acc = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&buf[..n]);
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+                let _ = tx.send(String::from_utf8_lossy(&acc).to_string());
+            }
+        });
+        use crate::{build_hub_tg, Mail};
+        let dir = std::env::temp_dir()
+            .join(format!("jjmail-{}", std::process::id()))
+            .to_string_lossy()
+            .to_string();
+        let hub = build_hub_tg(
+            &dir,
+            "secret",
+            120.0,
+            4,
+            None,
+            Some(Mail {
+                from: "jam@hub.test".into(),
+                key: "mk".into(),
+                api: format!("http://127.0.0.1:{port}"),
+            }),
+            "https://jam.example".into(),
+        )
+        .unwrap();
+        let (status, body) = post(
+            &hub,
+            "/api/invite",
+            r#"{"key":"secret","name":"sax","hours":2}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let code = serde_json::from_str::<serde_json::Value>(&body).unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, body) = post(
+            &hub,
+            "/api/email",
+            &format!(r#"{{"key":"secret","code":"{code}","to":"so@ad.example"}}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let req = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("provider POST arrived");
+        assert!(req.starts_with("POST "), "{req}");
+        assert!(req.contains("Bearer mk"), "bearer key sent");
+        assert!(req.contains("so@ad.example"), "recipient in body");
+        assert!(req.contains("jam@hub.test"), "from in body");
+        assert!(req.contains(&code), "invite code rides in the link");
+        // same code is now still pending (email does NOT spend it) — but a
+        // fresh unknown code must 404, and junk addresses must 400
+        let (status, _) = post(
+            &hub,
+            "/api/email",
+            r#"{"key":"secret","code":"nosuchcode","to":"so@ad.example"}"#,
+        )
+        .await;
+        assert_eq!(status, 404);
+        let (status, _) = post(
+            &hub,
+            "/api/email",
+            r#"{"key":"secret","code":"nosuchcode","to":"not an email"}"#,
+        )
+        .await;
+        assert_eq!(status, 400, "address checked before lookup");
+    }
+
+    #[tokio::test]
+    async fn email_invite_off_by_default() {
+        let dir = std::env::temp_dir()
+            .join(format!("jjmail0-{}", std::process::id()))
+            .to_string_lossy()
+            .to_string();
+        let hub = crate::build_hub(&dir, "secret", 120.0, 4).unwrap();
+        let (status, body) = post(
+            &hub,
+            "/api/email",
+            r#"{"key":"secret","code":"x","to":"so@ad.example"}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(body.contains("--mail-key"), "tells the host the flag");
     }
 
     #[tokio::test]

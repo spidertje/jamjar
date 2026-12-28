@@ -120,6 +120,17 @@ first. Add `--tg-chat`/`--tg-token` (or the `JAMJAR_TG_*` env) for Telegram
 invite push. There is a commented `compose.yaml` at the repo root for the
 same thing: `docker compose up -d`.
 
+**Email invites:** start the hub with `--mail-key` + `--mail-from` (env
+`JAMJAR_MAIL_KEY`/`JAMJAR_MAIL_FROM`) and every invite dialog grows an
+"email invite" field: the hub POSTs the one-use link through a provider
+API — default **Resend** (`https://api.resend.com/emails`, free tier is
+plenty for a band; the key is a token from their dashboard). Point
+`--mail-api` (env `JAMJAR_MAIL_API`) at any service whose endpoint takes
+the same JSON (`from`, `to`, `subject`, `text`) to swap providers. The
+send waits briefly for the provider and reports sent/failed right in the
+dialog; a dead provider never blocks the invite itself — the link is always
+still on the dashboard.
+
 ## Sharing a jam
 
 A jam is fully described by two strings:

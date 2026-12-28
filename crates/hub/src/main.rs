@@ -136,6 +136,8 @@ struct Hub {
     /// optional Telegram notifier: every invite gets pushed to the band
     /// chat so nobody has to copy-paste links.
     tg: Option<Tg>,
+    /// optional provider-API mailer: the dashboard can email invite links
+    mail: Option<Mail>,
     /// absolute base URL the bandmates reach this dashboard at, e.g.
     /// https://jam.example.org — used in pushed messages. Falls back to
     /// the local bind address (LAN only).
@@ -150,6 +152,48 @@ struct Tg {
     chat: String,
     /// API base; overridable for tests. https://api.telegram.org
     api: String,
+}
+
+/// Provider-API mailer for invites (Resend-shape JSON POST; point
+/// --mail-api at any service with the same body to swap providers).
+#[derive(Clone)]
+struct Mail {
+    from: String,
+    /// bearer token for the provider; never rendered in the UI
+    key: String,
+    /// endpoint; overridable for tests. https://api.resend.com/emails
+    api: String,
+}
+
+/// Pragmatic address check: one @, no spaces/control junk, dotted domain.
+/// (Not an RFC 5322 parser — the provider is the real gatekeeper.)
+pub(crate) fn valid_email(s: &str) -> bool {
+    let s = s.trim();
+    s.len() <= 254
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || (c as u32) <= 0x20 || matches!(c, '"' | '<' | '>' | ','))
+        && s.matches('@').count() == 1
+        && s.split_once('@').is_some_and(|(l, d)| {
+            !l.is_empty()
+                && d.len() >= 3
+                && d.contains('.')
+                && !d.starts_with('.')
+                && !d.ends_with('.')
+        })
+}
+
+/// Subject + plain-text body of an invite mail.
+pub(crate) fn invite_mail(name: &str, link: &str, hours: u64) -> (String, String) {
+    (
+        format!("jamjar: one-use jam invite for {name}"),
+        format!(
+            "Hey {name},\n\nYour one-use invite for the jam:\n\n{link}\n\n\
+Open it in a browser (Chrome, Edge or Firefox), allow the microphone, \
+headphones on. The link works exactly once and expires in about {hours} h \
+— ping me for a fresh one if it went stale.\n\n— a jamjar hub\n"
+        ),
+    )
 }
 
 /// Length-constant-time string equality: never leaks the session key
@@ -310,7 +354,7 @@ async fn serve_ws(
 }
 
 fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<Hub>> {
-    build_hub_tg(dir, token, bpm, bpi, None, String::new())
+    build_hub_tg(dir, token, bpm, bpi, None, None, String::new())
 }
 
 fn build_hub_tg(
@@ -319,6 +363,7 @@ fn build_hub_tg(
     bpm: f64,
     bpi: u32,
     tg: Option<Tg>,
+    mail: Option<Mail>,
     public_url: String,
 ) -> std::io::Result<Arc<Hub>> {
     std::fs::create_dir_all(dir)?;
@@ -344,6 +389,7 @@ fn build_hub_tg(
         stems_tx: spawn_stem_writer(dir)?,
         dir: dir.to_string(),
         tg,
+        mail,
         public_url,
         guard: std::sync::Arc::new(guard::RateGuard::new()),
     }))
@@ -609,6 +655,26 @@ fn tg_send(hub: &Hub, text: String) {
     });
 }
 
+/// One invite email through the provider API (Resend-shape JSON body).
+/// Blocking — callers hand it a helper thread and wait off-executor.
+fn mail_send(mail: &Mail, to: &str, subject: &str, text: &str) -> Result<(), String> {
+    let body = serde_json::json!({
+        "from": mail.from,
+        "to": [to],
+        "subject": subject,
+        "text": text,
+    });
+    match ureq::post(&mail.api)
+        .timeout(std::time::Duration::from_secs(10))
+        .set("Authorization", &format!("Bearer {}", mail.key))
+        .send_json(body)
+    {
+        Ok(r) if (200..300).contains(&r.status()) => Ok(()),
+        Ok(r) => Err(format!("mail provider replied HTTP {}", r.status())),
+        Err(e) => Err(format!("mail provider unreachable: {e}")),
+    }
+}
+
 /// Absolute join link for a freshly minted invite, as pushed to Telegram.
 /// What invite links and join commands advertise as the room address —
 /// the place bandmates actually reach, which on a VPS is NOT the bind
@@ -718,6 +784,15 @@ fn main() -> std::io::Result<()> {
         .filter(|s| !s.is_empty());
     let mut tg_api =
         std::env::var("JAMJAR_TG_API").unwrap_or_else(|_| "https://api.telegram.org".into());
+    // provider-API mailer: key + from required; api overridable for tests
+    let mut mail_api =
+        std::env::var("JAMJAR_MAIL_API").unwrap_or_else(|_| "https://api.resend.com/emails".into());
+    let mut mail_key: Option<String> = std::env::var("JAMJAR_MAIL_KEY")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let mut mail_from: Option<String> = std::env::var("JAMJAR_MAIL_FROM")
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut public_url: Option<String> = std::env::var("JAMJAR_PUBLIC_URL")
         .ok()
         .filter(|s| !s.is_empty());
@@ -813,6 +888,23 @@ fn main() -> std::io::Result<()> {
             }
             "--self-signed" => tls_opt = Some(true),
             "--insecure" => tls_opt = Some(false),
+            "--mail-api" => {
+                mail_api = args
+                    .next()
+                    .unwrap_or_else(|| die("--mail-api needs a value".into()))
+            }
+            "--mail-key" => {
+                mail_key = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--mail-key needs a value".into())),
+                )
+            }
+            "--mail-from" => {
+                mail_from = Some(
+                    args.next()
+                        .unwrap_or_else(|| die("--mail-from needs a value".into())),
+                )
+            }
             other => eprintln!("jamjar-hub: unknown arg: {other}"),
         }
     }
@@ -836,6 +928,15 @@ fn main() -> std::io::Result<()> {
         }),
         (None, None) => None,
         _ => die("--tg-token and --tg-chat must be given together".into()),
+    };
+    let mail = match (mail_key, mail_from) {
+        (Some(k), Some(f)) => Some(Mail {
+            api: mail_api.trim_end_matches('/').to_string(),
+            key: k,
+            from: f,
+        }),
+        (None, None) => None,
+        _ => die("--mail-key and --mail-from must be given together".into()),
     };
     let public = match (&public_url, &http_addr) {
         (Some(u), _) => u.trim_end_matches('/').to_string(),
@@ -917,7 +1018,15 @@ fn main() -> std::io::Result<()> {
         if let Some(n) = hint_note {
             eprintln!("{n}");
         }
-        let hub = build_hub_tg(&dir, &token, bpm, bpi, tg.clone(), public.clone())?;
+        let hub = build_hub_tg(
+            &dir,
+            &token,
+            bpm,
+            bpi,
+            tg.clone(),
+            mail.clone(),
+            public.clone(),
+        )?;
         if let Some(h) = &http_addr {
             let hl = tokio::net::TcpListener::bind(h).await?;
             let hub2 = hub.clone();
@@ -931,6 +1040,9 @@ fn main() -> std::io::Result<()> {
                 "jamjar session browser on {}{h}",
                 if tls.is_some() { "https://" } else { "http://" }
             );
+            if let Some(m) = &mail {
+                println!("email invites: on (via {} as {})", m.api, m.from);
+            }
             if let Some(t) = &tg {
                 println!("telegram invite push: on (chat {})", t.chat);
                 tg_send(

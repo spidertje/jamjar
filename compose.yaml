@@ -9,6 +9,10 @@ services:
     environment:
       # the session key your band types once (or uses invites instead):
       JAMJAR_TOKEN: <session-key>
+      # optional email invites via a provider API (default Resend;
+      # --mail-api/JAMJAR_MAIL_API swaps providers) — see docs/INTERNET.md:
+      # JAMJAR_MAIL_KEY: <provider-token>
+      # JAMJAR_MAIL_FROM: jam@yourdomain.example
       # optional Telegram invite push — see README:
       # JAMJAR_TG_TOKEN: <bot-token>
       # JAMJAR_TG_CHAT: <chat-id>
