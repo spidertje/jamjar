@@ -1,8 +1,13 @@
 jamjar — internet jam sessions (Linux x86_64)
 
-1. Extract:  tar xzf jamjar-linux-x86_64.tar.gz && cd jamjar-linux
-2. Run:      ./jamjar-client --url ws://HUB-IP:PORT/ --token <invite-token> --name yourname
-   (the join link you clicked already has the exact command)
-3. Headphones on. Pick audio devices when asked, or --list-devices.
+HOST — run the hub:
+  ./jamjar-hub --addr 0.0.0.0:9443 --http 0.0.0.0:9444
+  prints the join link to share (HTTP API/UI on 9444, websocket on 9443).
+  Session key: --token YOURKEY (or JAMJAR_TOKEN=...); a demo key prints a warning.
+
+PLAYER — join a jam:
+  ./jamjar-client --url ws://HUB-IP:PORT/ --token <invite-token> --name yourname
+  (the join link you clicked already has the exact command)
+  Headphones on. Pick audio devices when asked, or --list-devices.
 
 Built on a plain x86_64 Linux; needs no extra runtime (libopus bundled static).
