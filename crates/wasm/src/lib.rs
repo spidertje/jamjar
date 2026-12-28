@@ -126,6 +126,12 @@ impl JsJam {
         Ok(out.into())
     }
 
+    /// Pin the encoder rate (the hub broadcasts its --bitrate in Welcome).
+    #[wasm_bindgen(js_name = setBitrate)]
+    pub fn set_bitrate(&mut self, bps: u32) {
+        self.inner.enc.bitrate_bps = bps.clamp(16_000, 256_000) as i32;
+    }
+
     /// Encode PCM (Float32Array @48k mono) into an up-frame for interval
     /// `n`. Returns Uint8Array, ready for ws.send().
     #[wasm_bindgen(js_name = encodeFrame)]

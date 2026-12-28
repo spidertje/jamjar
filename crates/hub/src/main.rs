@@ -10,7 +10,7 @@ use jamjar_engine::{
     codec::Codec,
     frame::{self, KIND_UP},
     names::valid_name,
-    proto::{valid_grid, Msg},
+    proto::{valid_grid, Msg, PlayerNet},
     stems::StemWriter,
     Grid,
 };
@@ -34,6 +34,11 @@ mod tls;
 
 type Sink<S> = futures_util::stream::SplitSink<WebSocketStream<S>, Message>;
 type StemJob = (String, Grid, u64, Vec<f32>);
+
+/// Virtual band member fed by the hub-side backing lane (docs/LIVE-MODE
+/// neighbour: uploaded track, grid-aligned, recorded as a stem like any
+/// player). Reserved from human joins.
+pub(crate) const BACKING_NAME: &str = "backing";
 
 /// Front-end stream handed to the WS handshake: plain TCP or TLS. Keeps one
 /// connection handler for `ws://` (LAN demo) and `wss://` (internet).
@@ -127,6 +132,11 @@ struct Room {
     /// accepted where the master token is, but only for its own player name.
     invites: std::collections::HashMap<String, (String, u64)>,
     kick_tx: broadcast::Sender<(String, String)>,
+    /// latest network card per player (rtt + audio counters); drives the
+    /// room_stats broadcast and the host console
+    stats: std::collections::HashMap<String, PlayerNet>,
+    /// wire bitrate broadcast in Welcome; clients encode at this rate
+    bitrate: u32,
 }
 
 struct Hub {
@@ -144,6 +154,20 @@ struct Hub {
     public_url: String,
     /// per-IP abuse defences: failed-auth lockouts + conn caps
     guard: std::sync::Arc<guard::RateGuard>,
+    /// uploaded track streamed as the virtual player `backing`
+    backing: Mutex<Backing>,
+}
+
+/// Hub-side backing lane (borrowed from SonoBus's shared backing track,
+/// kept jamjar-style: the hub streams it on the grid like any player and
+/// every listener still mixes it themselves at their own ears).
+#[derive(Default)]
+struct Backing {
+    /// 48 kHz mono, resampled at upload; Arc so a running stream and the
+    /// lane itself coexist (stop/start replays the same take)
+    samples: std::sync::Arc<Vec<f32>>,
+    /// live stream task, if any
+    stream: Option<tokio::task::AbortHandle>,
 }
 
 #[derive(Clone)]
@@ -354,14 +378,19 @@ async fn serve_ws(
 }
 
 fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<Hub>> {
-    build_hub_tg(dir, token, bpm, bpi, None, None, String::new())
+    build_hub_tg(dir, token, bpm, bpi, 96_000, None, None, String::new())
 }
 
+/// Test/dev hub builder: everything main() can configure, in one call.
+/// Eight knobs is what an all-features session needs; callers are tests
+/// and the CLI wrapper, both far clearer than a builder dance.
+#[allow(clippy::too_many_arguments)]
 fn build_hub_tg(
     dir: &str,
     token: &str,
     bpm: f64,
     bpi: u32,
+    bitrate: u32,
     tg: Option<Tg>,
     mail: Option<Mail>,
     public_url: String,
@@ -385,6 +414,8 @@ fn build_hub_tg(
             tx,
             invites: std::collections::HashMap::new(),
             kick_tx,
+            stats: std::collections::HashMap::new(),
+            bitrate,
         }),
         stems_tx: spawn_stem_writer(dir)?,
         dir: dir.to_string(),
@@ -392,6 +423,7 @@ fn build_hub_tg(
         mail,
         public_url,
         guard: std::sync::Arc::new(guard::RateGuard::new()),
+        backing: Mutex::new(Backing::default()),
     }))
 }
 
@@ -421,6 +453,12 @@ where
     // that is not a plain ASCII slug before it is ever used
     if !valid_name(&name) {
         send_err(&mut sink, "invalid name (1-32 chars: A-Z a-z 0-9 _ -)").await;
+        return;
+    }
+    if name == BACKING_NAME {
+        // the hub injects the backing lane under this name; a human taking
+        // it would hijack the lane's stem dir and mixer card
+        send_err(&mut sink, "that name is reserved for the backing lane").await;
         return;
     }
     {
@@ -485,6 +523,7 @@ where
             bpm: r.grid.bpm,
             bpi: r.grid.bpi,
             t0_millis: r.t0_millis,
+            bitrate: r.bitrate,
         })
         .unwrap()
     };
@@ -503,11 +542,45 @@ where
             msg = src.next() => {
                 match msg {
                     Some(Ok(Message::Text(t))) => {
-                        if let Ok(Msg::Ping { t0 }) = serde_json::from_str::<Msg>(&t) {
-                            let t1 = unix_secs();
-                            let t2 = unix_secs();
-                            let pong = serde_json::to_string(&Msg::Pong { t0, t1, t2 }).unwrap();
-                            if !send(&mut sink, Message::text(pong)).await { break; }
+                        match serde_json::from_str::<Msg>(&t) {
+                            Ok(Msg::Ping { t0 }) => {
+                                let t1 = unix_secs();
+                                let t2 = unix_secs();
+                                let pong =
+                                    serde_json::to_string(&Msg::Pong { t0, t1, t2 }).unwrap();
+                                if !send(&mut sink, Message::text(pong)).await {
+                                    break;
+                                }
+                            }
+                            Ok(Msg::Stats {
+                                sent,
+                                heard,
+                                dropouts,
+                                rtt_ms,
+                            }) => {
+                                let card = PlayerNet {
+                                    name: name.clone(),
+                                    rtt_ms: rtt_ms.clamp(0.0, 30_000.0),
+                                    heard,
+                                    sent,
+                                    dropouts,
+                                };
+                                let mut r = hub.room.lock().await;
+                                r.stats.insert(name.clone(), card);
+                                // stale players (left but unacked) must not
+                                // haunt the board: only live names
+                                let mut v: Vec<PlayerNet> = r
+                                    .stats
+                                    .values()
+                                    .filter(|p| r.players.contains(&p.name))
+                                    .cloned()
+                                    .collect();
+                                v.sort_by(|a, b| a.name.cmp(&b.name));
+                                let msg =
+                                    serde_json::to_string(&Msg::RoomStats { players: v }).unwrap();
+                                r.tx.send(Message::text(msg)).ok();
+                            }
+                            _ => {}
                         }
                     }
                     Some(Ok(Message::Binary(b))) => {
@@ -555,6 +628,7 @@ where
     {
         let mut r = hub.room.lock().await;
         r.players.retain(|p| p != &name);
+        r.stats.remove(&name);
         let n = serde_json::to_string(&Msg::PlayerLeft {
             player: name.clone(),
         })
@@ -653,6 +727,121 @@ fn tg_send(hub: &Hub, text: String) {
             Err(e) => eprintln!("telegram push failed: {e}"),
         }
     });
+}
+
+/// Load a WAV into the backing lane (replaces any previous take and stops
+/// a running stream). Returns the track length for the console.
+pub(crate) async fn backing_upload(hub: &Hub, bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let (sr, pcm) = jamjar_engine::wav::parse(bytes)?;
+    let samples = jamjar_engine::wav::to_48k(sr, pcm);
+    if samples.is_empty() {
+        return Err("track is empty after decoding".into());
+    }
+    let mut b = hub.backing.lock().await;
+    if let Some(h) = b.stream.take() {
+        h.abort();
+    }
+    let secs = samples.len() as f64 / 48_000.0;
+    b.samples = std::sync::Arc::new(samples);
+    Ok(serde_json::json!({ "ok": true, "seconds": (secs * 10.0).round() / 10.0 }))
+}
+
+/// Stream the lane onto the grid: interval n goes out a few ms after
+/// boundary n, which is exactly when a client's flush lands — jam.js
+/// schedules arrivals at max(boundary, now+10 ms), so the lane lands on
+/// the beat like a human instead of a full interval early. Each pass is
+/// also written as a stem, so the multitrack contains the take.
+pub(crate) async fn backing_start(hub: &Hub) -> Result<(), String> {
+    let mut b = hub.backing.lock().await;
+    if b.stream.is_some() {
+        return Err("backing track is already playing".into());
+    }
+    if b.samples.is_empty() {
+        return Err("upload a .wav first".into());
+    }
+    let b_samples = b.samples.clone();
+    let (tx, grid, t0, bitrate, stems_tx) = {
+        let r = hub.room.lock().await;
+        (
+            r.tx.clone(),
+            r.grid,
+            r.t0_millis,
+            r.bitrate,
+            hub.stems_tx.clone(),
+        )
+    };
+    let joined = serde_json::to_string(&Msg::PlayerJoined {
+        player: BACKING_NAME.into(),
+    })
+    .unwrap();
+    tx.send(Message::text(joined)).ok();
+    println!("+ {BACKING_NAME} joined (backing lane)");
+    let handle = tokio::spawn(async move {
+        use tokio::time::{sleep_until, Instant as TInstant};
+        let frames = grid.frames_per_interval() as usize;
+        let iv = frames as f64 / 48_000.0;
+        let now = unix_secs() * 1000.0;
+        let mut n = (((now - t0 as f64) / (iv * 1000.0)).floor() as i64 + 1).max(0) as u64;
+        let n_start = n;
+        let mut codec = match Codec::with_bitrate(bitrate as i32) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("backing: opus encoder failed: {e}");
+                return;
+            }
+        };
+        loop {
+            let at = t0 as f64 / 1000.0 + n as f64 * iv + 0.004;
+            let elapsed = unix_secs();
+            if at > elapsed {
+                sleep_until(TInstant::now() + std::time::Duration::from_secs_f64(at - elapsed))
+                    .await;
+            }
+            let pos = (n - n_start) as usize * frames;
+            if pos >= b_samples.len() {
+                break; // song's over; the lane quietly leaves the room
+            }
+            let end = (pos + frames).min(b_samples.len());
+            let mut chunk = b_samples[pos..end].to_vec();
+            chunk.resize(frames, 0.0);
+            let blob = match codec.encode_interval(&chunk) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("backing: encode error: {e}");
+                    break;
+                }
+            };
+            let frame = jamjar_engine::frame::build_down(n, BACKING_NAME, &blob);
+            if tx.send(Message::binary(frame)).is_err() {
+                return; // hub is shutting down
+            }
+            stems_tx
+                .send((BACKING_NAME.to_string(), grid, n, chunk))
+                .ok();
+            n += 1;
+        }
+        let left = serde_json::to_string(&Msg::PlayerLeft {
+            player: BACKING_NAME.into(),
+        })
+        .unwrap();
+        tx.send(Message::text(left)).ok();
+    });
+    b.stream = Some(handle.abort_handle());
+    Ok(())
+}
+
+/// Stop the lane and announce its exit (mixer card disappears with it).
+pub(crate) async fn backing_stop(hub: &Hub) {
+    let mut b = hub.backing.lock().await;
+    if let Some(h) = b.stream.take() {
+        h.abort();
+        let r = hub.room.lock().await;
+        let left = serde_json::to_string(&Msg::PlayerLeft {
+            player: BACKING_NAME.into(),
+        })
+        .unwrap();
+        r.tx.send(Message::text(left)).ok();
+    }
 }
 
 /// One invite email through the provider API (Resend-shape JSON body).
@@ -806,6 +995,11 @@ fn main() -> std::io::Result<()> {
     let mut tls_opt: Option<bool> = None; // --self-signed / --insecure, last wins
     let mut key: Option<String> = None;
     let mut http_addr: Option<String> = None;
+    // wire bitrate: --bitrate accepts kbps (96) or bps (96000)
+    let mut bitrate: u32 = std::env::var("JAMJAR_BITRATE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(96_000);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--addr" => {
@@ -838,6 +1032,17 @@ fn main() -> std::io::Result<()> {
                     .parse::<u32>()
                     .unwrap_or_else(|_| die("--bpi must be an integer".into()));
                 bpi = v;
+            }
+            "--bitrate" => {
+                let v = args
+                    .next()
+                    .unwrap_or_else(|| die("--bitrate needs a value".into()))
+                    .parse::<u32>()
+                    .unwrap_or_else(|_| die("--bitrate must be an integer".into()));
+                bitrate = if (16..=256).contains(&v) { v * 1000 } else { v };
+                if !(16_000..=256_000).contains(&bitrate) {
+                    die("--bitrate must be 16..256 (kbps) or 16000..256000 (bps)".into());
+                }
             }
             "--cert" => {
                 cert = Some(
@@ -1023,6 +1228,7 @@ fn main() -> std::io::Result<()> {
             &token,
             bpm,
             bpi,
+            bitrate,
             tg.clone(),
             mail.clone(),
             public.clone(),

@@ -210,6 +210,13 @@ export class JsJam {
         wasm.__wbg_jsjam_free(ptr, 0);
     }
     /**
+     * Pin the encoder rate (the hub broadcasts its --bitrate in Welcome).
+     * @param {number} bps
+     */
+    setBitrate(bps) {
+        wasm.jsjam_setBitrate(this.__wbg_ptr, bps);
+    }
+    /**
      * Parse one binary down-frame and decode its payload to PCM.
      * Returns `{ n, player, pcm }` (Float32Array @48k mono, `frames`
      * samples exactly — the caller knows the grid).

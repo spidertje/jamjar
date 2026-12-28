@@ -133,8 +133,9 @@ async fn handle<S>(
         (Some(m), Some(p)) => (m.to_string(), p.to_string()),
         _ => return,
     };
-    // POST bodies (admin API) are tiny JSON with a Content-Length
-    let req_body = if method == "POST" {
+    // POST bodies: admin API is tiny JSON; the backing-lane upload is raw
+    // bytes (WAV) and gets its own, much larger, size cap
+    let req_body: Vec<u8> = if method == "POST" {
         let clen = head
             .lines()
             .find_map(|l| {
@@ -143,7 +144,12 @@ async fn handle<S>(
                     .and_then(|v| v.trim().parse::<usize>().ok())
             })
             .unwrap_or(0);
-        if clen == 0 || clen > 8192 {
+        let cap = if path.starts_with("/api/backing/upload") {
+            64 * 1024 * 1024
+        } else {
+            8192
+        };
+        if clen == 0 || clen > cap {
             return respond(&mut stream, 400, "text/plain", b"bad body").await;
         }
         // bytes already buffered past the header end
@@ -154,7 +160,7 @@ async fn handle<S>(
             + 4;
         let mut body = buf[hdr_end..filled].to_vec();
         while body.len() < clen {
-            let mut tmp = [0u8; 1024];
+            let mut tmp = [0u8; 65536];
             let n = match tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 stream.read(&mut tmp),
@@ -167,9 +173,10 @@ async fn handle<S>(
             };
             body.extend_from_slice(&tmp[..n]);
         }
-        String::from_utf8_lossy(&body[..body.len().min(clen)]).to_string()
+        body.truncate(clen);
+        body
     } else {
-        String::new()
+        Vec::new()
     };
     let (status, ctype, body) = route(&hub, &method, &path, &req_body, &ws_hint, &ip).await;
     respond(&mut stream, status, ctype, &body).await;
@@ -206,20 +213,47 @@ pub async fn route(
     hub: &Hub,
     method: &str,
     path: &str,
-    body: &str,
+    body: &[u8],
     ws_hint: &str,
     ip: &str,
 ) -> (u16, &'static str, Vec<u8>) {
+    let (path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path, ""),
+    };
     if method == "POST" {
+        // per-listener mixer memory is the one keyless POST: a jam player
+        // has no host key but should keep their mix across devices. Size
+        // capped (8 KB), name slug-validated, file overwritten per name.
+        if path == "/api/mix" {
+            return save_mix(hub, body).await;
+        }
+        // raw WAV body leaves no room for a JSON key: it rides the query
+        if path == "/api/backing/upload" {
+            let key = url_param(query, "key");
+            if !crate::ct_eq(&key, &hub.room.lock().await.token) {
+                hub.guard.fail(ip);
+                return (
+                    401,
+                    "application/json",
+                    b"{\"error\":\"host key required\"}".to_vec(),
+                );
+            }
+            hub.guard.ok(ip);
+            return match crate::backing_upload(hub, body).await {
+                Ok(v) => (200, "application/json", v.to_string().into_bytes()),
+                Err(e) => (
+                    400,
+                    "application/json",
+                    serde_json::json!({ "error": e }).to_string().into_bytes(),
+                ),
+            };
+        }
         return admin(hub, path, body, ws_hint, ip).await;
     }
     if method != "GET" {
         return (405, "text/plain", b"GET/POST only".to_vec());
     }
-    let (path, query) = match path.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (path, ""),
-    };
     match path {
         "/" | "/index.html" => (200, "text/html; charset=utf-8", PAGE.as_bytes().to_vec()),
         "/qr.js" => (
@@ -228,6 +262,7 @@ pub async fn route(
             include_str!("../assets/qrcode.js").as_bytes().to_vec(),
         ),
         "/api/state" => (200, "application/json", state_json(hub, ws_hint).await),
+        "/api/mix" => load_mix(hub, query),
         "/join" => join_page(query),
         "/jam" => (200, "text/html; charset=utf-8", JAMPAGE.as_bytes().to_vec()),
         "/jam.js" => (
@@ -312,6 +347,24 @@ async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
         // live players list wins over the last-written manifest
         if let Some(obj) = l.as_object_mut() {
             obj.insert("players".into(), serde_json::json!(live_players));
+            let r = hub.room.lock().await;
+            let mut net: Vec<&jamjar_engine::proto::PlayerNet> = r
+                .stats
+                .values()
+                .filter(|pn| live_players.contains(&pn.name))
+                .collect();
+            net.sort_by(|a, b| a.name.cmp(&b.name));
+            obj.insert("net".into(), serde_json::json!(net));
+            obj.insert("bitrate".into(), serde_json::json!(r.bitrate));
+            let b = hub.backing.lock().await;
+            obj.insert(
+                "backing".into(),
+                serde_json::json!({
+                    "loaded": !b.samples.is_empty(),
+                    "playing": b.stream.is_some(),
+                    "seconds": (b.samples.len() as f64 / 48_000.0 * 10.0).round() / 10.0,
+                }),
+            );
         }
     }
     let grid = {
@@ -532,7 +585,7 @@ fn join_page(query: &str) -> (u16, &'static str, Vec<u8>) {
 async fn admin(
     hub: &Hub,
     path: &str,
-    body: &str,
+    body: &[u8],
     ws_hint: &str,
     ip: &str,
 ) -> (u16, &'static str, Vec<u8>) {
@@ -543,7 +596,8 @@ async fn admin(
             format!("{{\"error\":\"too many failed attempts; retry in {secs}s\"}}").into_bytes(),
         );
     }
-    let j: serde_json::Value = match serde_json::from_str(body) {
+    let body_text = String::from_utf8_lossy(body);
+    let j: serde_json::Value = match serde_json::from_str(&body_text) {
         Ok(v) => v,
         Err(_) => {
             return (
@@ -684,6 +738,18 @@ async fn admin(
                 )
             }
         }
+        "/api/backing/start" => match crate::backing_start(hub).await {
+            Ok(()) => json(serde_json::json!({"ok": true})),
+            Err(e) => (
+                409,
+                "application/json",
+                serde_json::json!({ "error": e }).to_string().into_bytes(),
+            ),
+        },
+        "/api/backing/stop" => {
+            crate::backing_stop(hub).await;
+            json(serde_json::json!({"ok": true}))
+        }
         _ => (
             404,
             "application/json",
@@ -708,6 +774,17 @@ button{font:inherit;padding:12px 22px;border-radius:10px;border:0;
  background:#7bd88f;color:#10231a;font-weight:600;cursor:pointer}
 button:disabled{opacity:.5}
 #st{margin-top:14px;color:#9aa4ae}
+#ctl{margin-top:18px;background:#1c2027;border:1px solid #2a303a;border-radius:12px;
+ padding:12px 14px;text-align:left}
+.mrow{display:flex;align-items:center;gap:10px;color:#9aa4ae;font-size:14px}
+.mrow input[type=range]{width:150px}
+#mixer{margin-top:8px;border-top:1px solid #2a303a;padding-top:8px}
+.mxrow{display:grid;grid-template-columns:84px 1fr 1fr 24px;gap:10px;align-items:center}
+.mxn{color:#cdd6e0;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#net{margin-top:12px;color:#9aa4ae;font-size:13px}
+#net .ok{color:#7bd88f}#net .mid{color:#e8c051}#net .bad{color:#ff7b72}
+#late{margin-top:8px;color:#e8c051;font-size:13px}
+input[type=range]{accent-color:#7bd88f}
 </style>
 </head>
 <body>
@@ -722,6 +799,16 @@ button:disabled{opacity:.5}
   two-way jamming use the host&rsquo;s https link (current hubs have it on by
   default) or open the jam through localhost.</p>
  <script>if (!window.isSecureContext) document.getElementById('warn').hidden = false;</script>
+ <div id="ctl" hidden>
+  <div class="mrow"><span>reverb</span>
+   <input id="rv" type="range" min="0" max="1" step="0.05" value="0"
+    title="listener-side room reverb (others still hear you dry)"></div>
+  <div class="mrow"><span>noise gate</span>
+   <input id="gate" type="checkbox" title="mute the mic below -50 dBFS (room bleed stays out of the stems)"></div>
+  <div id="mixer"></div>
+ </div>
+ <p id="late" hidden>catching up&hellip;</p>
+ <p id="net"></p>
 </main>
 <script type="module" src="/jam.js"></script>
 </body>
@@ -928,6 +1015,112 @@ render();
 </script>
 </main></html>"##;
 
+/// Per-listener mixer memory lives next to the sessions (one small JSON
+/// per player name) so a mixer card follows the name across devices.
+fn mix_file(hub: &Hub, name: &str) -> Option<std::path::PathBuf> {
+    if !jamjar_engine::names::valid_name(name) {
+        return None;
+    }
+    let root = std::path::Path::new(&hub.dir);
+    let root = root.parent().unwrap_or(root);
+    Some(root.join(format!("mix-{name}.json")))
+}
+
+fn load_mix(hub: &Hub, query: &str) -> (u16, &'static str, Vec<u8>) {
+    let name = url_param(query, "n");
+    match mix_file(hub, &name).and_then(|f| std::fs::read(f).ok()) {
+        Some(b) => (200, "application/json", b),
+        None => (404, "application/json", b"{\"mix\":{}}".to_vec()),
+    }
+}
+
+async fn save_mix(hub: &Hub, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+    if body.len() > 8192 {
+        return (
+            413,
+            "application/json",
+            b"{\"error\":\"mix too large\"}".to_vec(),
+        );
+    }
+    let text = String::from_utf8_lossy(body).to_string();
+    let j: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                400,
+                "application/json",
+                b"{\"error\":\"bad json\"}".to_vec(),
+            )
+        }
+    };
+    let name = j.get("name").and_then(|n| n.as_str()).unwrap_or("");
+    let Some(path) = mix_file(hub, name) else {
+        return (
+            400,
+            "application/json",
+            b"{\"error\":\"bad name\"}".to_vec(),
+        );
+    };
+    let Some(mix) = j.get("mix") else {
+        return (400, "application/json", b"{\"error\":\"no mix\"}".to_vec());
+    };
+    let out = serde_json::to_vec(mix).unwrap_or_default();
+    if out.len() > 8192 {
+        return (
+            413,
+            "application/json",
+            b"{\"error\":\"mix too large\"}".to_vec(),
+        );
+    }
+    match std::fs::write(&path, out) {
+        Ok(()) => (200, "application/json", b"{\"ok\":true}".to_vec()),
+        Err(_) => (
+            500,
+            "application/json",
+            b"{\"error\":\"could not store mix\"}".to_vec(),
+        ),
+    }
+}
+
+fn url_param(query: &str, key: &str) -> String {
+    for kv in query.split('&') {
+        let mut it = kv.splitn(2, '=');
+        if it.next() == Some(key) {
+            return percent_decode(it.next().unwrap_or(""));
+        }
+    }
+    String::new()
+}
+
+fn percent_decode(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    i += 3;
+                } else {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 const PAGE: &str = r##"<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1042,6 +1235,12 @@ function render(st){
    ${p.length?`<div class="chips">${p.map(x=>`<span class="chip"><span class="dot"></span>${esc(x)}<button class="needs-host" title="remove from session" onclick="kickPlayer('${esc(x)}')">remove</button></span>`).join('')}</div>`:''}
    <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}">download recording (.zip)</a></div>
    <div class="hint2">all tracks + the click, aligned &mdash; drop them into any DAW. folder: ${esc(st.live.name)}</div>
+   <div class="row" style="margin-top:10px;gap:8px;display:flex;align-items:center;flex-wrap:wrap">
+    <input id="bfile" type="file" accept=".wav" style="color:var(--mu);font-size:12.5px;max-width:220px">
+    <button class="btn sec needs-host" onclick="bUpload()">upload backing track</button>
+    ${(st.live.backing&&st.live.backing.loaded)?`<button class="btn needs-host" onclick="bToggle(${st.live.backing.playing})">${st.live.backing.playing?'stop':'start'} backing (${st.live.backing.seconds}s)</button>`:''}
+   </div>
+   <div class="hint2">shared click-track streamed on the grid as &lsquo;backing&rsquo; &mdash; everyone hears it, and it lands in the multitrack</div>
   </div>`;
  } else live.innerHTML='';
  const box=document.getElementById('sessions');
@@ -1070,6 +1269,13 @@ async function api(p,obj){
  return await r.json().catch(()=>({error:'request failed'}))
 }
 async function kickPlayer(nm){const r=await api('/api/kick',{name:nm});if(r.error)alert(r.error);refresh()}
+async function bUpload(){const f=document.getElementById('bfile').files[0];
+ if(!f)return alert('pick a .wav first');
+ const r=await fetch('/api/backing/upload?key='+encodeURIComponent(getKey()),{method:'POST',body:f});
+ const j=await r.json().catch(()=>({error:'upload failed'}));
+ if(j.error)alert(j.error);else alert('backing loaded: '+j.seconds+' s');refresh()}
+async function bToggle(playing){const r=await api('/api/backing/'+(playing?'stop':'start'),{});
+ if(r.error)alert(r.error);refresh()}
 async function mkinvite(){
  const nm=document.getElementById('iname').value.trim();
  if(!nm)return alert('give the player a name first');
@@ -1231,6 +1437,7 @@ mod ui_tests {
             "secret",
             120.0,
             4,
+            96_000,
             Some(Tg {
                 token: "tok".into(),
                 chat: "4242".into(),
@@ -1313,6 +1520,7 @@ mod ui_tests {
             "secret",
             120.0,
             4,
+            96_000,
             None,
             Some(Mail {
                 from: "jam@hub.test".into(),
@@ -1396,11 +1604,11 @@ mod ui_tests {
         mk_session(&rec);
         let hub = build_hub(cur.to_str().unwrap(), "tok", 120.0, 4).unwrap();
 
-        let (st, _, body) = route(&hub, "GET", "/", "", "127.0.0.1:0", "testip").await;
+        let (st, _, body) = route(&hub, "GET", "/", b"", "127.0.0.1:0", "testip").await;
         assert_eq!(st, 200);
         assert!(String::from_utf8_lossy(&body).contains("<title>jamjar"));
 
-        let (st, _, body) = route(&hub, "GET", "/api/state", "", "127.0.0.1:0", "testip").await;
+        let (st, _, body) = route(&hub, "GET", "/api/state", b"", "127.0.0.1:0", "testip").await;
         let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(st, 200);
         assert_eq!(j["live"]["name"], "uicurr");
@@ -1420,15 +1628,16 @@ mod ui_tests {
             "/preview/%2e%2e",
             "/bundle/a%00b",
         ] {
-            let (st, _, _) = route(&hub, "GET", bad, "", "127.0.0.1:0", "testip").await;
+            let (st, _, _) = route(&hub, "GET", bad, b"", "127.0.0.1:0", "testip").await;
             assert!(st == 400 || st == 404, "{bad} -> {st}");
         }
 
         // on-demand packaging produces a real zip + preview
-        let (st, _, body) = route(&hub, "GET", "/bundle/uicurr", "", "127.0.0.1:0", "testip").await;
+        let (st, _, body) =
+            route(&hub, "GET", "/bundle/uicurr", b"", "127.0.0.1:0", "testip").await;
         assert_eq!(st, 200);
         assert_eq!(&body[..2], b"PK", "zip magic");
-        let (st, ct, _) = route(&hub, "GET", "/preview/uicurr", "", "127.0.0.1:0", "testip").await;
+        let (st, ct, _) = route(&hub, "GET", "/preview/uicurr", b"", "127.0.0.1:0", "testip").await;
         assert_eq!((st, ct), (200, "audio/wav"));
 
         std::fs::remove_dir_all(&root).ok();
@@ -1439,7 +1648,7 @@ mod ui_tests {
     }
 
     async fn post_ip(hub: &Hub, path: &str, body: &str, ip: &str) -> (u16, String) {
-        let (st, _, b) = route(hub, "POST", path, body, "127.0.0.1:9443", ip).await;
+        let (st, _, b) = route(hub, "POST", path, body.as_bytes(), "127.0.0.1:9443", ip).await;
         (st, String::from_utf8_lossy(&b).into_owned())
     }
 
@@ -1523,7 +1732,7 @@ mod ui_tests {
             &hub,
             "GET",
             "/join?u=jam.example:9443&t=qwertyuiop&n=dave",
-            "",
+            b"",
             "x",
             "testip",
         )
@@ -1539,7 +1748,7 @@ mod ui_tests {
             &hub,
             "GET",
             "/join?u=evil.com/%2Fx/&t=short",
-            "",
+            b"",
             "x",
             "testip",
         )
@@ -1549,7 +1758,7 @@ mod ui_tests {
             &hub,
             "GET",
             "/join?u=a.b:1&t=qwertyuiop&n=%3Cscript%3E",
-            "",
+            b"",
             "x",
             "testip",
         )

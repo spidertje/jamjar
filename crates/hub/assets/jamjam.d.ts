@@ -3,6 +3,10 @@
 export class JsJam {
   free(): void;
   /**
+   * Pin the encoder rate (the hub broadcasts its --bitrate in Welcome).
+   */
+  setBitrate(bps: number): void;
+  /**
    * Parse one binary down-frame and decode its payload to PCM.
    * Returns `{ n, player, pcm }` (Float32Array @48k mono, `frames`
    * samples exactly — the caller knows the grid).
@@ -24,6 +28,7 @@ export interface InitOutput {
   readonly jsjam_decodeFrame: (a: number, b: number, c: number, d: number) => [number, number, number];
   readonly jsjam_encodeFrame: (a: number, b: number, c: number, d: number) => [number, number, number];
   readonly jsjam_new: () => [number, number, number];
+  readonly jsjam_setBitrate: (a: number, b: number) => void;
   readonly __wbindgen_exn_store: (a: number) => void;
   readonly __externref_table_alloc: () => number;
   readonly __wbindgen_export_2: WebAssembly.Table;

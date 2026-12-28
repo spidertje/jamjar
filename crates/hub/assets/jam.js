@@ -17,10 +17,23 @@ const WORKLET = `class Cap extends AudioWorkletProcessor {
 }
 registerProcessor('jamcap', Cap);`;
 
-let jam, ws, ctx, master;
+let jam, ws, ctx, master, revSend, rev;
 let offset = 0, t0 = 0, bpm = 120, bpi = 4, iv = 2, frames = 9600;
 let started = false, closed = false, pongs = [];
 let nextBeat = 0, bucketN = -1, micPos = 0, micBucket = null;
+let bitrate = 96000;
+// listener-side mixer: per remote player {vol, pan, mute}, my own card
+// saved on the hub (survives device switches) and in localStorage
+const mix = { vol: {}, pan: {}, mute: {} };
+const chan = new Map(); // player -> {gain, pan}
+// network story
+let sent = 0, heard = 0, dropouts = 0, rttMs = 0;
+let lastDrop = 0, catchTimer = 0;
+
+// hub-side valid_name restricts players to [A-Za-z0-9_-], but the page is
+// also reachable with an attacker-chosen ?n=, so never trust it raw
+const esc = (v) => String(v).replace(/[&<>"]/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 function wsUrl() { return (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + ADDR + '/'; }
 
@@ -33,11 +46,26 @@ async function join() {
   if (ctx.sampleRate !== 48000) {
     st.textContent = 'this device runs audio at ' + ctx.sampleRate +
       ' Hz; jamjar needs 48000 Hz.';
+    $('go').disabled = false;
     return;
   }
   master = ctx.createGain();
   master.gain.value = 0.9;
   master.connect(ctx.destination);
+  // master reverb send: one synth IR, listener-side only (stems stay dry)
+  rev = ctx.createConvolver();
+  const irLen = Math.floor(ctx.sampleRate * 1.4);
+  const ir = ctx.createBuffer(2, irLen, ctx.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const d = ir.getChannelData(c);
+    for (let i = 0; i < irLen; i++)
+      d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / irLen, 2.6);
+  }
+  rev.buffer = ir;
+  revSend = ctx.createGain();
+  revSend.gain.value = 0;
+  master.connect(revSend); revSend.connect(rev); rev.connect(ctx.destination);
+  loadMixPrefs();
   st.textContent = 'connecting…';
   ws = new WebSocket(wsUrl());
   ws.binaryType = 'arraybuffer';
@@ -49,6 +77,7 @@ async function join() {
       if (m.type === 'welcome') onWelcome(m);
       else if (m.type === 'pong')
         pongs.push({ t0: m.t0, t1: m.t1, t2: m.t2, t3: Date.now() / 1000 });
+      else if (m.type === 'room_stats') drawNet(m.players);
       else if (m.type === 'error') st.textContent = 'hub says: ' + m.why;
       else if (m.type === 'kick') st.textContent = 'kicked: ' + (m.why || '');
     } else if (started) {
@@ -62,6 +91,7 @@ async function join() {
 
 async function onWelcome(m) {
   bpm = m.bpm; bpi = m.bpi; t0 = m.t0_millis;
+  bitrate = m.bitrate || 96000;
   iv = bpi * 60 / bpm;
   frames = Math.round(iv * 48000);
   st.textContent = 'syncing clocks\u2026';
@@ -72,9 +102,13 @@ async function onWelcome(m) {
   micBucket = new Float32Array(frames);
   micPos = 0;
   setInterval(tick, 250);
+  setInterval(pumpNet, 5000);
+  buildMixer(m.players || []);
+  try { fetchMix(); } catch (e) {}
   st.textContent = 'in session as ' + NAME + (TONE ? ' [test tone]' : '') +
     ' \u2014 play when the click starts';
   $('stop').hidden = false;
+  $('ctl').hidden = false;
   // capture is best-effort: without it we still hear everyone (listen-only),
   // and a failure here must never strand the status text above.
   try { startCapture(); } catch (e) { micDenied(e); }
@@ -85,29 +119,192 @@ async function syncClocks() {
     ws.send(JSON.stringify({ type: 'ping', t0: Date.now() / 1000 }));
     await new Promise((r) => setTimeout(r, 120));
   }
+  pumpRtt();
+}
+
+// newest pong pair wins; the hub stamps both ends so clock skew cancels
+function pumpRtt() {
   let best = null;
   for (const s of pongs) {
     const delay = (s.t3 - s.t0) - (s.t2 - s.t1);
-    if (!best || delay < best.delay)
-      best = { delay, off: ((s.t1 - s.t0) + (s.t2 - s.t3)) / 2 };
+    const cand = { delay, off: ((s.t1 - s.t0) + (s.t2 - s.t3)) / 2 };
+    if (!best || delay < best.delay) best = cand;
   }
-  if (best) offset = best.off;
+  if (best) {
+    rttMs = Math.max(0, best.delay * 1000);
+    // the offset estimate only comes from the initial sync burst; later
+    // pings refresh RTT without nudging the grid clock
+    if (!started) offset = best.off;
+  }
   pongs.length = 0;
+}
+
+function pumpNet() {
+  if (!started) return;
+  ws.send(JSON.stringify({ type: 'stats', sent, heard, dropouts, rtt_ms: rttMs }));
+  ws.send(JSON.stringify({ type: 'ping', t0: Date.now() / 1000 }));
+  setTimeout(pumpRtt, 400);
+}
+
+function drawNet(players) {
+  const others = (players || [])
+    .filter((p) => p.name !== NAME)
+    .map((p) => {
+      const cls = p.rtt_ms > 400 ? 'bad' : p.rtt_ms > 180 ? 'mid' : 'ok';
+      return '<span class="' + cls + '">' + esc(p.name) + ' ' +
+        p.rtt_ms.toFixed(0) + 'ms' +
+        (p.dropouts > 3 ? ' \u22a1' + p.dropouts : '') + '</span>';
+    }).join(' \u00b7 ');
+  $('net').dataset.others = others;
+  $('net').textContent = '';
+  $('net').insertAdjacentHTML('beforeend',
+    'me ' + rttMs.toFixed(0) + ' ms' + (others ? ' \u00b7 ' : ''));
+  $('net').insertAdjacentHTML('beforeend', others);
 }
 
 const hubNow = () => Date.now() / 1000 + offset;
 // audio-clock time for a unix-wall timestamp, evaluated now
 const atOf = (unixSec) => unixSec - offset + (ctx.currentTime - Date.now() / 1000);
 
+function chanFor(player) {
+  let c = chan.get(player);
+  if (!c) {
+    c = { gain: ctx.createGain(), pan: ctx.createStereoPanner() };
+    c.gain.gain.value = mix.vol[player] ?? 1;
+    c.pan.pan.value = mix.pan[player] ?? 0;
+    if (mix.mute[player]) c.gain.gain.value = 0;
+    c.gain.connect(c.pan); c.pan.connect(master);
+    chan.set(player, c);
+    addMixRow(player);
+  }
+  return c;
+}
+
 function play({ n, player, pcm }) {
-  const at = atOf(t0 / 1000 + n * iv);
-  if (at < ctx.currentTime - 0.25) return; // older than the one-interval grace
+  // The audio of interval n is finished being captured AT boundary n+1,
+  // so it can only be heard during window n+1 — the native client mixes
+  // the previous interval into the current one (client/main.rs play()).
+  // Scheduling at boundary n would drop every single arrival.
+  const at = atOf(t0 / 1000 + (n + 1) * iv);
+  if (at < ctx.currentTime - 0.25) {
+    // older than the one-interval grace: too late to place on the grid
+    dropouts++;
+    if (dropouts > lastDrop) {
+      lastDrop = dropouts;
+      $('late').hidden = false;
+      clearTimeout(catchTimer);
+      catchTimer = setTimeout(() => { $('late').hidden = true; }, 4000);
+    }
+    return;
+  }
   const buf = ctx.createBuffer(1, pcm.length, 48000);
   buf.copyToChannel(pcm, 0);
   const src = ctx.createBufferSource();
   src.buffer = buf;
-  src.connect(master);
+  src.connect(chanFor(player).gain);
   src.start(Math.max(at, ctx.currentTime + 0.01));
+  heard++;
+}
+
+// ---- listener mixer ----
+function buildMixer(players) {
+  $('rv').addEventListener('input', () => {
+    revSend.gain.value = Math.pow(parseFloat($('rv').value), 2);
+    saveMixPrefs();
+  });
+  $('gate').addEventListener('change', saveMixPrefs);
+  (players || []).forEach(addMixRow);
+}
+
+function addMixRow(player) {
+  if (document.getElementById('mx-' + player) || player === NAME) return;
+  const row = document.createElement('div');
+  row.className = 'mxrow';
+  row.id = 'mx-' + player;
+  row.innerHTML = '<span class="mxn">' + esc(player) + '</span>' +
+    '<input type="range" min="0" max="1.5" step="0.05" title="volume">' +
+    '<input type="range" min="-1" max="1" step="0.1" title="pan L/R">' +
+    '<label title="mute"><input type="checkbox"></label>';
+  const [vol, pan, mute] = row.querySelectorAll('input');
+  vol.value = mix.vol[player] ?? 1;
+  pan.value = mix.pan[player] ?? 0;
+  mute.checked = !!mix.mute[player];
+  const apply = () => {
+    const c = chan.get(player);
+    if (c) {
+      c.gain.gain.value = mute.checked ? 0 : parseFloat(vol.value);
+      c.pan.pan.value = parseFloat(pan.value);
+    }
+    mix.vol[player] = parseFloat(vol.value);
+    mix.pan[player] = parseFloat(pan.value);
+    mix.mute[player] = mute.checked;
+    saveMixPrefs();
+  };
+  vol.addEventListener('input', apply);
+  pan.addEventListener('input', apply);
+  mute.addEventListener('input', apply);
+  if (mix.mute[player] && chan.get(player))
+    chan.get(player).gain.gain.value = 0;
+  $('mixer').append(row);
+}
+
+// mix memory: localStorage first (instant), hub copy wins across devices
+let mixSyncT = 0;
+function loadMixPrefs() {
+  try {
+    const m = JSON.parse(localStorage.getItem('jamjar-mix-' + NAME) || 'null');
+    if (m) {
+      Object.assign(mix.vol, m.vol || {});
+      Object.assign(mix.pan, m.pan || {});
+      Object.assign(mix.mute, m.mute || {});
+      if (typeof m.rev === 'number') { $('rv').value = Math.sqrt(m.rev); revSend.gain.value = m.rev; }
+      if (typeof m.gate === 'number') $('gate').checked = m.gate > 0;
+    }
+  } catch (e) {}
+}
+function saveMixPrefs() {
+  const out = {
+    vol: mix.vol, pan: mix.pan, mute: mix.mute,
+    rev: Math.pow(parseFloat($('rv').value || 0), 2),
+    gate: $('gate').checked ? -50 : 0,
+  };
+  try { localStorage.setItem('jamjar-mix-' + NAME, JSON.stringify(out)); }
+  catch (e) {}
+  clearTimeout(mixSyncT);
+  mixSyncT = setTimeout(() => {
+    // hub copy: the mix follows the name, not the device
+    fetch('/api/mix', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: NAME, mix: out }),
+    }).catch(() => {});
+  }, 1200);
+}
+async function fetchMix() {
+  try {
+    const r = await fetch('/api/mix?n=' + encodeURIComponent(NAME));
+    if (r.ok) {
+      const m = await r.json();
+      if (m && (m.vol || m.pan || m.mute)) {
+        Object.assign(mix.vol, m.vol || {});
+        Object.assign(mix.pan, m.pan || {});
+        Object.assign(mix.mute, m.mute || {});
+        if (typeof m.rev === 'number') { $('rv').value = Math.sqrt(m.rev); revSend.gain.value = m.rev; }
+        if (typeof m.gate === 'number') $('gate').checked = m.gate > 0;
+        // re-apply onto existing rows
+        for (const [p, c] of chan) {
+          c.gain.gain.value = mix.mute[p] ? 0 : (mix.vol[p] ?? 1);
+          c.pan.pan.value = mix.pan[p] ?? 0;
+          const row = document.getElementById('mx-' + p);
+          if (row) {
+            const [v, q, mu] = row.querySelectorAll('input');
+            v.value = mix.vol[p] ?? 1; q.value = mix.pan[p] ?? 0;
+            mu.checked = !!mix.mute[p];
+          }
+        }
+      }
+    }
+  } catch (e) {}
 }
 
 function tick() {
@@ -171,7 +368,24 @@ function startCapture() {
     .catch((e) => micDenied(e));
 }
 
+// capture-side noise gate (-50 dBFS): keeps room bleed and talkback out
+// of the stems; mirrors jamjar_engine::gate one knob at a time
+let gateEnv = 0;
+function gateChunk(f) {
+  if (!$('gate') || !$('gate').checked) { gateEnv = 1; return; }
+  const thr = Math.pow(10, -50 / 20);
+  const a = Math.exp(-1 / (0.010 * 48000));
+  const r = Math.exp(-1 / (0.180 * 48000));
+  for (let i = 0; i < f.length; i++) {
+    const target = Math.abs(f[i]) > thr ? 1 : 0;
+    const c = target > gateEnv ? a : r;
+    gateEnv += (target - gateEnv) * (1 - c);
+    f[i] *= gateEnv;
+  }
+}
+
 function pushChunk(chunk) {
+  gateChunk(chunk);
   const cur = bucketIndex();
   if (cur !== bucketN) {
     flush(bucketN);
@@ -188,7 +402,9 @@ function pushChunk(chunk) {
 function flush(n) {
   if (n < 0 || micPos <= 0 || !ws || ws.readyState !== 1) return;
   try {
+    jam.setBitrate(bitrate);
     ws.send(jam.encodeFrame(micBucket, n));
+    sent++;
   } catch (e) {
     console.warn('encode', e);
   }
