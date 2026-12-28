@@ -44,6 +44,8 @@ struct Args {
     devices: bool,
     /// PEM file whose CA chain alone is trusted (jamjar self-signed hubs)
     ca: Option<String>,
+    /// noise-gate threshold in dBFS for the capture path (None = off)
+    gate: Option<f64>,
 }
 
 /// A rustls client config trusting ONLY the CA file given by --ca/JAMJAR_CA
@@ -88,6 +90,10 @@ fn parse_args() -> Args {
             .or_else(|_| std::env::var("JJ_CA"))
             .ok()
             .filter(|s| !s.is_empty()),
+        gate: std::env::var("JAMJAR_GATE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|db: &f64| (-90.0..=-20.0).contains(db)),
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -99,11 +105,22 @@ fn parse_args() -> Args {
             "--out" => a.output = it.next(),
             "--devices" => a.devices = true,
             "--ca" => a.ca = Some(it.next().expect("--ca")),
+            "--gate" => {
+                a.gate = Some(
+                    it.next()
+                        .expect("--gate")
+                        .parse::<f64>()
+                        .expect("--gate takes a dBFS number, e.g. -50"),
+                )
+            }
             "--help" | "-h" => {
                 println!(
                     r#"usage: jamjar-client [--name NAME] [--url ws://HOST:PORT]
                        [--in "dev name|#N"] [--out "dev name|#N"] [--devices]
-                       [--ca CA.pem]
+                       [--ca CA.pem] [--gate -50]
+
+  --gate DBFS mute the mic below that level (e.g. -50) so room bleed
+              and talkback never reach the stems (env JAMJAR_GATE)
 
   --devices   list numbered audio devices and exit
   --in/--out  device number from --devices, or a name substring
@@ -151,10 +168,19 @@ struct AudioState {
     dropouts: u64,
 
     received: HashMap<(String, u64), Vec<f32>>,
+    gate: Option<jamjar_engine::gate::Gate>,
 }
 
 impl AudioState {
     fn capture(&mut self, mono: &[f32]) {
+        let mut gated;
+        let mono = if let Some(g) = &mut self.gate {
+            gated = mono.to_vec();
+            g.process(&mut gated);
+            gated.as_slice()
+        } else {
+            mono
+        };
         let fpi = self.grid.frames_per_interval();
         for &s in mono {
             let n = self.grid.interval_at(self.in_anchor + self.in_counter);
@@ -453,7 +479,7 @@ fn main() -> Result<(), String> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
 
     // ---------- connect + join + clock-sync ----------
-    let (bpm, bpi, t0_millis, sync, mut sink, mut src) = rt.block_on(async {
+    let (bpm, bpi, t0_millis, bitrate, sync, mut sink, mut src) = rt.block_on(async {
         use tokio_tungstenite::connect_async;
         use tokio_tungstenite::tungstenite::Message;
         let (ws, _) = match &args.ca {
@@ -479,14 +505,15 @@ fn main() -> Result<(), String> {
         sink.send(Message::text(serde_json::to_string(&join).unwrap()))
             .await
             .map_err(|e| e.to_string())?;
-        let (bpm, bpi, t0_millis) = match src.next().await {
+        let (bpm, bpi, t0_millis, bitrate) = match src.next().await {
             Some(Ok(Message::Text(t))) => match serde_json::from_str::<Msg>(&t) {
                 Ok(Msg::Welcome {
                     bpm,
                     bpi,
                     t0_millis,
+                    bitrate,
                     ..
-                }) => (bpm, bpi, t0_millis),
+                }) => (bpm, bpi, t0_millis, bitrate),
                 Ok(Msg::Error { why }) => return Err(why),
                 _ => return Err("unexpected welcome".into()),
             },
@@ -516,7 +543,7 @@ fn main() -> Result<(), String> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let sync = estimate(&samples).ok_or("no pong samples")?;
-        Ok::<_, String>((bpm, bpi, t0_millis, sync, sink, src))
+        Ok::<_, String>((bpm, bpi, t0_millis, bitrate, sync, sink, src))
     })?;
 
     let grid = Grid {
@@ -561,6 +588,9 @@ fn main() -> Result<(), String> {
         heard: 0,
         dropouts: 0,
         received: HashMap::new(),
+        gate: args
+            .gate
+            .map(|db| jamjar_engine::gate::Gate::new(db, in_cfg.sample_rate().0)),
     }));
     // init playback cursor
     {
@@ -660,9 +690,13 @@ fn main() -> Result<(), String> {
     // ---------- net loop ----------
     rt.block_on(async move {
         use tokio_tungstenite::tungstenite::Message;
-        let mut codec = Codec::new().expect("opus");
+        let mut codec = Codec::with_bitrate(bitrate as i32).expect("opus");
         let started = std::time::Instant::now();
         let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        // rolling RTT: ping every 5 s, report the last answer in Stats
+        let mut net_ticker = tokio::time::interval(Duration::from_secs(5));
+        net_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut rtt_ms: f64 = f64::NAN;
         loop {
             tokio::select! {
                 up = up_rx.recv() => {
@@ -703,6 +737,29 @@ fn main() -> Result<(), String> {
                                 match m {
                                     Msg::PlayerJoined { player } => eprintln!("+ {player} joined"),
                                     Msg::PlayerLeft { player } => eprintln!("- {player} left"),
+                                    Msg::RoomStats { players } => {
+                                        // the hub echoes everyone's cards; the
+                                        // terminal stays quiet unless someone's
+                                        // network story went bad
+                                        let bad: Vec<String> = players
+                                            .iter()
+                                            .filter(|p| {
+                                                p.rtt_ms > 400.0 || p.dropouts > 3
+                                            })
+                                            .map(|p| {
+                                                format!("{} {:.0}ms {}drop", p.name, p.rtt_ms, p.dropouts)
+                                            })
+                                            .collect();
+                                        if !bad.is_empty() {
+                                            eprintln!("net trouble: {}", bad.join(", "));
+                                        }
+                                    }
+                                    Msg::Pong { t0, .. } => {
+                                        let r = (unix_secs() - t0) * 1000.0;
+                                        if (0.0..30_000.0).contains(&r) {
+                                            rtt_ms = r;
+                                        }
+                                    }
                                     Msg::Kick { why } => return Err(why),
                                     _ => {}
                                 }
@@ -715,11 +772,37 @@ fn main() -> Result<(), String> {
                 }
                 _ = ticker.tick() => {
                     let st = shared.lock().unwrap();
+                    let rtt = if rtt_ms.is_finite() {
+                        format!("{rtt_ms:.0} ms")
+                    } else {
+                        "n/a".to_string()
+                    };
                     eprintln!(
-                        "[{} {:>4.1}min] sent {} intervals, heard {}, dropouts {}",
+                        "[{} {:>4.1}min] sent {} intervals, heard {}, dropouts {}, rtt {}",
                         args.name, started.elapsed().as_secs_f64() / 60.0,
-                        st.sent, st.heard, st.dropouts
+                        st.sent, st.heard, st.dropouts, rtt
                     );
+                }
+                _ = net_ticker.tick() => {
+                    // report first, then ask — the next Pong refreshes rtt
+                    let (sent, heard, dropouts) = {
+                        let st = shared.lock().unwrap();
+                        (st.sent, st.heard, st.dropouts)
+                    };
+                    let stats = serde_json::to_string(&Msg::Stats {
+                        sent,
+                        heard,
+                        dropouts,
+                        rtt_ms: if rtt_ms.is_finite() { rtt_ms } else { 0.0 },
+                    })
+                    .unwrap();
+                    sink.send(Message::text(stats)).await.ok();
+                    let t0 = unix_secs();
+                    sink.send(Message::text(
+                        serde_json::to_string(&Msg::Ping { t0 }).unwrap(),
+                    ))
+                    .await
+                    .ok();
                 }
             }
         }
