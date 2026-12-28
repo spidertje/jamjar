@@ -676,12 +676,15 @@ const JOINPAGE: &str = r##"<!doctype html>
  .name{font-weight:600;margin-bottom:6px}
  .fmt{color:var(--tx)}
  pre{background:#0d1117;border:1px solid var(--bd);border-radius:8px;padding:10px 12px;
-  font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-x:auto;margin:8px 0;white-space:pre-wrap;word-break:break-all}
+  font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-x:auto;margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere}
  button{background:var(--ac);color:#fff;border:0;border-radius:6px;padding:6px 14px;
   font-size:13px;font-weight:600;cursor:pointer}
  button.sec2{background:#21262d;color:var(--tx);border:1px solid var(--bd)}
  .hint{color:var(--mu);font-size:13px}
  a.inl,a.inl:visited{color:var(--ac);font-weight:600}
+ .step{margin-top:10px}
+ code{background:#0d1117;border:1px solid var(--bd);border-radius:4px;padding:1px 6px;
+  font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}
  input{background:#0d1117;border:1px solid var(--bd);color:var(--tx);border-radius:6px;padding:6px 10px;font-size:13px;width:200px}
  .row{display:flex;flex-wrap:wrap}
  .btn,a.btn{text-decoration:none;display:inline-block;border-radius:6px;padding:6px 14px;font-size:13px;font-weight:600;cursor:pointer}
@@ -704,32 +707,75 @@ const JOINPAGE: &str = r##"<!doctype html>
  &mdash; first time on this Mac? Use the setup line in the <b>DAW plugin</b> section below.</div>
 
 <h2 class="sec" id="sPlugin"><b>1</b> &middot; DAW plugin &mdash; best sound, what the band uses</h2>
+<div class="hint" style="margin:-4px 0 12px">pick the one card below that matches your DAW.
+ Each card tells you everything, start to finish &mdash; you only ever need one.</div>
+
 <div class="card" id="cClap">
  <div class="name">CLAP</div>
  <div class="hint"><span class="fmt"><b>REAPER 7+ &middot; Bitwig Studio &middot; Waveform &middot; Harrison Mixbus 12</b></span><br>
-  modern open format &mdash; macOS, Windows and Linux. First choice for REAPER users.</div></div>
+  first choice for REAPER &mdash; macOS, Windows and Linux.</div>
+ <div class="hint step"><b>1 &middot; install the plugin once.</b><br>
+  macOS &mdash; paste this one line in Terminal (builds everything, registers the plugin):<br>
+ <pre id="cmdClapMac">git clone https://github.com/spidertje/jamjar.git && cd jamjar && tools/macos/jamjar install</pre>
+ <button onclick="copy('cmdClapMac',this)">copy</button><br>
+ Windows &mdash; take <b>jamjar.clap</b> from your host or the
+ <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest">releases page</a>
+ and put it in the folder <code>%APPDATA%\CLAP</code> (paste that into the address bar of
+ any Explorer window).<br>
+ Linux &mdash; same file into <code>~/.clap</code>.</div>
+ <div class="hint step"><b>2 &middot; save this session</b> so the plugin knows where to
+  connect. Mac with the jamjar app: the green button does it. Everyone else: paste this once
+  &mdash; it creates the file the plugin reads at start-up:</div>
+ <pre id="cfgClap"></pre>
+ <button onclick="copy('cfgClap',this)">copy session setup</button><span style="font-size:12px;color:var(--mu)"> &mdash; no need to read it; copy, paste, done</span>
+ <div class="hint step"><b>3 &middot; load JamJar.</b> REAPER: click <b>FX</b> on a track
+  (or the master), type <b>jamjar</b>, <b>Add</b>. Bitwig / Waveform / Mixbus: load JamJar on
+  the master output.</div>
+ <div class="hint step"><b>4 &middot; play.</b> Set the project tempo to 120 (or your
+  session&rsquo;s bpm) and press play. Everyone else arrives on JamJar&rsquo;s output &mdash;
+  record that; your own mics stay yours.</div></div>
+
 <div class="card" id="cVst3">
  <div class="name">VST3</div>
  <div class="hint"><span class="fmt"><b>Cubase &middot; Nuendo &middot; Studio One &middot; REAPER &middot; Bitwig &middot; Reason 12+</b></span><br>
-  the universal standard on macOS and Windows. (Logic and GarageBand use Audio Unit instead.)</div></div>
+  the universal standard &mdash; macOS and Windows. (Logic &amp; GarageBand use Audio Unit instead.)</div>
+ <div class="hint step"><b>1 &middot; install the plugin once.</b> Take <b>JamJar.vst3</b> from
+  your host or the <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest">releases page</a>
+  and put it in your DAW&rsquo;s VST3 folder:<br>
+  Windows: <code>C:\Program Files\Common Files\VST3</code><br>
+  macOS: <code>/Library/Audio/Plug-Ins/VST3</code><br>
+  then let your DAW rescan plugins
+  (usually on first start after a new file).</div>
+ <div class="hint step"><b>2 &middot; save this session</b> &mdash; paste once into PowerShell
+  (Windows) or Terminal (Mac); it creates the file the plugin reads at start-up:</div>
+ <pre id="cfgVst"></pre>
+ <button onclick="copy('cfgVst',this)">copy session setup</button><span style="font-size:12px;color:var(--mu)"> &mdash; no need to read it; copy, paste, done</span>
+ <div class="hint step"><b>3 &middot; load JamJar on your master.</b> Cubase: MixConsole
+  &rarr; Master strip &rarr; Inserts. Studio One: the <b>Main</b> track &rarr; Effects. REAPER:
+  <b>FX</b> &rarr; type <b>jamjar</b>. Reason: the master section.</div>
+ <div class="hint step"><b>4 &middot; play.</b> Set the project tempo to 120 (or your
+  session&rsquo;s bpm) and press play. Everyone else arrives on JamJar&rsquo;s output &mdash;
+  record that; your own mics stay yours.</div></div>
+
 <div class="card" id="cAu">
  <div class="name">Audio Unit</div>
- <div class="hint"><span class="fmt"><b>Logic Pro &middot; GarageBand</b></span> &mdash; macOS only.
-  The setup line below installs it together with the jamjar app.</div></div>
-<div class="card">
- <div class="name">How it works &mdash; any format, any DAW</div>
- <div class="hint"><b>1.</b> install the plugin <b>once</b>.
-  macOS &mdash; one Terminal line (jamjar app + AU + CLAP):<br>
- <pre id="cmdSetup">curl -fsSL https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh</pre>
- <button onclick="copy('cmdSetup',this)">copy setup line</button><br>
- Windows / Linux &mdash; take the JamJar plugin file from your host or the
- <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest">releases page</a>
- and drop it in your DAW's plugin folder.<br>
- <b>2.</b> this invite link saves the session to <b>~/.jamjar/config.env</b>; on a Mac with the
- jamjar app, the green button above does that for you.<br>
- <b>3.</b> insert <b>JamJar on your master / mix bus</b> (or a stereo audio track) and press
- <b>play</b> in the DAW. Everyone else arrives on the plugin's output &mdash; record that as your
- companion track; your own mics stay yours.</div></div>
+ <div class="hint"><span class="fmt"><b>Logic Pro &middot; GarageBand</b></span> &mdash; macOS only.</div>
+ <div class="hint step"><b>1 &middot; install the plugin once.</b> Paste this one line in
+  Terminal (builds everything, installs the component, verifies it):<br>
+ <pre id="cmdAuMac">git clone https://github.com/spidertje/jamjar.git && cd jamjar && tools/macos/jamjar install && tools/macos/bundle-au.sh && tools/macos/install-au.sh</pre>
+ <button onclick="copy('cmdAuMac',this)">copy</button><br>
+ Not comfortable with Terminal? Ask your host to send you <b>JamJar.component</b> and drop it
+  into <code>~/Library/Audio/Plug-Ins/Components</code>.</div>
+ <div class="hint step"><b>2 &middot; save this session <u>before</u> opening the DAW</b>
+  &mdash; the plugin reads the file at start-up. Easiest: the green button at the top of this
+  page. Or paste this once in Terminal:</div>
+ <pre id="cfgAu"></pre>
+ <button onclick="copy('cfgAu',this)">copy session setup</button><span style="font-size:12px;color:var(--mu)"> &mdash; no need to read it; copy, paste, done</span>
+ <div class="hint step"><b>3 &middot; load JamJar.</b> GarageBand: create an <b>Audio
+  Track</b> &rarr; <b>Plugins</b> &rarr; enable JamJar under &ldquo;Audio Units&rdquo;, then
+  load it. Logic: add <b>JamJar</b> as a channel-strip effect.</div>
+ <div class="hint step"><b>4 &middot; play.</b> The click starts on bar lines; everyone else
+  arrives on JamJar&rsquo;s output &mdash; record that; your own mic stays yours.</div></div>
 
 <h2 class="sec" id="sStandalone"><b>2</b> &middot; Standalone app &mdash; no DAW needed</h2>
 <div class="card" id="cMac">
@@ -789,7 +835,13 @@ function render(){
   '/jam?u='+ADDR+'&t='+CODE+'&n='+encodeURIComponent(n||'web');
  document.getElementById('cmdL').textContent=
   './jamjar-client --url '+wsurl()+' --token *** --name '+n
+ const pw=/Win/.test(navigator.platform+ua());
+ const cfg=pw
+  ? 'ni $env:USERPROFILE\\.jamjar -Force; Set-Content "$env:USERPROFILE\\.jamjar\\config.env" "JAMJAR_URL='+wsurl()+'","JAMJAR_TOKEN='+CODE+'","JAMJAR_NAME='+n+'"'
+  : "mkdir -p ~/.jamjar && printf 'JAMJAR_URL="+wsurl()+"\\nJAMJAR_TOKEN="+CODE+"\\nJAMJAR_NAME="+n+"\\n' > ~/.jamjar/config.env";
+ for(const id of ['cfgClap','cfgVst','cfgAu'])document.getElementById(id).textContent=cfg;
 }
+function ua(){return navigator.userAgent||''}
 function signpost(){
  const ua=navigator.userAgent||'', pl=navigator.platform||'';
  const p=/iPhone|iPad|Android/.test(ua)?'cPhone'
