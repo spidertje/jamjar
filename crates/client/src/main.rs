@@ -18,22 +18,22 @@
 //!
 //! Scripts (piped stdin) never see a prompt; behavior is unchanged.
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::SampleFormat;
 use futures_util::{SinkExt, StreamExt};
 use jamjar_engine::{
-    click::render_click,
     clocksync::{estimate, Sample as PingSample},
     codec::Codec,
     frame,
     proto::{valid_grid, Msg},
     Grid,
 };
-use std::collections::HashMap;
+use jamjar_play::{
+    ca_config, default_name, device_list, device_name, downmix, open_device, pick_config,
+    unix_secs, AudioState,
+};
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc::UnboundedSender;
+use std::time::{Duration, Instant};
 
 struct Args {
     name: String,
@@ -46,36 +46,6 @@ struct Args {
     ca: Option<String>,
     /// noise-gate threshold in dBFS for the capture path (None = off)
     gate: Option<f64>,
-}
-
-/// A rustls client config trusting ONLY the CA file given by --ca/JAMJAR_CA
-/// (jamjar's self-signed hub: private ca + leaf, verified chain, pinned
-/// roots — not a verification bypass).
-fn ca_config(path: &str) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
-    let pem = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut roots = rustls::RootCertStore::empty();
-    let mut n = 0;
-    for c in rustls_pemfile::certs(&mut pem.as_slice()) {
-        roots
-            .add(c.map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        n += 1;
-    }
-    if n == 0 {
-        return Err(format!("{path}: no certificates"));
-    }
-    Ok(std::sync::Arc::new(
-        // ring provider, matching what tungstenite's webpki-roots
-        // feature resolves in this graph (single provider: ring).
-        #[allow(deprecated)] // ring provider: mingw-portable, deliberate
-        rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
-        )
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    ))
 }
 
 fn parse_args() -> Args {
@@ -136,237 +106,6 @@ fn parse_args() -> Args {
     a
 }
 
-fn unix_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as f64
-        / 1e6
-}
-
-/// Session audio state, shared between the two cpal threads and the
-/// net loop. One mutex; blocks are small (P1 correctness first).
-struct AudioState {
-    grid: Grid,
-    click: Vec<f32>,
-    uploads: Option<UnboundedSender<(u64, Vec<f32>)>>,
-
-    // capture side
-    in_anchor: u64, // global grid frame at first input sample
-    in_counter: u64,
-    cap_n: u64, // interval index the current buffer belongs to
-    cap_buf: Vec<f32>,
-    sent: u64,
-
-    // playback side
-    out_anchor: u64, // global grid frame at first output sample
-    out_next: u64,   // next global frame to render
-    out_started: bool,
-    render: Vec<f32>,
-    render_pos: usize,
-    heard: u64,
-    dropouts: u64,
-
-    received: HashMap<(String, u64), Vec<f32>>,
-    gate: Option<jamjar_engine::gate::Gate>,
-}
-
-impl AudioState {
-    fn capture(&mut self, mono: &[f32]) {
-        let mut gated;
-        let mono = if let Some(g) = &mut self.gate {
-            gated = mono.to_vec();
-            g.process(&mut gated);
-            gated.as_slice()
-        } else {
-            mono
-        };
-        let fpi = self.grid.frames_per_interval();
-        for &s in mono {
-            let n = self.grid.interval_at(self.in_anchor + self.in_counter);
-            self.in_counter += 1;
-            if self.cap_buf.is_empty() {
-                self.cap_n = n;
-                self.cap_buf.reserve(fpi as usize);
-            } else if n != self.cap_n {
-                if self.cap_buf.len() as u64 == fpi {
-                    if let Some(tx) = &self.uploads {
-                        let _ = tx.send((self.cap_n, std::mem::take(&mut self.cap_buf)));
-                        self.sent += 1;
-                    }
-                }
-                // else: partial interval (session edge) — dropped
-                self.cap_n = n;
-                self.cap_buf.clear();
-                self.cap_buf.reserve(fpi as usize);
-            }
-            self.cap_buf.push(s);
-        }
-    }
-
-    fn play(&mut self, out: &mut [f32]) {
-        let mut i = 0;
-        while i < out.len() {
-            if self.render_pos >= self.render.len() {
-                self.build_render();
-            }
-            let take = (self.render.len() - self.render_pos).min(out.len() - i);
-            out[i..i + take].copy_from_slice(&self.render[self.render_pos..self.render_pos + take]);
-            self.render_pos += take;
-            i += take;
-        }
-    }
-
-    fn build_render(&mut self) {
-        let m = self.grid.interval_at(self.out_next);
-
-        if !self.out_started {
-            // FIRST render after start: continue the in-progress interval's
-            // click from its current phase, then align to grid boundaries.
-            self.out_started = true;
-            let phase = self.grid.phase_at(self.out_next) as usize;
-            self.render = self.click[phase..].to_vec();
-            self.out_next = self.grid.start_frame(m + 1);
-            self.render_pos = 0;
-            return;
-        }
-
-        self.out_next = self.grid.start_frame(m + 1);
-        self.render = self.click.clone();
-        self.render_pos = 0;
-        if m == 0 {
-            return; // session start: nothing precedes interval 0
-        }
-        let prev = m - 1;
-        let keys: Vec<(String, u64)> = self.received.keys().cloned().collect();
-        let mut any = false;
-        for (player, n) in keys {
-            if n != prev {
-                continue;
-            }
-            if let Some(pcm) = self.received.remove(&(player, n)) {
-                for (a, b) in self.render.iter_mut().zip(pcm.iter()) {
-                    *a += b;
-                }
-                any = true;
-            }
-        }
-        if any {
-            self.heard += 1;
-        } else {
-            self.dropouts += 1;
-        }
-        // drop late arrivals we will never play (bounded memory)
-        self.received.retain(|key, _| key.1 + 2 >= m);
-        for s in self.render.iter_mut() {
-            *s = s.clamp(-0.99, 0.99);
-        }
-    }
-}
-
-fn pick_config(
-    device: &cpal::Device,
-    input: bool,
-) -> Result<(cpal::SupportedStreamConfig, SampleFormat), String> {
-    let ranges: Vec<cpal::SupportedStreamConfigRange> = device
-        .supported_input_configs()
-        .map_err(|e| e.to_string())?
-        .collect();
-    let ranges2: Vec<cpal::SupportedStreamConfigRange> = device
-        .supported_output_configs()
-        .map_err(|e| e.to_string())?
-        .collect();
-    let mut ranges = if input { ranges } else { ranges2 };
-    // 48 kHz must be inside the range; prefer F32/I16 with 1-2 channels
-    let fits = |r: &cpal::SupportedStreamConfigRange| {
-        r.min_sample_rate().0 <= 48000 && r.max_sample_rate().0 >= 48000
-    };
-    let mut best: Option<(usize, u16)> = None; // (index, channels)
-    for (i, r) in ranges.iter().enumerate() {
-        if !fits(r) {
-            continue;
-        }
-        let fmt = r.sample_format();
-        let ch = r.channels();
-        let good_fmt = fmt == SampleFormat::F32 || fmt == SampleFormat::I16;
-        if !(good_fmt && (ch == 1 || ch == 2)) {
-            continue;
-        }
-        if best.map(|(_, bc)| ch > bc).unwrap_or(true) {
-            best = Some((i, ch));
-        }
-    }
-    let idx = match best {
-        Some((i, _)) => i,
-        None => ranges
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| fits(r))
-            .max_by_key(|(_, r)| r.channels())
-            .map(|(i, _)| i)
-            .ok_or_else(|| {
-                format!(
-                    "{} device offers no 48 kHz config — jamjar P1 requires 48 kHz",
-                    if input { "input" } else { "output" }
-                )
-            })?,
-    };
-    let fmt = ranges[idx].sample_format();
-    let cfg = ranges
-        .remove(idx)
-        .try_with_sample_rate(cpal::SampleRate(48000))
-        .ok_or("failed to pin 48 kHz")?;
-    Ok((cfg, fmt))
-}
-
-fn device_list(input: bool) -> Result<Vec<cpal::Device>, String> {
-    let host = cpal::default_host();
-    let list: Box<dyn Iterator<Item = cpal::Device>> = if input {
-        Box::new(host.input_devices().map_err(|e| e.to_string())?)
-    } else {
-        Box::new(host.output_devices().map_err(|e| e.to_string())?)
-    };
-    Ok(list.collect())
-}
-
-fn default_name(input: bool) -> Option<String> {
-    let host = cpal::default_host();
-    let d = if input {
-        host.default_input_device()
-    } else {
-        host.default_output_device()
-    };
-    d.and_then(|d| d.name().ok())
-}
-
-fn device_name(d: &cpal::Device, i: usize) -> String {
-    d.name().unwrap_or_else(|_| format!("device #{}", i + 1))
-}
-
-/// Print numbered device list (`--devices`); same numbering the picker
-/// and `--in 2` use, so what you see is what you type.
-fn print_devices() -> Result<(), String> {
-    for input in [true, false] {
-        let noun = if input { "inputs" } else { "outputs" };
-        println!("{noun}:");
-        let dflt = default_name(input);
-        let devices = device_list(input)?;
-        if devices.is_empty() {
-            println!("  (none found)");
-        }
-        for (i, d) in devices.iter().enumerate() {
-            let name = device_name(d, i);
-            let mark = if Some(&name) == dflt.as_ref() {
-                "*"
-            } else {
-                " "
-            };
-            println!("  {mark}[{}] {name}", i + 1);
-        }
-    }
-    Ok(())
-}
-
 /// Terminal picker: numbered list, Enter = system default, digits pick a
 /// number, anything else is treated as a name substring. Skipped when a
 /// flag already decided, when stdin isn't a terminal (scripts/gates), or
@@ -410,52 +149,10 @@ fn choose_device(wanted: &Option<String>, input: bool) -> Result<Option<String>,
     Ok((!s.is_empty()).then_some(s))
 }
 
-fn open_device(wanted: &Option<String>, input: bool) -> Result<cpal::Device, String> {
-    let host = cpal::default_host();
-    let devices = device_list(input)?;
-    let noun = if input { "input" } else { "output" };
-    if let Some(w) = wanted {
-        if let Ok(n) = w.trim().parse::<usize>() {
-            return devices
-                .into_iter()
-                .nth(n.saturating_sub(1))
-                .ok_or_else(|| format!("no {noun} device #{n} (see --devices)"));
-        }
-        let wl = w.to_lowercase();
-        return devices
-            .into_iter()
-            .find(|d| d.name().unwrap_or_default().to_lowercase().contains(&wl))
-            .ok_or_else(|| format!("no {noun} device matching {w} (see --devices)"));
-    }
-    if input {
-        host.default_input_device().ok_or("no default input".into())
-    } else {
-        host.default_output_device()
-            .ok_or("no default output".into())
-    }
-}
-
-/// downmix device frames -> mono
-fn downmix<T>(data: &[T], ch: usize) -> Vec<f32>
-where
-    T: cpal::SizedSample,
-    f32: cpal::FromSample<T>,
-{
-    data.chunks(ch)
-        .map(|f| {
-            let sum: f32 = f
-                .iter()
-                .map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s))
-                .sum();
-            sum / ch as f32
-        })
-        .collect()
-}
-
 fn main() -> Result<(), String> {
     let args = parse_args();
     if args.devices {
-        return print_devices();
+        return jamjar_play::print_devices();
     }
     // pick devices BEFORE connecting: no point joining a jam you can't
     // hear or be heard from. (No-op for scripts and explicit flags.)
@@ -571,36 +268,15 @@ fn main() -> Result<(), String> {
     };
 
     let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<f32>)>();
-    let shared = Arc::new(Mutex::new(AudioState {
-        grid,
-        click: render_click(&grid),
-        uploads: Some(up_tx),
-        in_anchor: now_frame(),
-        in_counter: 0,
-        cap_n: u64::MAX,
-        cap_buf: Vec::new(),
-        sent: 0,
-        out_anchor: now_frame(),
-        out_next: 0,
-        out_started: false,
-        render: Vec::new(),
-        render_pos: 0,
-        heard: 0,
-        dropouts: 0,
-        received: HashMap::new(),
-        gate: args
-            .gate
-            .map(|db| jamjar_engine::gate::Gate::new(db, in_cfg.sample_rate().0)),
-    }));
-    // init playback cursor
-    {
-        let mut st = shared.lock().unwrap();
-        st.out_next = st.out_anchor;
-        if st.cap_n == u64::MAX {
-            st.cap_n = st.grid.interval_at(st.in_anchor);
-        }
-    }
-
+    let mut st0 = AudioState::new(grid, up_tx);
+    st0.in_anchor = now_frame();
+    st0.out_anchor = st0.in_anchor;
+    st0.out_next = st0.in_anchor;
+    st0.cap_n = grid.interval_at(st0.in_anchor);
+    st0.gate = args
+        .gate
+        .map(|db| jamjar_engine::gate::Gate::new(db, in_cfg.sample_rate().0));
+    let shared = Arc::new(std::sync::Mutex::new(st0));
     let err_fn = |e| eprintln!("audio stream error: {e}");
 
     // ---------- input ----------

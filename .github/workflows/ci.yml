@@ -17,6 +17,10 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # the GUI lives in its own workspace (wasm-bindgen pin conflict)
+      - run: cargo fmt --check --manifest-path crates/desktop/Cargo.toml
+      - run: cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path crates/desktop/Cargo.toml
 
   windows:
     # Native MSVC build of the standalone player — this is what the join

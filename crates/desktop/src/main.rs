@@ -1,0 +1,155 @@
+//! jamjar-desktop: the standalone GUI client (eframe/egui).
+//!
+//!   jamjar-desktop                      open the window
+//!   jamjar-desktop --probe [--url ... --token *** --name ...]
+//!       headless smoke test: join, sync the clock, watch the grid and
+//!       the room list for ~12 s, print a JSON report, leave. Runs
+//!       without a display — this is the CI/container gate for the
+//!       session code; the GUI itself needs a screen.
+
+mod app;
+mod session;
+
+use session::{Handle, JoinOpts, ST_CONNECTED, ST_ERROR};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+struct Args {
+    probe: bool,
+    url: String,
+    token: String,
+    name: String,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        probe: false,
+        url: std::env::var("JAMJAR_URL").unwrap_or_else(|_| "ws://127.0.0.1:9443".into()),
+        token: std::env::var("JJ_TOKEN")
+            .or_else(|_| std::env::var("JAMJAR_TOKEN"))
+            .unwrap_or_else(|_| "letmein".into()),
+        name: "gui".into(),
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--probe" => a.probe = true,
+            "--url" => a.url = it.next().expect("--url"),
+            "--token" => a.token = it.next().expect("--token"),
+            "--name" => a.name = it.next().expect("--name"),
+            other => eprintln!("unknown arg: {other}"),
+        }
+    }
+    a
+}
+
+fn probe(a: &Args) -> Result<(), String> {
+    let h = Handle::join(JoinOpts {
+        url: a.url.clone(),
+        token: a.token.clone(),
+        name: a.name.clone(),
+        input: None,
+        output: None,
+        ca: std::env::var("JAMJAR_CA").ok().filter(|s| !s.is_empty()),
+    });
+    let started = Instant::now();
+    let mut take_start = None;
+    let mut take_end = 0u64;
+    let mut players: Vec<String> = Vec::new();
+    let mut peak_seen = 0.0f32;
+    let mut report = String::new();
+    let mut ok = false;
+    let mut first_ok: Option<Instant> = None;
+    while started.elapsed() < Duration::from_secs(12) {
+        match h.status() {
+            ST_ERROR => {
+                let err = h.snap.err.lock().unwrap().clone().unwrap_or_default();
+                println!(r#"{{"status":"error","why":{err:?}}}"#);
+                return Err("session error".into());
+            }
+            ST_CONNECTED => {
+                if let Some(c) = h.snap.clock.lock().unwrap().as_ref() {
+                    let (t, _) = c.take_phase();
+                    take_start.get_or_insert(t);
+                    take_end = t;
+                }
+                let cards = h.snap.players.lock().unwrap().clone();
+                if !cards.is_empty() {
+                    players = cards
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                r#"{{"name":{:?},"you":{},"rtt_ms":{:.1},"heard":{},"sent":{},"dropouts":{}}}"#,
+                                c.name, c.you, c.rtt_ms, c.heard, c.sent, c.dropouts
+                            )
+                        })
+                        .collect();
+                }
+                if let Some(au) = h.audio() {
+                    let p = au.lock().unwrap().drain_peak();
+                    peak_seen = peak_seen.max(p);
+                }
+                if take_start.is_some() && !players.is_empty() {
+                    // hold 3 s so the take counter must actually advance
+                    let at = *first_ok.get_or_insert_with(Instant::now);
+                    if at.elapsed() < Duration::from_secs(3) {
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    let (sent, heard, dropouts) = h
+                        .audio()
+                        .map(|au| au.lock().unwrap().counters())
+                        .unwrap_or((0, 0, 0));
+                    let muted = h
+                        .audio()
+                        .map(|au| au.lock().unwrap().muted.load(Ordering::Relaxed))
+                        .unwrap_or(false);
+                    ok = true;
+                    report = format!(
+                        r#"{{"status":"connected","take_start":{},"take_end":{},"grid_advanced":{},"own":{{"sent":{},"heard":{},"dropouts":{}}},"peak_seen":{peak_seen:.5},"muted":{muted},"players":[{}]}}"#,
+                        take_start.unwrap_or(0),
+                        take_end,
+                        take_end > take_start.unwrap_or(0),
+                        sent,
+                        heard,
+                        dropouts,
+                        players.join(",")
+                    );
+                    break;
+                }
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    h.leave();
+    if ok {
+        println!("{report}");
+        Ok(())
+    } else {
+        println!(
+            r#"{{"status":"timeout","why":"never saw a connected session with a room list within 12s"}}"#
+        );
+        Err("probe timeout".into())
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let a = parse_args();
+    if a.probe {
+        return probe(&a).map_err(|e| e.into());
+    }
+    let opts = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([860.0, 560.0])
+            .with_min_inner_size([640.0, 430.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "jamjar",
+        opts,
+        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+    )
+    .map_err(|e| format!("window: {e}"))?;
+    Ok(())
+}
