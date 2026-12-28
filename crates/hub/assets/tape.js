@@ -83,14 +83,14 @@ function play() {
   gen++;   // cancel any in-flight schedules from a previous run
   S.playing = true; nextTake = S.take; nextTime = AC.currentTime + 0.1;
   clearInterval(sched); sched = setInterval(tick, 120); tick();
-  $('play').textContent = '⏸';
+  $('play').textContent = '\u2016';  // U+2016 not U+23F8: no emoji font, no tofu
   update();
 }
 function stop() {
   S.playing = false; clearInterval(sched); gen++;
   for (const s of activeSrcs) { try { s.stop(); } catch (e) {} }
   activeSrcs = [];
-  $('play').textContent = '▶';
+  $('play').textContent = '\u25b6';
   update();
 }
 function seek(t) {

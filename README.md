@@ -91,6 +91,8 @@ this one* — that travel inside the bundle as `notes.json`. A jam poster,
 generated from the session's own presence data, comes out of it too. No
 DAW, no download required to relive it.
 
+![the tape mid-playback: presence timeline, spotlight on ana, take-anchored notes](docs/img/tape-page.png)
+
 **Zero-terminal joining (macOS).** Bandmates install the free join handler
 once — `curl -fsSL
 https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh`
