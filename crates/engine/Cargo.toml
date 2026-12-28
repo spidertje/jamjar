@@ -1,12 +1,15 @@
 [package]
 name = "jamjar-engine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 hound = "3.5"
 opus = "0.3"
+# force the bundled static libopus into opus 0.3's backend (feature
+# unification): release binaries must run on boxes without libopus0
+audiopus_sys = { version = "0.2", features = ["static"] }
 rubato = "5.1.1"
 
 [dev-dependencies]

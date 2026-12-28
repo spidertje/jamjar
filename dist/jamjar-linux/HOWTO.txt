@@ -7,6 +7,10 @@ HOST — run the hub:
   cert are created in <dir>/tls/ (browser warns once; sha256 pin printed at
   boot). Behind a TLS-terminating reverse proxy add --insecure.
   Session key: --token YOURKEY (or JAMJAR_TOKEN=...); a demo key prints a warning.
+  Optional: --bitrate 64 (kbps, 16-256) pins everyone's encoder to one rate
+  for tight uplinks; the browser page then shows a mixer, reverb send, noise
+  gate and a live network board, and the host console can stream a shared
+  backing track (WAV upload) onto the grid.
 
 PLAYER — join a jam:
   Easiest: just open the join link in a browser — the microphone works,
@@ -15,6 +19,10 @@ PLAYER — join a jam:
   (the join link you clicked already has the exact command)
   If the hub uses its self-signed cert, ask the host for tls/ca.pem and set
   JAMJAR_CA=/path/to/ca.pem — or just use the browser link.
+  Optional: --gate -50 mutes your mic below -50 dBFS so room bleed and
+  talkback never reach anyone's stems.
   Headphones on. Pick audio devices when asked, or --list-devices.
 
-Built on a plain x86_64 Linux; needs no extra runtime (libopus bundled static).
+libopus is bundled STATIC in both binaries (nothing to install for it).
+jamjar-client uses the system ALSA: libasound2 ships with every desktop
+distro; on a bare one: sudo apt install libasound2.
