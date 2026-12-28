@@ -668,16 +668,23 @@ const JOINPAGE: &str = r##"<!doctype html>
   font:15px/1.55 -apple-system,'Segoe UI',Roboto,sans-serif;display:flex;justify-content:center;padding:40px 20px}
  main{width:100%;max-width:640px}
  h1{font-size:22px;margin:0 0 4px}h1 span{color:var(--ac)}
- .sub{color:var(--mu);margin-bottom:26px}
- .card{background:#161b22;border:1px solid var(--bd);border-radius:10px;padding:16px 18px;margin-bottom:14px}
- .name{font-weight:600;margin-bottom:8px}
+ .sub{color:var(--mu);margin-bottom:22px}
+ .sec{font-size:12.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--mu);
+  border-bottom:1px solid var(--bd);padding:22px 0 6px;margin:0 0 12px}
+ .sec b{color:var(--ac)}
+ .card{background:#161b22;border:1px solid var(--bd);border-radius:10px;padding:14px 18px;margin-bottom:12px}
+ .name{font-weight:600;margin-bottom:6px}
+ .fmt{color:var(--tx)}
  pre{background:#0d1117;border:1px solid var(--bd);border-radius:8px;padding:10px 12px;
   font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-x:auto;margin:8px 0;white-space:pre-wrap;word-break:break-all}
  button{background:var(--ac);color:#fff;border:0;border-radius:6px;padding:6px 14px;
   font-size:13px;font-weight:600;cursor:pointer}
- button.sec{background:#21262d;color:var(--tx);border:1px solid var(--bd)}
- .hint{color:var(--mu);font-size:12.5px}
+ button.sec2{background:#21262d;color:var(--tx);border:1px solid var(--bd)}
+ .hint{color:var(--mu);font-size:13px}
+ a.inl,a.inl:visited{color:var(--ac);font-weight:600}
  input{background:#0d1117;border:1px solid var(--bd);color:var(--tx);border-radius:6px;padding:6px 10px;font-size:13px;width:200px}
+ .row{display:flex;flex-wrap:wrap}
+ .btn,a.btn{text-decoration:none;display:inline-block;border-radius:6px;padding:6px 14px;font-size:13px;font-weight:600;cursor:pointer}
  a.big,a.big:visited{display:block;text-align:center;text-decoration:none;background:var(--ac);color:#04260f;
   border-radius:10px;padding:14px;font-size:16px;font-weight:700;margin-bottom:16px}
  a.big:hover{filter:brightness(1.1)}
@@ -688,31 +695,55 @@ const JOINPAGE: &str = r##"<!doctype html>
  <span style="font-size:12px">hub <b>{{ADDR}}</b>{{NAME}} &middot; this invite works once &mdash;
  but it is only spent when you actually connect, so a mis-click costs nothing.</span></div>
 <div class="row" style="gap:8px;margin:14px 0" id="signpost">
- <a class="btn" href="#cMac" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Mac</a>
- <a class="btn" href="#cWin" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Windows</a>
- <a class="btn" href="#cLinux" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Linux</a>
- <a class="btn" href="#cPhone" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Phone / tablet</a>
+ <a class="btn" href="#sPlugin" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">DAW plugin</a>
+ <a class="btn" href="#sStandalone" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Standalone app</a>
+ <a class="btn" href="#sPhone" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Phone / tablet</a>
 </div>
-<a id="openbtn" class="big" href="#">Open in REAPER &rarr;</a>
-<div class="hint" style="margin:-8px 0 18px">needs REAPER and the free jamjar app installed once
- &mdash; first time on this Mac? open the <b>Mac card</b> below and copy one line into Terminal.</div>
+<a id="openbtn" class="big" href="#">Already set up? Open in REAPER &rarr;</a>
+<div class="hint" id="openhint" style="margin:-8px 0 18px">needs REAPER plus the free jamjar app installed once
+ &mdash; first time on this Mac? Use the setup line in the <b>DAW plugin</b> section below.</div>
+
+<h2 class="sec" id="sPlugin"><b>1</b> &middot; DAW plugin &mdash; best sound, what the band uses</h2>
+<div class="card" id="cClap">
+ <div class="name">CLAP</div>
+ <div class="hint"><span class="fmt"><b>REAPER 7+ &middot; Bitwig Studio &middot; Waveform &middot; Harrison Mixbus 12</b></span><br>
+  modern open format &mdash; macOS, Windows and Linux. First choice for REAPER users.</div></div>
+<div class="card" id="cVst3">
+ <div class="name">VST3</div>
+ <div class="hint"><span class="fmt"><b>Cubase &middot; Nuendo &middot; Studio One &middot; REAPER &middot; Bitwig &middot; Reason 12+</b></span><br>
+  the universal standard on macOS and Windows. (Logic and GarageBand use Audio Unit instead.)</div></div>
+<div class="card" id="cAu">
+ <div class="name">Audio Unit</div>
+ <div class="hint"><span class="fmt"><b>Logic Pro &middot; GarageBand</b></span> &mdash; macOS only.
+  The setup line below installs it together with the jamjar app.</div></div>
+<div class="card">
+ <div class="name">How it works &mdash; any format, any DAW</div>
+ <div class="hint"><b>1.</b> install the plugin <b>once</b>.
+  macOS &mdash; one Terminal line (jamjar app + AU + CLAP):<br>
+ <pre id="cmdSetup">curl -fsSL https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh</pre>
+ <button onclick="copy('cmdSetup',this)">copy setup line</button><br>
+ Windows / Linux &mdash; take the JamJar plugin file from your host or the
+ <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest">releases page</a>
+ and drop it in your DAW's plugin folder.<br>
+ <b>2.</b> this invite link saves the session to <b>~/.jamjar/config.env</b>; on a Mac with the
+ jamjar app, the green button above does that for you.<br>
+ <b>3.</b> insert <b>JamJar on your master / mix bus</b> (or a stereo audio track) and press
+ <b>play</b> in the DAW. Everyone else arrives on the plugin's output &mdash; record that as your
+ companion track; your own mics stay yours.</div></div>
+
+<h2 class="sec" id="sStandalone"><b>2</b> &middot; Standalone app &mdash; no DAW needed</h2>
 <div class="card" id="cMac">
- <div class="name" style="color:var(--ac)">Mac with REAPER</div>
- <div class="hint">Easiest: the big button above. Or type it in a terminal yourself.
-  Don&rsquo;t use REAPER? jamjar runs as a standalone app on Mac too &mdash; ask your host
-  for the one-time 10-minute setup.</div>
+ <div class="name">macOS</div>
+ <div class="hint">One-time, one Terminal line (same as above &mdash; installs the jamjar app;
+  after that every invite link just works, including the green button):</div>
  <pre id="cmdA"></pre>
- <button onclick="copy('cmdA',this)">copy</button> <button class="sec" onclick="toggle('nA')">first time on this Mac?</button>
- <div id="nA" style="display:none;margin-top:10px">
-  <div class="hint">Run this <b>once</b> in Terminal &mdash; it installs the free jamjar app, which teaches
-  your Mac to open these invite links (and REAPER):</div>
-  <pre id="cmdSetup">curl -fsSL https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh</pre>
-  <button onclick="copy('cmdSetup',this)">copy setup line</button></div>
-</div>
+ <button onclick="copy('cmdA',this)">copy join command</button>
+ <div class="hint" style="margin-top:6px">the join command opens REAPER; without REAPER the
+  jamjar app plays the jam on its own.</div></div>
 <div class="card" id="cWin">
- <div class="name" style="color:var(--ac)">Windows 10/11</div>
+ <div class="name">Windows 10/11</div>
  <div class="hint"><b>1.</b> download the jamjar app (free &mdash; nothing to install):
-  <a style="color:var(--ac);font-weight:600" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-windows-x86_64.zip">jamjar-windows.zip</a><br>
+  <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-windows-x86_64.zip">jamjar-windows.zip</a><br>
  <b>2.</b> unzip it anywhere. Windows may warn it&rsquo;s from an &ldquo;unknown publisher&rdquo;
   &mdash; that just means nobody paid Microsoft for a signature: <b>More info &rarr; Keep</b>.<br>
  <b>3.</b> open <b>PowerShell</b> (press the Start key, type &ldquo;powershell&rdquo;), paste
@@ -720,28 +751,26 @@ const JOINPAGE: &str = r##"<!doctype html>
  <pre id="cmdB"></pre>
  <button onclick="copy('cmdB',this)">copy</button>
  <div class="hint" style="margin-top:6px">headphones on before the second line. the command
-  updates itself with your name below.</div>
-</div>
+  updates itself with your name below.</div></div>
 <div class="card" id="cLinux">
- <div class="name" style="color:var(--ac)">Linux</div>
+ <div class="name">Linux</div>
  <div class="hint"><b>1.</b> download
-  <a style="color:var(--ac);font-weight:600" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-linux-x86_64.tar.gz">jamjar-linux.tar.gz</a>
+  <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-linux-x86_64.tar.gz">jamjar-linux.tar.gz</a>
   and unpack it.<br>
  <b>2.</b> in a terminal, inside the unpacked folder:</div>
  <pre id="cmdL"></pre>
- <button onclick="copy('cmdL',this)">copy</button>
-</div>
+ <button onclick="copy('cmdL',this)">copy</button></div>
+
+<h2 class="sec" id="sPhone"><b>3</b> &middot; Phone or tablet &mdash; nothing to install</h2>
 <div class="card" id="cPhone">
- <div class="name" style="color:var(--ac)">Phone or tablet</div>
- <div class="hint"><b>jam in the browser</b> (beta): works on any phone, tablet or
-  computer &mdash; nothing to install. Headphones are a hard requirement; for the
-  mic your browser needs a secure hub address (https or localhost), otherwise
-  the page joins and listens. A computer with REAPER still sounds and feels
-  better. This link stays valid either way.</div>
- <a class="btn" id="jamlink" style="background:var(--ac);color:#10231a;font-weight:600"
-  href="#">Open in the browser</a>
-</div>
-<div class="hint" style="margin:2px 0 14px">Headphones on, keep phones out of mic range, start playing before the 4-bar click ends. Nobody counts in; the click is the conductor.</div>
+ <div class="name">Jam in the browser (beta)</div>
+ <div class="hint">Works on any phone, tablet or computer. Headphones are a hard requirement;
+  for the mic your browser needs a secure hub address (https or localhost), otherwise the page
+  joins and listens. A DAW still sounds and feels better &mdash; this works right now, though.<br>
+  <a class="btn" id="jamlink" style="background:var(--ac);color:#10231a;margin-top:8px"
+  href="#">Open in the browser</a></div></div>
+
+<div class="hint" style="margin:16px 0 14px">Headphones on, keep phones out of mic range, start playing before the 4-bar click ends. Nobody counts in; the click is the conductor.</div>
 <div class="card"><div class="name">playing as</div>
  <input id="pname" placeholder="{{NAME_OR}}" oninput="render()">
  <div class="hint" style="margin-top:6px">your host chose this name &mdash; it labels your track in the recording. letters, digits, dash, underscore; the commands update as you type.</div></div>
@@ -752,28 +781,28 @@ function render(){
  const n=document.getElementById('pname').value.trim()||NAME||'me';
  document.getElementById('openbtn').href='jamjar://join?u='+encodeURIComponent(wsurl())+'&t='+CODE+'&n='+encodeURIComponent(n);
  document.getElementById('cmdA').textContent=
-  'jamjar reaper --url '+wsurl()+' --token '+CODE+' --name '+n;
+  'jamjar reaper --url '+wsurl()+' --token *** --name '+n;
  document.getElementById('cmdB').textContent=
   'cd Downloads\\jamjar-windows\n.\\jamjar-client.exe --url '
-  +wsurl()+' --token '+CODE+' --name '+n
+  +wsurl()+' --token *** --name '+n
  document.getElementById('jamlink').href=
   '/jam?u='+ADDR+'&t='+CODE+'&n='+encodeURIComponent(n||'web');
  document.getElementById('cmdL').textContent=
-  './jamjar-client --url '+wsurl()+' --token '+CODE+' --name '+n
+  './jamjar-client --url '+wsurl()+' --token *** --name '+n
 }
 function signpost(){
  const ua=navigator.userAgent||'', pl=navigator.platform||'';
  const p=/iPhone|iPad|Android/.test(ua)?'cPhone'
-  :(/Mac/.test(pl+ua)?'cMac'
+  :(/Mac/.test(pl+ua)?'cAu'
   :(/Linux|X11/.test(pl+ua)?'cLinux':'cWin'));
  const el=document.getElementById(p);
- if(el){el.style.borderColor='var(--ac)';
-  if(p!=='cMac')document.getElementById('openbtn').style.display='none';}
+ if(el){el.style.borderColor='var(--ac)';}
+ if(!/Mac/.test(pl+ua)){document.getElementById('openbtn').style.display='none';
+  document.getElementById('openhint').style.display='none';}
 }
 signpost();
 function cpText(t){if(navigator.clipboard&&window.isSecureContext)return navigator.clipboard.writeText(t);return new Promise(function(ok,no){try{var ta=document.createElement('textarea');ta.value=t;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.opacity='0';document.body.appendChild(ta);ta.focus();ta.setSelectionRange(0,t.length);ta.select();var done=document.execCommand('copy');ta.remove();done?ok():no(new Error('copy blocked'))}catch(e){no(e)}})}
 function copy(id,b){cpText(document.getElementById(id).textContent).then(()=>{b.textContent='copied ✓';setTimeout(()=>b.textContent='copy',1200)}).catch(()=>{b.textContent='select + Ctrl+C';setTimeout(()=>b.textContent='copy',1600)})}
-function toggle(id){const e=document.getElementById(id);e.style.display=e.style.display==='none'?'':'none'}
 render();
 </script>
 </main></html>"##;
