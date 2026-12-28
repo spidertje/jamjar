@@ -59,7 +59,7 @@ VOLUME /data
 
 # recording dir persists; dashboard default on -> a useful health signal
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
-    CMD curl -fsS -o /dev/null http://127.0.0.1:9444/api/state || exit 1
+    CMD curl -fsSk -o /dev/null https://127.0.0.1:9444/api/state || exit 1
 
 # session key via -e JAMJAR_TOKEN=... (the built-in demo key is LAN-only)
 ENTRYPOINT ["jamjar-hub", "--addr", "0.0.0.0:9443", "--http", "0.0.0.0:9444", "--dir", "/data"]

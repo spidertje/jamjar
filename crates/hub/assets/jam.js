@@ -138,8 +138,8 @@ function micDenied(e) {
   const insecure = !window.isSecureContext;
   st.textContent += insecure
     ? ' \u2014 browser blocks the mic on plain http, so: listening only. '
-      + 'Ask your host for the https link (hub flag --self-signed), or open '
-      + 'the jam through localhost.'
+      + 'Ask your host for the https link (current hubs have it on by default), '
+      + 'or open the jam through localhost.'
     : ' \u2014 no mic (' + ((e && e.name) || 'denied')
       + '), listening only';
 }

@@ -100,15 +100,18 @@ links advertise `yourdomain:9443` instead; if a reverse proxy terminates wss
 somewhere else, be explicit with `--ws-url host[:port]` / `JAMJAR_WS_URL`.
 The startup log always prints what is being announced.
 
-**No domain yet? `JAMJAR_SELF_SIGNED=1`** (or `--self-signed`) makes the hub
-generate a private CA + 390-day leaf cert on first boot into the data
-volume (`tls/`) and serve **https + wss** with it. The browser shows the
-expected one-time warning — the log prints the `sha256` fingerprint to pin
+**No domain yet? Nothing to do — it's the default.** Any non-localhost bind
+serves **https + wss**: the hub generates a private CA + 390-day leaf cert
+on first boot into the data volume (`tls/`). Browsers need this anyway —
+they refuse the microphone on plain http. The browser shows the expected
+one-time warning — the log prints the `sha256` fingerprint to pin
 against. Players who'd rather verify than warn copy `tls/ca.pem` off the
 server once and start their client with `JAMJAR_CA=/path/to/ca.pem` (also
-`--ca`); the REAPER/AU plugin reads the same env var. A real certificate
-(`--cert/--key`, free via Let's Encrypt) remains the zero-warning option —
-self-signed is the fast path, not the final one.
+`--ca`); the REAPER/AU plugin reads the same env var. Turn TLS off with
+`--insecure` (or `JAMJAR_SELF_SIGNED=0`) for a trusted-LAN demo or when a
+reverse proxy terminates TLS for you. A real certificate (`--cert/--key`,
+free via Let's Encrypt) remains the zero-warning option — self-signed is
+the fast path, not the final one.
 
 The container serves **audio on 9443** (wss with certs) and the **session
 browser on 9444** — forward/firewall both. The runtime user is uid

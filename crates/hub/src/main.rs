@@ -724,13 +724,11 @@ fn main() -> std::io::Result<()> {
     let mut ws_url: Option<String> = std::env::var("JAMJAR_WS_URL")
         .ok()
         .filter(|s| !s.is_empty());
-    let mut self_signed = matches!(
-        std::env::var("JAMJAR_SELF_SIGNED")
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    );
+    let env_ss: Option<bool> = std::env::var("JAMJAR_SELF_SIGNED")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let mut tls_opt: Option<bool> = None; // --self-signed / --insecure, last wins
     let mut key: Option<String> = None;
     let mut http_addr: Option<String> = None;
     while let Some(a) = args.next() {
@@ -813,7 +811,8 @@ fn main() -> std::io::Result<()> {
                         .unwrap_or_else(|| die("--ws-url needs a value".into())),
                 )
             }
-            "--self-signed" => self_signed = true,
+            "--self-signed" => tls_opt = Some(true),
+            "--insecure" => tls_opt = Some(false),
             other => eprintln!("jamjar-hub: unknown arg: {other}"),
         }
     }
@@ -854,9 +853,16 @@ fn main() -> std::io::Result<()> {
     if tg.is_some() && http_addr.is_none() {
         die("--tg-* needs --http (join links live on the dashboard)".into());
     }
+    let loopback =
+        addr.starts_with("127.") || addr.starts_with("[::1]") || addr.contains("localhost");
+    // Secure by default: every non-loopback bind gets https + wss (browsers
+    // only hand out the microphone on a secure context, and plain ws carries
+    // the session key in the clear). Precedence: --cert/--key > last of
+    // --self-signed/--insecure > JAMJAR_SELF_SIGNED > non-loopback default.
+    let use_tls = tls_opt.unwrap_or_else(|| env_ss.unwrap_or(!loopback));
     let tls = match (&cert, &key) {
         (Some(c), Some(k)) => Some(make_acceptor(c, k)?),
-        (None, None) if self_signed => {
+        (None, None) if use_tls => {
             // SAN names: whatever we announce + concrete bind host; the
             // wildcard bind itself is meaningless in a certificate.
             let mut names: Vec<String> = Vec::new();
@@ -874,9 +880,14 @@ fn main() -> std::io::Result<()> {
             let st = tls::load_or_create(std::path::Path::new(&dir), &names)?;
             let acc = acceptor_from_pem(&st.cert_pem, &st.key_pem)?;
             eprintln!(
-                "{} self-signed tls (private ca, 390-day leaf) for {} — https + wss",
+                "{} self-signed tls (private ca, 390-day leaf) for {} — https + wss{}",
                 if st.created { "generated" } else { "reusing" },
-                names.join(", ")
+                names.join(", "),
+                if tls_opt == Some(true) || env_ss == Some(true) {
+                    ""
+                } else {
+                    " (default for non-loopback binds; --insecure to opt out)"
+                }
             );
             eprintln!("  the browser warns once; pin sha256:{}", st.fingerprint);
             eprintln!(
@@ -888,13 +899,12 @@ fn main() -> std::io::Result<()> {
         (None, None) => None,
         _ => die("--cert and --key must be given together".into()),
     };
-    if tls.is_none()
-        && !(addr.starts_with("127.") || addr.starts_with("[::1]") || addr.contains("localhost"))
-    {
+    if tls.is_none() && !loopback {
         eprintln!(
-            "WARNING: plain ws:// on a non-loopback address — session key and audio \
-             travel in the clear. For internet use pass --cert/--key (wss://); see \
-             docs/INTERNET.md"
+            "WARNING: plain ws:// on a non-loopback address was explicitly chosen \
+             (--insecure / JAMJAR_SELF_SIGNED=0): session key and audio travel in \
+             the clear, and browsers will NOT allow the microphone on http. For \
+             internet use pass --cert/--key (wss://); see docs/INTERNET.md"
         );
     }
     let rt = tokio::runtime::Runtime::new()?;

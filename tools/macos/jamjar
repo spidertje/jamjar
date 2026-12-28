@@ -39,6 +39,15 @@ PORT=${PORT%%/*}
 HTTPP=$((PORT+1))
 case "$HOST" in 127.0.0.1|localhost) BIND=127.0.0.1 ;; *) BIND=0.0.0.0 ;; esac
 
+# The hub encrypts by default on LAN binds (browsers only hand out the mic
+# on https): if its private CA exists locally, speak wss and trust that CA.
+if [ "$BIND" != "127.0.0.1" ] && [ -f "$JJ_HUB_DIR/tls/ca.pem" ]; then
+  case "$JAMJAR_URL" in
+    ws://*) JAMJAR_URL="wss://${JAMJAR_URL#ws://}" ;;
+  esac
+  export JAMJAR_CA="$JJ_HUB_DIR/tls/ca.pem"
+fi
+
 BIN="$ROOT/target/release"
 export PATH="$HOME/.cargo/bin:$HOME/bin:$HOME/.local/bin:/opt/local/bin:$PATH"
 export DYLD_LIBRARY_PATH="$HOME/.local/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"

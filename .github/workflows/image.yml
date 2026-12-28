@@ -40,24 +40,28 @@ jobs:
           docker run -d --name jj -p 127.0.0.1:9443:9443 -p 127.0.0.1:9444:9444 jamjar-hub:smoke
           trap 'docker logs jj; docker rm -f jj' EXIT
           for i in $(seq 1 30); do
-            curl -fsS -o /dev/null http://127.0.0.1:9444/api/state && break
+            curl -fsSk -o /dev/null https://127.0.0.1:9444/api/state && break
             sleep 1
           done
-          curl -fsS http://127.0.0.1:9444/ | grep -qi jamjar
-          curl -fsS 'http://127.0.0.1:9444/join?t=aaaaaaaaaa&u=jam.test:9443&n=dockertest' \
+          curl -fsSk https://127.0.0.1:9444/ | grep -qi jamjar
+          curl -fsSk 'https://127.0.0.1:9444/join?t=aaaaaaaaaa&u=jam.test:9443&n=dockertest' \
             | grep -qi dockertest
-          curl -fsS http://127.0.0.1:9444/qr.js | grep -qi 'QR Code Generator'
+          curl -fsSk https://127.0.0.1:9444/qr.js | grep -qi 'QR Code Generator'
           python3 - <<'PYEOF'
-          import base64, socket
+          import base64, socket, ssl
+          # -k / unverified below is safe: TLS peer is OUR OWN self-signed
+          # smoke cert on loopback inside this job — no network path to MITM.
           k = base64.b64encode(bytes(range(16))).decode()
           req = ("GET / HTTP/1.1\r\nHost: smoke\r\nUpgrade: websocket\r\n"
                  "Connection: Upgrade\r\nSec-WebSocket-Key: " + k +
                  "\r\nSec-WebSocket-Version: 13\r\n\r\n")
-          s = socket.create_connection(("127.0.0.1", 9443), timeout=10)
+          ctx = ssl._create_unverified_context()
+          raw = socket.create_connection(("127.0.0.1", 9443), timeout=10)
+          s = ctx.wrap_socket(raw, server_hostname="localhost")
           s.sendall(req.encode())
           head = s.recv(4096)
           assert b" 101 " in head, head[:200]
-          print("ws handshake: ok")
+          print("wss handshake: ok")
           PYEOF
           echo "image smoke: ok"
 

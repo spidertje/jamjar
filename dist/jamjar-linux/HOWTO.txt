@@ -2,12 +2,19 @@ jamjar — internet jam sessions (Linux x86_64)
 
 HOST — run the hub:
   ./jamjar-hub --addr 0.0.0.0:9443 --http 0.0.0.0:9444
-  prints the join link to share (HTTP API/UI on 9444, websocket on 9443).
+  prints the join link to share (dashboard UI on 9444, websocket on 9443).
+  HTTPS + WSS ARE ON by default for any non-localhost bind: a private CA +
+  cert are created in <dir>/tls/ (browser warns once; sha256 pin printed at
+  boot). Behind a TLS-terminating reverse proxy add --insecure.
   Session key: --token YOURKEY (or JAMJAR_TOKEN=...); a demo key prints a warning.
 
 PLAYER — join a jam:
-  ./jamjar-client --url ws://HUB-IP:PORT/ --token <invite-token> --name yourname
+  Easiest: just open the join link in a browser — the microphone works,
+  because the hub serves https by default. Or run the native client:
+  ./jamjar-client --url wss://HUB-IP:PORT/ --token <invite-token> --name yourname
   (the join link you clicked already has the exact command)
+  If the hub uses its self-signed cert, ask the host for tls/ca.pem and set
+  JAMJAR_CA=/path/to/ca.pem — or just use the browser link.
   Headphones on. Pick audio devices when asked, or --list-devices.
 
 Built on a plain x86_64 Linux; needs no extra runtime (libopus bundled static).

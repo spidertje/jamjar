@@ -655,8 +655,8 @@ button:disabled{opacity:.5}
  <p id="st">headphones on &mdash; the mic permission comes next.</p>
  <p id="warn" hidden style="color:#e8a03c">this page is plain http, so the browser
   will not hand out the microphone here &mdash; you can listen, but not be heard. for
-  two-way jamming use the host&rsquo;s https link (hub flag <code>--self-signed</code>)
-  or open the jam through localhost.</p>
+  two-way jamming use the host&rsquo;s https link (current hubs have it on by
+  default) or open the jam through localhost.</p>
  <script>if (!window.isSecureContext) document.getElementById('warn').hidden = false;</script>
 </main>
 <script type="module" src="/jam.js"></script>

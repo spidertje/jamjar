@@ -4,8 +4,8 @@ services:
   jamjar:
     image: ghcr.io/spidertje/jamjar-hub:latest
     ports:
-      - "9443:9443" # hub audio/control (ws; wss when certs are passed)
-      - "9444:9444" # session browser dashboard
+      - "9443:9443" # hub audio/control (wss by default; plain ws with --insecure)
+      - "9444:9444" # session browser dashboard (https by default)
     environment:
       # the session key your band types once (or uses invites instead):
       JAMJAR_TOKEN: <session-key>
@@ -14,10 +14,12 @@ services:
       # JAMJAR_TG_CHAT: <chat-id>
       # JAMJAR_PUBLIC_URL: https://jam.yourdomain.example
       # JAMJAR_WS_URL: jam.yourdomain.example  # only if a reverse proxy terminates wss elsewhere
-      # https + wss with an auto self-signed cert: generated once into the
-      # data volume at tls/ca.pem; browser warns once (pin shown at boot);
-      # bandmates verify fully with JAMJAR_CA=<path>/ca.pem on their client:
-      # JAMJAR_SELF_SIGNED: "1"
+      # HTTPS + WSS ARE ON BY DEFAULT (private self-signed cert generated
+      # once into the data volume at tls/ca.pem; the browser warns once —
+      # pin shown at boot; bandmates verify fully with
+      # JAMJAR_CA=<path>/ca.pem on their native client).
+      # Behind a TLS-terminating reverse proxy, turn it off with
+      # JAMJAR_SELF_SIGNED: "0"  (or --insecure in command)
     volumes:
       - jamjar-data:/data # recorded sessions (named volume = rights just work;
       # for a bind mount, chown the host dir to uid 10001)
