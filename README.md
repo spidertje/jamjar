@@ -24,6 +24,7 @@ see [docs/INTERNET.md](docs/INTERNET.md). MIT.
 | **[Player's & host's guide](docs/USER-GUIDE.md)** | musicians — join a jam, run a session, get the recording. No programming knowledge needed |
 | **[Technical documentation](docs/TECHNICAL.md)** | how and *why* everything works — grid, clock sync, wire protocol, sample-rate bridge, formats, verification gates — with schematics |
 | **[Internet guide](docs/INTERNET.md)** | playing beyond the LAN: TLS, router setup, VPS option |
+| **[LIVE-MODE design spike](docs/LIVE-MODE.md)** | the road not (yet) taken: sub-100 ms ensemble play over WebTransport — design, trade-offs, kill criteria |
 | [PLAN.md](PLAN.md) | phase history and backlog |
 
 ## Session browser & bundles
@@ -63,6 +64,21 @@ encrypted page, so this works out of the box.
 <td><img src="docs/img/jam-web-idle.png" width="420" alt="browser jam page before joining"></td>
 <td><img src="docs/img/jam-web-live.png" width="420" alt="browser jam in session"></td>
 </tr></table>
+
+The browser page is a full mixer at your ears: a card per bandmate with
+**volume, pan and mute**, a **reverb send** (listener-side only — others
+still hear you dry), a **noise gate** that keeps room bleed off the stem,
+and a small **network footer**: your round-trip time plus each bandmate's,
+with a dropout tally when someone's pipe goes bad. Your mix is remembered
+by the hub **under your name**, so it follows you from laptop to phone.
+If your connection stumbles, the page says *catching up* instead of
+pretending; the grid never waits for a late interval.
+
+**A shared backing track.** The live-room card in the host console takes a
+WAV upload and streams it onto the grid as the virtual band member
+*backing*: everyone hears the same take at the same bars, it can be mixed
+and muted like any player (the name `backing` is reserved for it), and it
+lands in the bundle as a stem — no DAW clicking along to a phone speaker.
 
 **Zero-terminal joining (macOS).** Bandmates install the free join handler
 once — `curl -fsSL
@@ -205,6 +221,8 @@ or use WSL/Linux for the first test.
     --bpm 120 --bpi 8 --token "your-session-key"
     # (or set JAMJAR_TOKEN in the environment instead of --token;
     #  without either, the built-in demo key is used and the hub says so)
+    # optional: --bitrate 64 (kbps, 16–256) — announced to every client,
+    # so the whole band encodes at the rate your uplink can carry
 ```
 
 **2. Each player:** set the session key in the environment

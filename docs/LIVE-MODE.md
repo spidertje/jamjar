@@ -1,0 +1,78 @@
+# LIVE-MODE — design spike: a low-latency ensemble mode (not built)
+
+Status: **design only.** Nothing here is implemented; jamjar stays
+grid-quantised by default. This document exists because the SonoBus/Jamulus
+comparison (see the analysis report) asked the obvious question: *everyone
+else trades latency down to the tens of milliseconds — when would jamjar
+want to, and what would it cost?*
+
+## The three philosophies, one line each
+
+* **Jamulus**: minimise latency (~25–50 ms one hop) by making the server
+  mix everything on a fixed small buffer. Musicians hear a *fold*, not
+  stems; the network is fought head-on with CBR, tiny packets (12–36 B),
+  packet-loss concealment at 35 % and RESTRICTED_LOWDELAY Opus.
+* **SonoBus**: hide the network from the transport by giving every
+  *listener* a per-peer jitter buffer (0–5000 ms, auto-grow at 15 drops/s)
+  on top of P2P UDP. Quality first; latency is whatever you tolerate.
+* **jamjar**: quantise the network. Nobody plays "now"; everyone plays
+  interval *n*, which is a bar on a shared metronome. Variance becomes
+  silence in one slot, never a trainwreck, and the by-product is a
+  perfect multitrack. This is the differentiator — it is why bundles exist
+  and why a 3G guitarist can sit in.
+
+Quantisation costs exactly one thing: **round-trip feel**. A drummer in
+the room with the guitarist needs < ~25 ms; jamjar gives them a bar. For
+taking turns, composing riffs, or remote overdubs the grid is strictly
+better. For comping live behind a soloist it isn't. Hence: a mode, not a
+rewrite.
+
+## What LIVE-MODE would have to be
+
+**Transport: WebTransport (HTTP/3 datagrams) side-by-side with the WS
+grid.** QUIC datagrams give unordered, unreliable small messages — what
+live monitoring wants — while the existing `JJ` interval frames keep
+running untouched on the same hub. Browsers get WebTransport natively
+(Chrome/Edge/Safari 18+); Firefox is the known gap (same story as WebMIDI,
+and the same answer: fall back to the grid, tell the user why). Rust side
+is `quinn`/`wt-edge` behind the existing TLS stack; invite auth reuses the
+session key as a header pre-handshake.
+
+**Timing: per-listener delay lines, Jamulus-style fold.** Each sender keeps
+the same Opus encoder, drops to 10 ms frames (Opus `SET_SIGNAL` voice +
+`SET_COMPLEXITY 10`) and sends datagrams tagged with monotonic sample
+position. Receivers hold a **30–80 ms adaptive buffer per source**
+(SonoBus's auto-grow insight, *grow-only under damage*, shrink only on
+manual reset — mid-jam resyncs are audible). The hub stays dumb: it
+forwards datagrams and stamps nothing. Interval recording keeps running
+**in parallel** at the coarse grid, so the bundle is still generated even
+during a LIVE-MODE jam; a live-mode frame simply also lands in whatever
+interval covers its timestamp.
+
+**What must NOT change:** invites, TLS, stems, the click, the mixer UI.
+The mixer card gains one badge (LIVE/GRID per player) and a per-source
+buffer readout — the network board we shipped is exactly the instrument
+this mode needs, which is why it was built first.
+
+## Why it is a spike and not a feature
+
+1. **The hard part is the room, not the wire.** Below ~25 ms you are in
+   acoustic-loop territory: monitoring must be headphones-tight and the
+   fold mix has to be personally right, or the whole band fights the
+   latency instead of playing. That is a UI problem jamjar has not earned
+   yet (per-listener mixer: shipped — this is its foundation).
+2. **Firefox/WebTransport gap** forks the band into two experiences inside
+   one session. Unacceptable until WebTransport is everywhere the invite
+   links land.
+3. **QUIC on hostile NATs** (the mobile-uplink crowd jamjar exists for) is
+   exactly where datagrams die; the mode would be opt-in on the best
+   connections only, which inverts the project's promise ("the worst pipe
+   joins too") unless the fallback is seamless.
+
+**Recommendation:** build a throwaway quinn↔browser datagram ping/pong
+spike (one weekend, `crates/spike-live/`, never shipped) to measure p95
+datagram loss and jitter over the real-world links the band uses. Decide
+on numbers, not vibes. Until then: the grid, plus the mixer and network
+board that make the grid legible — plus the backing lane, which removes
+the most common "I need the click-track under me" reason to want LIVE
+mode in the first place.

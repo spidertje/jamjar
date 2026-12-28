@@ -100,15 +100,30 @@ Two message families on one WebSocket:
   rejects unknown kinds and payloads over a hard cap (4 MiB), so a hostile
   client can neither desync the room nor exhaust memory.
 
-Audio is **Opus, mono, 96 kbps, music application** — mono because each
-player is one stem, 96 kbps because Opus at that rate is transparent for
-most instruments and keeps a 2-second interval around 24 KB (a bar fits in
-one TCP burst even on mobile uplink).
+Audio is **Opus, mono, music application** — mono because each player is
+one stem. The default **96 kbps** is transparent for most instruments and
+keeps a 2-second interval around 24 KB (a bar fits in one TCP burst even
+on mobile uplink); `--bitrate` (kbps 16–256, env `JAMJAR_BITRATE`) retunes
+the whole band at once: the hub broadcasts the rate in `welcome` and every
+client — native and browser — re-pins its encoder to it.
 
 Every upload carries its **absolute interval number**. A late packet doesn't
 "stall the room"; it just means the receiver renders silence for that slot
 and counts a dropout. Reordering is impossible to be harmful for the same
 reason.
+
+The audibility rule falls out of capture physics and is identical in every
+client: the audio of interval *n* is finished being captured **at**
+boundary *n+1*, so it can only be heard **during window n+1** (the native
+client mixes the previous interval into the current render; jam.js
+schedules `at = t0 + (n+1)·iv`). Scheduling at boundary *n* — which an
+early reading of the grid tempts you into — drops every single arrival.
+
+JSON control also carries the room's **network story**: every few seconds
+a client sends `stats` {sent, heard, dropouts, rtt_ms}; the hub stores the
+latest card per player and fans out `room_stats` (also visible in
+`/api/state` as `net`), so latency and dropouts are something the band
+sees, not something it suspects.
 
 ## 6. The client core: capture, render, bridge
 
@@ -254,6 +269,22 @@ The bandmate's side of the same flow — the join page behind every invite:
 * Session key comparison is constant-time; supply via `--token` or the
   `JAMJAR_TOKEN` environment; without one the hub prints a loud warning and
   runs on the built-in demo key (LAN only).
+* **Backing lane:** `POST /api/backing/upload` (raw WAV ≤ 64 MB, host key
+  rides the query since the body is bytes) parses PCM 8/24/32-int and
+  float, resamples to 48 kHz mono, and keeps the take in memory. Start
+  spawns a task that encodes at the room bitrate and injects
+  `frame::build_down(n, "backing", …)` a few ms **after** each grid
+  boundary — the same arrival moment a human flush produces, because
+  playback is arrival-triggered. The lane writes stems like any player,
+  announces join/left, and stops cleanly; the name `backing` is rejected
+  at join so nobody can squat on it.
+* **Mixer memory:** `GET/POST /api/mix` is the one keyless POST — a jam
+  player has no host key but should keep their mix across devices. Per
+  name (slug-validated), 8 KB cap, stored as `mix-<name>.json` next to
+  the session directories; the browser layers localStorage on top for
+  instant recall.
+* `--bitrate` is advertised in `welcome` (serde default keeps old clients
+  talking: they simply never see the field and encode at their own 96k).
 
 ## 10. TLS / playing over the internet
 
