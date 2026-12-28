@@ -715,7 +715,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jamjar-au"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jamjar-clap",
  "manguebyte-au",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "jamjar-clap"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clack-extensions",
  "clack-plugin",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "jamjar-clapcheck"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clack-extensions",
  "clack-host",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "jamjar-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "futures-util",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "jamjar-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "audiopus_sys",
  "hound",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "jamjar-hub"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "hound",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "jamjar-sim"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "jamjar-engine",
@@ -807,14 +807,14 @@ dependencies = [
 
 [[package]]
 name = "jamjar-vst3core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jamjar-clap",
 ]
 
 [[package]]
 name = "jamjar-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jamjar-engine",
  "js-sys",
