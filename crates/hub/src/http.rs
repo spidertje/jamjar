@@ -361,7 +361,7 @@ async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
                 "backing".into(),
                 serde_json::json!({
                     "loaded": !b.samples.is_empty(),
-                    "playing": b.stream.is_some(),
+                    "playing": b.stream.as_ref().is_some_and(|h| !h.is_finished()),
                     "seconds": (b.samples.len() as f64 / 48_000.0 * 10.0).round() / 10.0,
                 }),
             );
@@ -1169,7 +1169,7 @@ const PAGE: &str = r##"<!doctype html>
  <div class="sub">jam in sync &mdash; over the internet</div>
  <div class="sub" id="gridinfo">&hellip;</div>
  <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
-  <span id="hostbadge" hidden>&#128275; host &middot; unlocked</span>
+  <span id="hostbadge" hidden>&#9679;&#xFE0E; host &middot; unlocked</span>
   <span id="keybox" style="display:flex;gap:6px">
    <input id="hkey" class="inp" type="password" placeholder="host password" style="width:140px"
      onkeydown="if(event.key==='Enter')saveKey()">

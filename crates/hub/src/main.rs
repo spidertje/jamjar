@@ -753,9 +753,12 @@ pub(crate) async fn backing_upload(hub: &Hub, bytes: &[u8]) -> Result<serde_json
 /// also written as a stem, so the multitrack contains the take.
 pub(crate) async fn backing_start(hub: &Hub) -> Result<(), String> {
     let mut b = hub.backing.lock().await;
-    if b.stream.is_some() {
+    if b.stream.as_ref().is_some_and(|h| !h.is_finished()) {
         return Err("backing track is already playing".into());
     }
+    // a lane that ended on its own leaves a finished handle behind; it
+    // must not block a replay (state_json treats !is_finished as playing)
+    b.stream = None;
     if b.samples.is_empty() {
         return Err("upload a .wav first".into());
     }
@@ -825,6 +828,7 @@ pub(crate) async fn backing_start(hub: &Hub) -> Result<(), String> {
         })
         .unwrap();
         tx.send(Message::text(left)).ok();
+        println!("- {BACKING_NAME} left (track finished)");
     });
     b.stream = Some(handle.abort_handle());
     Ok(())
@@ -834,13 +838,16 @@ pub(crate) async fn backing_start(hub: &Hub) -> Result<(), String> {
 pub(crate) async fn backing_stop(hub: &Hub) {
     let mut b = hub.backing.lock().await;
     if let Some(h) = b.stream.take() {
-        h.abort();
-        let r = hub.room.lock().await;
-        let left = serde_json::to_string(&Msg::PlayerLeft {
-            player: BACKING_NAME.into(),
-        })
-        .unwrap();
-        r.tx.send(Message::text(left)).ok();
+        if !h.is_finished() {
+            h.abort();
+            let r = hub.room.lock().await;
+            let left = serde_json::to_string(&Msg::PlayerLeft {
+                player: BACKING_NAME.into(),
+            })
+            .unwrap();
+            r.tx.send(Message::text(left)).ok();
+        }
+        // already finished: the task sent its own PlayerLeft on the way out
     }
 }
 
