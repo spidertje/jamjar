@@ -80,6 +80,8 @@ WAV upload and streams it onto the grid as the virtual band member
 and muted like any player (the name `backing` is reserved for it), and it
 lands in the bundle as a stem — no DAW clicking along to a phone speaker.
 
+![host console: live room with players and the backing transport](docs/img/hub-console-live.png)
+
 **Zero-terminal joining (macOS).** Bandmates install the free join handler
 once — `curl -fsSL
 https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh`
