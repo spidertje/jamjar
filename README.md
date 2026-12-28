@@ -82,6 +82,15 @@ lands in the bundle as a stem — no DAW clicking along to a phone speaker.
 
 ![host console: live room with players and the backing transport](docs/img/hub-console-live.png)
 
+**The tape — hear the jam the morning after.** Every session card links to
+`/tape/<session>`: a review page that plays the real stems back on the
+original grid. A timeline shows who was in the room take by take (read
+straight from the stems on disk), you can mute, solo or **spotlight** any
+track while listening, and pin **take-anchored notes** — *take 12, keep
+this one* — that travel inside the bundle as `notes.json`. A jam poster,
+generated from the session's own presence data, comes out of it too. No
+DAW, no download required to relive it.
+
 **Zero-terminal joining (macOS).** Bandmates install the free join handler
 once — `curl -fsSL
 https://raw.githubusercontent.com/spidertje/jamjar/main/tools/macos/install-join.sh | sh`

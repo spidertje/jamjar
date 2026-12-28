@@ -296,6 +296,10 @@ pub fn package(session: &Path, out: &Path, opts: &BundleOpts) -> std::io::Result
                 .map_err(|e| eio(format!("zip {name}: {e}")))
         };
         add("session.json", manifest_raw.as_bytes())?;
+        // take notes travel with the recording: they are part of the tape
+        if let Ok(nj) = std::fs::read(session.join("notes.json")) {
+            add("notes.json", &nj)?;
+        }
         add("jamjar.rpp", &std::fs::read(bundle.join("jamjar.rpp"))?)?;
         add("mixdown.wav", &std::fs::read(bundle.join("mixdown.wav"))?)?;
         add("click.wav", &std::fs::read(bundle.join("click.wav"))?)?;

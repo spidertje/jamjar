@@ -228,6 +228,18 @@ pub async fn route(
         if path == "/api/mix" {
             return save_mix(hub, body).await;
         }
+        // take notes are public like the tape itself: knowing the session
+        // name is the capability (same threat model as /bundle/)
+        if let Some(rest) = path.strip_prefix("/api/session/") {
+            return match rest.strip_suffix("/notes") {
+                Some(name) => tape_notes(hub, name, body),
+                None => (
+                    405,
+                    "application/json",
+                    b"{\"error\":\"only /notes exists here\"}".to_vec(),
+                ),
+            };
+        }
         // raw WAV body leaves no room for a JSON key: it rides the query
         if path == "/api/backing/upload" {
             let key = url_param(query, "key");
@@ -263,6 +275,7 @@ pub async fn route(
         ),
         "/api/state" => (200, "application/json", state_json(hub, ws_hint).await),
         "/api/mix" => load_mix(hub, query),
+        p if p.starts_with("/api/session/") => tape_api(hub, &p["/api/session/".len()..]),
         "/join" => join_page(query),
         "/jam" => (200, "text/html; charset=utf-8", JAMPAGE.as_bytes().to_vec()),
         "/jam.js" => (
@@ -281,6 +294,16 @@ pub async fn route(
             include_bytes!("../assets/jamjam_bg.wasm").to_vec(),
         ),
         p if p.starts_with("/bundle/") => bundle(hub, &p["/bundle/".len()..]).await,
+        p if p.starts_with("/tape/") => (
+            200,
+            "text/html; charset=utf-8",
+            TAPEPAGE.as_bytes().to_vec(),
+        ),
+        "/tape.js" => (
+            200,
+            "text/javascript; charset=utf-8",
+            include_str!("../assets/tape.js").as_bytes().to_vec(),
+        ),
         p if p.starts_with("/preview/") => {
             let name = &p["/preview/".len()..];
             match session_file(hub, name) {
@@ -475,6 +498,193 @@ async fn bundle(hub: &Hub, name: &str) -> (u16, &'static str, Vec<u8>) {
         Ok(b) => (200, "application/zip", b),
         Err(_) => (404, "text/plain", b"bundle missing".to_vec()),
     }
+}
+
+/// The tape: review-page data for one session. Presence per take comes
+/// from the stem files themselves (runs of interval indices), so there is
+/// no second book of record to drift.
+fn tape_api(hub: &Hub, tail: &str) -> (u16, &'static str, Vec<u8>) {
+    let parts: Vec<&str> = tail.split('/').collect();
+    match parts.as_slice() {
+        [name] => tape_json(hub, name),
+        [name, "wav", player, take] => tape_wav(hub, name, player, take),
+        _ => (
+            404,
+            "application/json",
+            b"{\"error\":\"no such tape path\"}".to_vec(),
+        ),
+    }
+}
+
+fn tape_json(hub: &Hub, name: &str) -> (u16, &'static str, Vec<u8>) {
+    let notfound = |why: &str| {
+        (
+            404,
+            "application/json",
+            serde_json::json!({ "error": why }).to_string().into_bytes(),
+        )
+    };
+    let Some(dir) = session_file(hub, name) else {
+        return notfound("no such session");
+    };
+    let Ok(raw) = std::fs::read_to_string(dir.join("session.json")) else {
+        return notfound("no manifest");
+    };
+    let m: serde_json::Value = raw.parse().unwrap_or(serde_json::Value::Null);
+    let mut players: Vec<serde_json::Value> = Vec::new();
+    let mut intervals = 0u64;
+    let mut bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let mut takes: Vec<u64> = Vec::new();
+            let mut pb = 0u64;
+            if let Ok(id) = std::fs::read_dir(&p) {
+                for ie in id.flatten() {
+                    let n = ie.file_name().to_string_lossy().to_string();
+                    if let Some(core) = n
+                        .strip_prefix("interval_")
+                        .and_then(|s| s.strip_suffix(".wav"))
+                    {
+                        if let Ok(t) = core.parse::<u64>() {
+                            takes.push(t);
+                            intervals = intervals.max(t + 1);
+                            if let Ok(md) = ie.metadata() {
+                                pb += md.len();
+                            }
+                        }
+                    }
+                }
+            }
+            if takes.is_empty() {
+                continue;
+            }
+            takes.sort_unstable();
+            takes.dedup();
+            // presence as compact runs [[start,len],…] of interval indices
+            let mut runs: Vec<[u64; 2]> = Vec::new();
+            for t in takes {
+                match runs.last_mut() {
+                    Some(r) if r[0] + r[1] == t => r[1] += 1,
+                    _ => runs.push([t, 1]),
+                }
+            }
+            bytes += pb;
+            players.push(serde_json::json!({
+                "name": e.file_name().to_string_lossy(),
+                "count": runs.iter().map(|r| r[1]).sum::<u64>(),
+                "runs": runs,
+            }));
+        }
+    }
+    players.sort_by_key(|p| p["name"].as_str().unwrap_or("").to_string());
+    let notes: serde_json::Value = std::fs::read_to_string(dir.join("notes.json"))
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| serde_json::json!([]));
+    let live = std::path::Path::new(&hub.dir)
+        .file_name()
+        .map(|d| d == name)
+        .unwrap_or(false);
+    let packaged = dir
+        .parent()
+        .map(|p| p.join(format!("{name}.zip")).exists())
+        .unwrap_or(false);
+    let interval_seconds = match (
+        m.get("frames_per_interval").and_then(|f| f.as_f64()),
+        m.get("sample_rate").and_then(|s| s.as_f64()),
+    ) {
+        (Some(f), Some(sr)) if sr > 0.0 => f / sr,
+        _ => 2.4,
+    };
+    (
+        200,
+        "application/json",
+        serde_json::json!({
+            "name": name, "live": live, "packaged": packaged,
+            "bpm": m.get("bpm"), "bpi": m.get("bpi"), "sample_rate": m.get("sample_rate"),
+            "interval_seconds": interval_seconds, "t0_millis": m.get("t0_millis"),
+            "intervals": intervals, "bytes": bytes,
+            "players": players, "notes": notes,
+        })
+        .to_string()
+        .into_bytes(),
+    )
+}
+
+fn tape_wav(hub: &Hub, name: &str, player: &str, take: &str) -> (u16, &'static str, Vec<u8>) {
+    if !valid_name(player)
+        || take.is_empty()
+        || take.len() > 9
+        || !take.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (400, "text/plain", b"bad player or take".to_vec());
+    }
+    let Some(dir) = session_file(hub, name) else {
+        return (404, "text/plain", b"no such session".to_vec());
+    };
+    let n: u64 = take.parse().unwrap_or(u64::MAX);
+    match std::fs::read(dir.join(player).join(format!("interval_{n:09}.wav"))) {
+        Ok(b) => (200, "audio/wav", b),
+        Err(_) => (404, "text/plain", b"no such take".to_vec()),
+    }
+}
+
+/// Pin a note to a take. Notes live in notes.json next to the stems, and
+/// package() ships the file inside the bundle so they travel with the
+/// recording itself. No host key: the tape is as public as /bundle/.
+fn tape_notes(hub: &Hub, name: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+    let err = |why: &str, code: u16| {
+        (
+            code,
+            "application/json",
+            serde_json::json!({ "error": why }).to_string().into_bytes(),
+        )
+    };
+    let Some(dir) = session_file(hub, name) else {
+        return err("no such session", 404);
+    };
+    let Ok(j) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return err("bad json", 400);
+    };
+    let by = j.get("by").and_then(|s| s.as_str()).unwrap_or("guest");
+    let by = if valid_name(by) { by } else { "guest" };
+    let Some(tk) = j.get("take").and_then(|t| t.as_u64()) else {
+        return err("take (number) required", 400);
+    };
+    if tk > 999_999 {
+        return err("take number out of range", 400);
+    }
+    let text = j.get("text").and_then(|s| s.as_str()).unwrap_or("").trim();
+    if text.is_empty() || text.chars().count() > 280 {
+        return err("text of 1..280 chars required", 400);
+    }
+    let path = dir.join("notes.json");
+    let mut notes: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if notes.len() >= 1000 {
+        return err("note limit for this session reached", 400);
+    }
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    notes.push(serde_json::json!({ "by": by, "take": tk, "text": text, "at": at }));
+    if std::fs::write(&path, serde_json::to_string_pretty(&notes).unwrap()).is_err() {
+        return err("could not write notes", 500);
+    }
+    (
+        200,
+        "application/json",
+        serde_json::json!({ "ok": true, "count": notes.len() })
+            .to_string()
+            .into_bytes(),
+    )
 }
 
 fn newest_interval(dir: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -1121,6 +1331,163 @@ fn percent_decode(v: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// The tape: per-session review page. Shell only — all data is fetched
+/// by tape.js from /api/session/<name>, so one page serves every session.
+const TAPEPAGE: &str = r##"<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>the tape &middot; jamjar</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--tx:#e6edf3;--mu:#8b949e;--bd:#30363d;
+ --bd2:#21262d;--acc:#f778ba;--ac:#3fb950}
+*{box-sizing:border-box}html,body{margin:0}
+body{background:var(--bg);color:var(--tx);font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding-bottom:80px}
+button{font:inherit;cursor:pointer}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.wrap{max-width:1060px;margin:0 auto;padding:22px 20px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:6px 0 16px}
+.logo{color:var(--acc);font-weight:800;font-size:20px}
+.logo small{color:var(--mu);font-weight:400;font-size:13px;margin-left:10px}
+.badge{background:var(--ac);color:#04260f;border-radius:99px;font-size:11px;font-weight:700;padding:2px 9px}
+.spacer{flex:1}
+.btn{display:inline-flex;align-items:center;gap:8px;background:var(--ac);color:#04260f;
+ border:0;border-radius:8px;padding:8px 14px;font-weight:700;text-decoration:none}
+.btn.sec{background:var(--card);color:var(--tx);border:1px solid var(--bd)}
+.btn.sec:hover{border-color:var(--mu)}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:18px}
+.meta{display:flex;flex-wrap:wrap;gap:10px;margin:4px 0 18px}
+.chip{display:inline-flex;align-items:center;gap:7px;background:var(--card);
+ border:1px solid var(--bd);border-radius:99px;padding:4px 13px;font-size:13px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ac)}
+.tl-card{padding:16px 16px 10px;margin-bottom:16px}
+.tl-head{display:flex;align-items:baseline;gap:12px;margin-bottom:10px;flex-wrap:wrap}
+.tl-head h2{margin:0;font-size:15px}
+.tl-head .hint{color:var(--mu);font-size:12.5px}
+#tlwrap{position:relative}
+canvas{display:block;width:100%;border-radius:8px}
+#tip{position:absolute;pointer-events:none;background:#1c2128;border:1px solid var(--bd);
+ border-radius:8px;padding:7px 10px;font-size:12.5px;opacity:0;transition:opacity .12s;
+ white-space:nowrap;z-index:5;box-shadow:0 6px 20px #000a}
+.legend{display:flex;flex-wrap:wrap;gap:14px;color:var(--mu);font-size:12px;padding:9px 2px 2px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.transport{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+.tbtn{width:46px;height:46px;border-radius:50%;border:1px solid var(--bd);background:var(--card);
+ color:var(--tx);font-size:17px;display:inline-flex;align-items:center;justify-content:center}
+.tbtn.main{background:var(--ac);border-color:var(--ac);color:#04260f;width:56px;height:56px;font-size:20px}
+.tbtn:hover{border-color:var(--mu)}
+.pos{font-variant-numeric:tabular-nums;font-size:14px}
+.pos small{color:var(--mu)}
+.vol{display:flex;align-items:center;gap:8px;color:var(--mu);font-size:13px}
+input[type=range]{accent-color:var(--ac);height:22px}
+.stems{display:grid;gap:10px;margin-bottom:18px}
+.stem{display:grid;grid-template-columns:230px 1fr 170px;gap:14px;align-items:center;
+ background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px 16px;transition:border-color .15s}
+.stem.spot{border-color:var(--acc)}
+.stem.hidden-row{opacity:.35}
+.who{display:flex;align-items:center;gap:10px;min-width:0}
+.av{width:34px;height:34px;border-radius:50%;display:inline-flex;align-items:center;
+ justify-content:center;font-weight:800;color:#0d1117;font-size:15px;flex:none}
+.who .n{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.who .r{display:block;font-size:12px;color:var(--mu);font-weight:400}
+.bar{display:flex;align-items:center;gap:10px;min-width:0}
+.meter{height:6px;border-radius:99px;background:var(--bd2);position:relative;overflow:hidden;flex:1;min-width:60px}
+.meter i{position:absolute;inset:0;transform-origin:left;transform:scaleX(0);border-radius:99px}
+.bar input[type=range]{width:120px;flex:none}
+.tools{display:flex;gap:8px;justify-content:flex-end}
+.tb{background:var(--bg);border:1px solid var(--bd);color:var(--mu);border-radius:6px;
+ padding:4px 11px;font-size:12.5px;font-weight:600}
+.tb:hover{color:var(--tx);border-color:var(--mu)}
+.tb.on{background:var(--tx);color:#0d1117;border-color:var(--tx)}
+.tb.spot-on{background:var(--acc);color:#28061a;border-color:var(--acc)}
+.cols{display:grid;grid-template-columns:1.25fr 1fr;gap:16px}
+@media (max-width:860px){.cols{grid-template-columns:1fr}
+ .stem{grid-template-columns:170px 1fr}
+ .tools{grid-column:1/-1;justify-content:flex-start}}
+h3{margin:0 0 12px;font-size:14px}
+h3 small{color:var(--mu);font-weight:400;margin-left:8px}
+.note{display:flex;gap:10px;padding:9px 0;border-top:1px solid var(--bd2)}
+.note:first-of-type{border-top:0}
+.note .av{width:26px;height:26px;font-size:12px}
+.note .m{font-size:13.5px;overflow-wrap:anywhere}
+.note .t{font-size:11.5px;color:var(--mu)}
+.note .tk{color:var(--acc);font-weight:700;cursor:pointer}
+.noteform{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.noteform input{background:var(--bg);border:1px solid var(--bd);border-radius:8px;
+ color:var(--tx);padding:9px 12px;font:inherit;min-width:0}
+.noteform input[type=text]:first-child{flex:2}
+#noteBy{flex:0 0 90px}
+.noteform input:focus{border-color:var(--mu);outline:none}
+.stat{display:flex;justify-content:space-between;gap:12px;padding:8px 0;
+ border-top:1px solid var(--bd2);font-size:13.5px}
+.stat:first-of-type{border-top:0}
+#modal{position:fixed;inset:0;background:#000c;display:none;align-items:center;
+ justify-content:center;z-index:50;padding:20px}
+#modal.open{display:flex}
+#modal .box{background:var(--card);border:1px solid var(--bd);border-radius:14px;
+ padding:20px;max-width:460px;width:100%}
+#modal canvas{border-radius:10px;background:var(--bg)}
+.modal-actions{display:flex;gap:10px;margin-top:14px;justify-content:flex-end}
+#toasts{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:60;
+ display:flex;flex-direction:column;gap:8px;align-items:center}
+.toast{background:#1c2128;border:1px solid var(--ac);border-radius:99px;
+ padding:9px 18px;font-size:13.5px;box-shadow:0 8px 24px #000b}
+.kbd{border:1px solid var(--bd);border-bottom-width:2px;border-radius:5px;
+ padding:0 6px;font-size:11.5px;color:var(--mu);background:var(--bg)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body>
+<div class="wrap">
+ <header>
+  <span class="logo">jamjar <small>the tape</small></span>
+  <span class="spacer"></span>
+  <button class="btn sec" id="posterBtn">jam poster</button>
+  <a class="btn" id="zipbtn" href="#">download bundle (.zip)</a>
+ </header>
+ <div class="meta" id="chips"></div>
+ <div class="card tl-card">
+  <div class="tl-head"><h2 id="tln">the jam, take by take</h2>
+   <span class="hint">click to seek &middot; <span class="kbd">space</span> play &middot; <span class="kbd">&larr;</span><span class="kbd">&rarr;</span> take</span></div>
+  <div id="tlwrap"><canvas id="tl" height="120" aria-label="take timeline"></canvas>
+   <div id="tip" role="status"></div></div>
+  <div class="legend" id="legend"></div>
+ </div>
+ <div class="transport">
+  <button class="tbtn main" id="play" aria-label="play">&#9654;</button>
+  <div class="pos"><span id="pos">take 1</span> <small id="clock"></small></div>
+  <span class="spacer"></span>
+  <label class="vol">you <input type="range" id="master" min="0" max="1" step="0.01" value="0.85" aria-label="master volume"></label>
+  <svg width="30" height="34" viewBox="0 0 30 34" aria-hidden="true">
+   <rect x="7" y="1" width="16" height="4" rx="1.5" fill="#f778ba"/>
+   <path d="M8 5 h14 v4 l3 3 v17 a4 4 0 0 1 -4 4 h-12 a4 4 0 0 1 -4 -4 v-17 l3 -3 z"
+     fill="#0d1117" stroke="#f778ba" stroke-width="1.6"/>
+   <rect id="jarfill" x="8.6" y="30" width="12.8" height="0" fill="#3fb950" opacity=".85"/>
+  </svg>
+ </div>
+ <div class="stems" id="stems"></div>
+ <div class="cols">
+  <div class="card">
+   <h3>take notes <small>anchored to takes &mdash; they ship inside the bundle</small></h3>
+   <div id="notes"></div>
+   <form class="noteform" id="noteform">
+    <input id="noteText" placeholder="note this take&hellip;" maxlength="280" aria-label="new note">
+    <input id="noteBy" placeholder="you" maxlength="24" aria-label="your name">
+    <button class="btn sec" type="submit">pin</button>
+   </form>
+  </div>
+  <div class="card"><h3>the night, in numbers</h3><div id="stats"></div></div>
+ </div>
+</div>
+<div id="modal" role="dialog" aria-modal="true" aria-label="jam poster">
+ <div class="box"><canvas id="poster" width="420" height="420"></canvas>
+  <div class="modal-actions">
+   <button class="btn sec" id="closePoster">close</button>
+   <button class="btn" id="savePoster">save poster (png)</button>
+  </div></div>
+</div>
+<div id="toasts" aria-live="polite"></div>
+<script src="/tape.js"></script>
+</body></html>
+"##;
+
 const PAGE: &str = r##"<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1233,7 +1600,8 @@ function render(st){
    <div class="name">this jam is live <span class="badge">live</span></div>
    <div class="meta">${p.length} player${p.length===1?'':'s'} in the room right now \u00b7 ${st.live.intervals} loops recorded</div>
    ${p.length?`<div class="chips">${p.map(x=>`<span class="chip"><span class="dot"></span>${esc(x)}<button class="needs-host" title="remove from session" onclick="kickPlayer('${esc(x)}')">remove</button></span>`).join('')}</div>`:''}
-   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}">download recording (.zip)</a></div>
+   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}">download recording (.zip)</a>
+   <a class="btn sec" href="/tape/${encodeURIComponent(st.live.name)}" style="margin-left:8px">open the tape</a></div>
    <div class="hint2">all tracks + the click, aligned &mdash; drop them into any DAW. folder: ${esc(st.live.name)}</div>
    <div class="row" style="margin-top:10px;gap:8px;display:flex;align-items:center;flex-wrap:wrap">
     <input id="bfile" type="file" accept=".wav" style="color:var(--mu);font-size:12.5px;max-width:220px">
@@ -1254,6 +1622,7 @@ function render(st){
    <div class="meta">${s.intervals} loops \u00b7 ${fmtDur(dur)} \u00b7 ${fmtSize(s.bytes)}${s.bpm?' \u00b7 '+s.bpm+' bpm':''}</div>
    <div class="chips">${(s.players||[]).map(p=>`<span class="chip">${esc(p)}</span>`).join('')}</div>
    <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(s.name)}">download recording</a>
+   <a class="btn sec" href="/tape/${encodeURIComponent(s.name)}">open the tape</a>
    <a class="btn sec" href="/preview/${encodeURIComponent(s.name)}" target="_blank">preview \u25b6</a></div>
    <audio controls preload="none" src="/preview/${encodeURIComponent(s.name)}"></audio>`;
   box.appendChild(el);
@@ -1639,6 +2008,134 @@ mod ui_tests {
         assert_eq!(&body[..2], b"PK", "zip magic");
         let (st, ct, _) = route(&hub, "GET", "/preview/uicurr", b"", "127.0.0.1:0", "testip").await;
         assert_eq!((st, ct), (200, "audio/wav"));
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn tape_endpoints() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tape-test");
+        std::fs::remove_dir_all(&root).ok();
+        let cur = root.join("uicurr");
+        std::fs::create_dir_all(&cur).unwrap();
+        mk_session(&cur);
+        // a second, sparser player: one real stem at take 1
+        let grid = Grid {
+            bpm: 120.0,
+            bpi: 4,
+            sample_rate: 48000,
+        };
+        let sw = StemWriter::new(&cur).unwrap();
+        sw.write_interval(
+            "bob",
+            &grid,
+            1,
+            &vec![0.1f32; grid.frames_per_interval() as usize],
+        )
+        .unwrap();
+        let hub = build_hub(cur.to_str().unwrap(), "tok", 120.0, 4).unwrap();
+
+        let r = route(&hub, "GET", "/api/session/uicurr", b"", "127.0.0.1:0", "t").await;
+        assert_eq!(r.0, 200);
+        let j: serde_json::Value = serde_json::from_slice(&r.2).unwrap();
+        assert_eq!(j["live"], true);
+        assert_eq!(j["intervals"], 2);
+        let by: std::collections::HashMap<String, serde_json::Value> = j["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap().to_string(), p["runs"].clone()))
+            .collect();
+        assert_eq!(by["alice"].to_string(), "[[0,2]]", "alice runs: {by:?}");
+        assert_eq!(by["bob"].to_string(), "[[1,1]]", "bob runs: {by:?}");
+        assert_eq!(j["notes"].as_array().unwrap().len(), 0);
+        // other sessions 404 cleanly
+        let r = route(&hub, "GET", "/api/session/nope", b"", "127.0.0.1:0", "t").await;
+        assert_eq!(r.0, 404);
+
+        let r = route(
+            &hub,
+            "GET",
+            "/api/session/uicurr/wav/alice/1",
+            b"",
+            "127.0.0.1:0",
+            "t",
+        )
+        .await;
+        assert_eq!((r.0, r.1), (200, "audio/wav"));
+        assert_eq!(&r.2[..4], b"RIFF", "stem is a real wav");
+        for bad in [
+            "/api/session/uicurr/wav/alice/7",  // no such take
+            "/api/session/uicurr/wav/alice/-1", // not digits
+            "/api/session/uicurr/wav/../sess",  // traversal player
+            "/api/session/uicurr/wav/bob/1x",   // junk take
+        ] {
+            let r = route(&hub, "GET", bad, b"", "127.0.0.1:0", "t").await;
+            assert!(r.0 == 400 || r.0 == 404, "{bad} -> {}", r.0);
+        }
+
+        // notes: pin, list, validate
+        let ok = route(
+            &hub,
+            "POST",
+            "/api/session/uicurr/notes",
+            br#"{"by":"ana","take":2,"text":"circle this one"}"#,
+            "127.0.0.1:0",
+            "t",
+        )
+        .await;
+        assert_eq!(ok.0, 200, "pin failed: {}", String::from_utf8_lossy(&ok.2));
+        for bad in [
+            r#"{"take":1}"#,               // no text
+            r#"{"take":"x","text":"hi"}"#, // take must be a number
+            r#"{"text":"hi"}"#,            // no take
+        ] {
+            let r = route(
+                &hub,
+                "POST",
+                "/api/session/uicurr/notes",
+                bad.as_bytes(),
+                "127.0.0.1:0",
+                "t",
+            )
+            .await;
+            assert_eq!(r.0, 400, "{bad} -> {}", r.0);
+        }
+        let r = route(&hub, "GET", "/api/session/uicurr", b"", "127.0.0.1:0", "t").await;
+        let j: serde_json::Value = serde_json::from_slice(&r.2).unwrap();
+        let notes = j["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["by"], "ana");
+        assert_eq!(notes[0]["take"], 2);
+        // junk author names degrade to guest, not to rejection
+        route(
+            &hub,
+            "POST",
+            "/api/session/uicurr/notes",
+            br#"{"by":"../x","take":1,"text":"<b>hi</b>"}"#,
+            "127.0.0.1:0",
+            "t",
+        )
+        .await;
+        let r = route(&hub, "GET", "/api/session/uicurr", b"", "127.0.0.1:0", "t").await;
+        let j: serde_json::Value = serde_json::from_slice(&r.2).unwrap();
+        assert_eq!(j["notes"][1]["by"], "guest");
+
+        // the page + its script are served for any name (data is fetched)
+        let r = route(&hub, "GET", "/tape/uicurr", b"", "127.0.0.1:0", "t").await;
+        assert_eq!(r.0, 200);
+        assert!(String::from_utf8_lossy(&r.2).contains("the tape"));
+        let r = route(&hub, "GET", "/tape.js", b"", "127.0.0.1:0", "t").await;
+        assert_eq!((r.0, r.1), (200, "text/javascript; charset=utf-8"));
+        assert!(String::from_utf8_lossy(&r.2).contains("/api/session/"));
+
+        // notes ship inside the bundle zip
+        let r = route(&hub, "GET", "/bundle/uicurr", b"", "127.0.0.1:0", "t").await;
+        assert_eq!(r.0, 200);
+        let cursor = std::io::Cursor::new(&r.2);
+        let z = zip::ZipArchive::new(cursor).unwrap();
+        let names: Vec<String> = z.file_names().map(|s| s.to_string()).collect();
+        assert!(names.contains(&"notes.json".to_string()), "{names:?}");
 
         std::fs::remove_dir_all(&root).ok();
     }
