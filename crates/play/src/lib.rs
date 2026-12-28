@@ -387,7 +387,7 @@ mod tests {
         let fpi = grid.frames_per_interval() as usize;
         st.capture(&vec![0.1; fpi - 10]);
         assert_eq!(st.cap_buf.len(), fpi - 10);
-        st.capture(&vec![0.1; 20]); // crosses the interval edge
+        st.capture(&[0.1; 20]); // crosses the interval edge
         let (n, pcm) = rx.try_recv().expect("interval uploaded");
         assert_eq!(n, 0);
         assert_eq!(pcm.len(), fpi);
