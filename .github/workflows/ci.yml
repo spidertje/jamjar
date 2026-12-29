@@ -78,6 +78,10 @@ jobs:
           MAN=$(plutil -extract AudioComponents.0.manufacturer raw dist/JamJar.component/Contents/Info.plist)
           mkdir -p "$HOME/Library/Audio/Components"
           cp -R dist/JamJar.component "$HOME/Library/Audio/Components/"
+          # CoreAudio does not rescan mid-session on its own — poke the system
+          # registrar so the fresh bundle is registered before we look for it
+          REG="/System/Library/Frameworks/AudioToolbox.framework/Versions/A/XPCServices/AudioComponentRegistrar.xpc/Contents/MacOS/AudioComponentRegistrar"
+          if [ -x "$REG" ]; then "$REG" || true; else echo "note: registrar not at known path, relying on scan"; fi
           cat > /tmp/ausmoke.swift <<EOF
           import AVFoundation
           func four(_ s: String) -> UInt32 { s.utf8.reduce(0) { (\$0 << 8) | UInt32(\$1) } }
