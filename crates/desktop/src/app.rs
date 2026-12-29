@@ -123,12 +123,13 @@ impl App {
 
     /// Encode a screenshot callback image (top-down RGBA) into a PNG file.
     fn write_shot(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String> {
-        let mut rgba = Vec::with_capacity(img.pixels.len() * 4);
-        for px in &img.pixels {
+        let mut rgba = Vec::with_capacity(img.pixels().len() * 4);
+        for px in img.pixels() {
             rgba.extend_from_slice(&px.to_array());
         }
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-        let mut enc = png::Encoder::new(file, img.size[0] as u32, img.size[1] as u32);
+        let mut enc =
+            png::Encoder::new(file, img.resolution()[0] as u32, img.resolution()[1] as u32);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().map_err(|e| e.to_string())?;
