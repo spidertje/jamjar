@@ -462,6 +462,7 @@ async fn run_session(
                 })
                 .unwrap();
                 sink.send(Message::text(stats)).await.ok();
+                eprintln!("jj: stats sent");
                 let t0 = unix_secs();
                 sink.send(Message::text(serde_json::to_string(&Msg::Ping { t0 }).unwrap()))
                     .await
