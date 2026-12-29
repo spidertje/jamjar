@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 jamjar-engine = { path = "../engine" }
+jamjar-live = { path = "../live" }
 cpal = "0.15"
 tokio = { version = "1", features = ["sync"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
