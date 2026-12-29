@@ -48,6 +48,14 @@ pub struct App {
     in_sel: usize, // index into inputs; 0 = system default
     out_sel: usize,
     sess: Option<Arc<Handle>>,
+    /// Headless frame grab: JAMJAR_SHOT=/path writes a PNG of the window via
+    /// GL readback `JAMJAR_SHOT_AFTER` seconds after launch. For docs and CI
+    /// artifacts on machines with a window server but no interactive
+    /// screencapture (unattended Mac runs).
+    shot_path: Option<std::path::PathBuf>,
+    shot_after: f64,
+    born: std::time::Instant,
+    shot_done: bool,
 }
 
 impl App {
@@ -72,6 +80,16 @@ impl App {
             in_sel: 0,
             out_sel: 0,
             sess: None,
+            shot_path: std::env::var("JAMJAR_SHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from),
+            shot_after: std::env::var("JAMJAR_SHOT_AFTER")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(12.0),
+            born: std::time::Instant::now(),
+            shot_done: false,
         };
         app.rescan();
         // zero-click bandmate flow: with JAMJAR_AUTOJOIN=1 (and URL/TOKEN
@@ -101,6 +119,57 @@ impl App {
         };
         self.inputs = mk(true);
         self.outputs = mk(false);
+    }
+
+    /// Grab the current window pixels into `path` as PNG (GL readback).
+    fn snapshot(
+        &self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let ppp = ctx.pixels_per_point();
+        let size = ctx.input(|i| {
+            i.viewport()
+                .inner_size
+                .unwrap_or(egui::Vec2::new(1100.0, 690.0))
+        });
+        let w = (size.x * ppp).round() as i32;
+        let h = (size.y * ppp).round() as i32;
+        if w < 8 || h < 8 {
+            return Err("window too small".into());
+        }
+        let gl = frame.gl().ok_or("no gl context (not the glow backend?)")?;
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        unsafe {
+            gl.read_pixels(
+                0,
+                0,
+                w,
+                h,
+                eframe::glow::RGBA,
+                eframe::glow::UNSIGNED_BYTE,
+                eframe::glow::PixelPackData::Slice(Some(&mut buf)),
+            );
+        }
+        // GL rows are bottom-up, PNG is top-down; force opaque alpha.
+        let stride = w as usize * 4;
+        let mut out = vec![0u8; buf.len()];
+        for row in 0..h as usize {
+            let dst = row * stride;
+            let src = (h as usize - 1 - row) * stride;
+            out[dst..dst + stride].copy_from_slice(&buf[src..src + stride]);
+            for px in out[dst..dst + stride].chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut enc = png::Encoder::new(file, w as u32, h as u32);
+        enc.set_color(png::Color::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(&out).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     fn status_dot(ui: &mut egui::Ui, sess: Option<&Arc<Handle>>) {
@@ -398,7 +467,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let busy = self.sess.is_some();
         let live = busy
             && matches!(
@@ -525,6 +594,18 @@ impl eframe::App for App {
                 );
                 self.room_rows(ui);
             });
+
+        if !self.shot_done {
+            if let Some(path) = self.shot_path.clone() {
+                if self.born.elapsed().as_secs_f64() >= self.shot_after {
+                    self.shot_done = true;
+                    match self.snapshot(ui.ctx(), frame, &path) {
+                        Ok(()) => eprintln!("jamjar: shot written {}", path.display()),
+                        Err(e) => eprintln!("jamjar: shot failed: {e}"),
+                    }
+                }
+            }
+        }
 
         // pulse + meters animate at ~60 Hz while a session is live;
         // idle windows repaint on interaction only (no CPU burn)

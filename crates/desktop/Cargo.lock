@@ -1889,6 +1889,7 @@ dependencies = [
  "futures-util",
  "jamjar-engine",
  "jamjar-play",
+ "png",
  "rustls",
  "rustls-pemfile",
  "serde_json",
