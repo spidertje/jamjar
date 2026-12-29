@@ -74,6 +74,11 @@ impl App {
             sess: None,
         };
         app.rescan();
+        // zero-click bandmate flow: with JAMJAR_AUTOJOIN=1 (and URL/TOKEN
+        // env, e.g. from ~/.jamjar/config.env) the window joins on launch.
+        if std::env::var("JAMJAR_AUTOJOIN").is_ok_and(|v| v == "1") && !app.url.trim().is_empty() {
+            app.join();
+        }
         app
     }
 
