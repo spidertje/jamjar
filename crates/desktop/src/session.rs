@@ -383,6 +383,7 @@ async fn run_session(
     let mut stop_ticker = tokio::time::interval(Duration::from_millis(200));
     let mut rtt_ms: f64 = sync.delay.max(0.0);
     let name = opts.name.clone();
+    let mut down_seen: u64 = 0;
     let loop_res: Result<(), String> = loop {
         tokio::select! {
             _ = stop_ticker.tick() => {
@@ -406,6 +407,7 @@ async fn run_session(
                     Some(Ok(Message::Binary(b))) => {
                         if let Ok(f) = frame::parse(&b) {
                             if f.kind == frame::KIND_DOWN {
+                                down_seen += 1;
                                 if let Some(other) = f.player {
                                     if other != name {
                                         let fpi = grid.frames_per_interval() as usize;
@@ -448,6 +450,11 @@ async fn run_session(
             }
             _ = net_ticker.tick() => {
                 let (sent, heard, dropouts) = audio.lock().unwrap().counters();
+                eprintln!(
+                    "jj: tick sent={sent} heard={heard} drops={dropouts} recv={} down_seen={}",
+                    audio.lock().unwrap().received.len(),
+                    down_seen
+                );
                 let stats = serde_json::to_string(&Msg::Stats {
                     sent,
                     heard,
