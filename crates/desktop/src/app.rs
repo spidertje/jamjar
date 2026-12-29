@@ -129,17 +129,14 @@ impl App {
         path: &std::path::Path,
     ) -> Result<(), String> {
         let ppp = ctx.pixels_per_point();
-        let size = ctx.input(|i| {
-            i.viewport()
-                .inner_size
-                .unwrap_or(egui::Vec2::new(1100.0, 690.0))
-        });
+        let size = ctx.viewport_rect().size();
         let w = (size.x * ppp).round() as i32;
         let h = (size.y * ppp).round() as i32;
         if w < 8 || h < 8 {
             return Err("window too small".into());
         }
         let gl = frame.gl().ok_or("no gl context (not the glow backend?)")?;
+        use eframe::glow::HasContext as _;
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
         unsafe {
             gl.read_pixels(
@@ -159,13 +156,13 @@ impl App {
             let dst = row * stride;
             let src = (h as usize - 1 - row) * stride;
             out[dst..dst + stride].copy_from_slice(&buf[src..src + stride]);
-            for px in out[dst..dst + stride].chunks_exact_mut(4) {
+            for px in out[dst..dst + stride].as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let mut enc = png::Encoder::new(file, w as u32, h as u32);
-        enc.set_color(png::Color::Rgba);
+        enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().map_err(|e| e.to_string())?;
         writer.write_image_data(&out).map_err(|e| e.to_string())?;

@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 jamjar-engine = { path = "../engine" }
 jamjar-play = { path = "../play" }
-eframe = "0.38"
+eframe = { version = "0.38", features = ["glow"] }
 cpal = "0.15"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }

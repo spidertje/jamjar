@@ -140,6 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return probe(&a).map_err(|e| e.into());
     }
     let opts = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([860.0, 560.0])
             .with_min_inner_size([640.0, 430.0]),
