@@ -45,7 +45,7 @@ jobs:
 
   macos:
     # Real compile/link against CoreAudio + Audio Unit bundle assembly.
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: brew install opus pkg-config
