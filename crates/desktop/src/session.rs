@@ -221,6 +221,7 @@ async fn run_session(
                                 break;
                             }
                             Msg::RoomStats { players } => {
+                                eprintln!("jj: roomstats(sync) n={}", players.len());
                                 *snap.players.lock().unwrap() =
                                     build_cards(&opts.name, 0.0, (0, 0, 0), players);
                             }
@@ -424,6 +425,7 @@ async fn run_session(
                         if let Ok(m) = serde_json::from_str::<Msg>(&t) {
                             match m {
                                 Msg::RoomStats { players } => {
+                                    eprintln!("jj: roomstats n={}", players.len());
                                     let (sent, heard, dropouts) =
                                         audio.lock().unwrap().counters();
                                     *snap.players.lock().unwrap() =
