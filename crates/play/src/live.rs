@@ -213,6 +213,27 @@ impl LiveAudio {
         (fill, jit, bloomed, src.len(), self.target_ms)
     }
 
+    /// Per-source panel rows for the GUI: (name, fill ms, jitter ms,
+    /// bloomed). Names arrive with the roster; empty until then.
+    pub fn fold_rows(&self) -> Vec<(String, u32, f64, bool)> {
+        let mut rows: Vec<(String, u32, f64, bool)> = self
+            .sources
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    s.line.fill_ms(),
+                    s.line.jitter_ms(),
+                    s.line.bloomed,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
     /// Player acknowledged a bloom: reset every line to the base target.
     pub fn reset_bloom(&self) {
         let mut src = self.sources.lock().unwrap();
@@ -299,4 +320,16 @@ mod tests {
         la.play(&mut out);
         assert!(out[0] <= 0.99);
     }
+}
+#[test]
+fn fold_rows_sorted_and_named() {
+    let la = LiveAudio::new(60, 200);
+    la.apply_roster(&[("zoe".into(), [9u8; 4]), ("amy".into(), [8u8; 4])]);
+    la.push_pcm([9u8; 4], &[0.1f32; 960], 0);
+    let rows = la.fold_rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, "amy");
+    assert_eq!(rows[1].0, "zoe");
+    assert!(rows[1].1 > 0, "zoe has audio buffered");
+    assert_eq!(rows[0].1, 0, "amy silent");
 }
