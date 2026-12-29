@@ -55,6 +55,10 @@ jobs:
       - name: Test plugin crates (links against real macOS audio frameworks)
         run: cargo test -p jamjar-clap -p jamjar-au
       - name: Release builds (arm64 + intel)
+        # the intel cross-build compiles audiopus_sys's bundled opus C, whose
+        # cmake_minimum_required predates 3.5 — CMake 4 needs this escape hatch
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: |
           cargo build --release -p jamjar-au --target aarch64-apple-darwin
           cargo build --release -p jamjar-au --target x86_64-apple-darwin
