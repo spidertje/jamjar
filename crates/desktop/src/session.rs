@@ -171,6 +171,8 @@ async fn run_session(
         room: "session".into(),
         token: opts.token.clone(),
         name: opts.name.clone(),
+        // LIVE fold in the desktop app is a later slice; stay on the grid
+        live: false,
     };
     sink.send(Message::text(serde_json::to_string(&join).unwrap()))
         .await
