@@ -265,6 +265,37 @@ player or hand to a DAW — `session.json` carries bpm/bpi/t0.
 **Requirements per player:** wired internet, 48 kHz-capable device,
 closed-back headphones, **never Bluetooth**.
 
+## GUI client (egui — Linux/Windows/macOS)
+
+Same session, same grid, same stems — with a window instead of a
+terminal. `crates/desktop` is its own mini-workspace (it can't share the
+root workspace's wasm pin):
+
+```sh
+cd crates/desktop && cargo build --release
+./target/release/jamjar-desktop          # fill url/token/name, press Join
+```
+
+![jamjar desktop, live two-person session on macOS](docs/img/desktop-gui-mac.png)
+
+The room strip is live telemetry, not decoration: RTT pill plus
+heard/sent/drops per player (green pill ≤ 150 ms, amber ≤ 400 ms, red
+"!" once dropouts pile up). The big counter is the hub's take number —
+it is the same grid the hub records stems on. The mic meter shows the
+captured peak in dBFS; TRANSMITTING/MUTED toggles the input.
+
+Headless/ci-friendly env vars (all optional):
+
+| var | effect |
+|---|---|
+| `JAMJAR_URL` / `JAMJAR_NAME` / `JAMJAR_TOKEN` | prefill the join form |
+| `JAMJAR_AUTOJOIN=1` | join immediately on launch (zero-click bandmate flow) |
+| `JAMJAR_SHOT=/path.png` | grab a frame after `JAMJAR_SHOT_AFTER` seconds (default 12) and write a PNG — the screenshot above was made exactly this way |
+
+macOS: `tools/macos/bundle-app.sh [dir]` wraps the binary in a minimal
+`.app` (with `NSAppSleepDisabled` — App Nap starves the network loop and
+the whole session goes deaf, so ship the bundle, not the bare binary).
+
 ## macOS dev setup (what `install` runs under the hood)
 
 No Homebrew required:
