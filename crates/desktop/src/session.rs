@@ -189,6 +189,7 @@ async fn run_session(
         },
         _ => return Err("no welcome".into()),
     };
+    eprintln!("jj: welcomed");
     if !valid_grid(bpm, bpi) {
         return Err(format!("hub sent invalid grid: bpm={bpm} bpi={bpi}"));
     }
@@ -212,6 +213,7 @@ async fn run_session(
                     if let Ok(msg) = serde_json::from_str::<Msg>(&t) {
                         match msg {
                             Msg::Pong { t0, t1, t2 } => {
+                                eprintln!("jj: pong");
                                 samples.push(PingSample {
                                     t0,
                                     t1,
@@ -252,6 +254,7 @@ async fn run_session(
     snap.own_rtt
         .store(sync.delay.max(0.0).to_bits(), Ordering::Relaxed);
     snap.status.store(ST_CONNECTED, Ordering::SeqCst);
+    eprintln!("jj: connected (synced)");
 
     // ---------- audio ----------
     let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<f32>)>();
@@ -377,6 +380,7 @@ async fn run_session(
         streams.push(s);
     }
 
+    eprintln!("jj: streams done, entering net loop");
     // ---------- net loop ----------
     let mut codec = Codec::with_bitrate(bitrate as i32).map_err(|e| e.to_string())?;
     let mut net_ticker = tokio::time::interval(Duration::from_secs(5));
