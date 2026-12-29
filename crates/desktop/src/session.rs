@@ -189,7 +189,6 @@ async fn run_session(
         },
         _ => return Err("no welcome".into()),
     };
-    eprintln!("jj: welcomed");
     if !valid_grid(bpm, bpi) {
         return Err(format!("hub sent invalid grid: bpm={bpm} bpi={bpi}"));
     }
@@ -213,7 +212,6 @@ async fn run_session(
                     if let Ok(msg) = serde_json::from_str::<Msg>(&t) {
                         match msg {
                             Msg::Pong { t0, t1, t2 } => {
-                                eprintln!("jj: pong");
                                 samples.push(PingSample {
                                     t0,
                                     t1,
@@ -223,7 +221,6 @@ async fn run_session(
                                 break;
                             }
                             Msg::RoomStats { players } => {
-                                eprintln!("jj: roomstats(sync) n={}", players.len());
                                 *snap.players.lock().unwrap() =
                                     build_cards(&opts.name, 0.0, (0, 0, 0), players);
                             }
@@ -254,7 +251,6 @@ async fn run_session(
     snap.own_rtt
         .store(sync.delay.max(0.0).to_bits(), Ordering::Relaxed);
     snap.status.store(ST_CONNECTED, Ordering::SeqCst);
-    eprintln!("jj: connected (synced)");
 
     // ---------- audio ----------
     let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<f32>)>();
@@ -380,7 +376,6 @@ async fn run_session(
         streams.push(s);
     }
 
-    eprintln!("jj: streams done, entering net loop");
     // ---------- net loop ----------
     let mut codec = Codec::with_bitrate(bitrate as i32).map_err(|e| e.to_string())?;
     let mut net_ticker = tokio::time::interval(Duration::from_secs(5));
@@ -429,7 +424,6 @@ async fn run_session(
                         if let Ok(m) = serde_json::from_str::<Msg>(&t) {
                             match m {
                                 Msg::RoomStats { players } => {
-                                    eprintln!("jj: roomstats n={}", players.len());
                                     let (sent, heard, dropouts) =
                                         audio.lock().unwrap().counters();
                                     *snap.players.lock().unwrap() =
@@ -462,7 +456,6 @@ async fn run_session(
                 })
                 .unwrap();
                 sink.send(Message::text(stats)).await.ok();
-                eprintln!("jj: stats sent");
                 let t0 = unix_secs();
                 sink.send(Message::text(serde_json::to_string(&Msg::Ping { t0 }).unwrap()))
                     .await
