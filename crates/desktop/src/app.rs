@@ -191,7 +191,7 @@ impl App {
         } else {
             GREEN.lerp_to_gamma(BG, 0.15)
         };
-        let txt = if muted { DIM } else { GREEN };
+        let txt = if muted { DIM } else { BG };
         let resp = ui.add(
             egui::Button::new(egui::RichText::new(label).strong().color(txt).size(15.0))
                 .fill(fill)

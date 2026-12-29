@@ -9,7 +9,7 @@ use jamjar_engine::{
     clocksync::{estimate, Sample as PingSample},
     codec::Codec,
     frame,
-    proto::{valid_grid, Msg},
+    proto::{valid_grid, Msg, PlayerNet},
     Grid,
 };
 use jamjar_play::{ca_config, open_device, pick_config, unix_secs, AudioState};
@@ -200,14 +200,35 @@ async fn run_session(
         ))
         .await
         .map_err(|e| e.to_string())?;
-        if let Some(Ok(Message::Text(t))) = src.next().await {
-            if let Ok(Msg::Pong { t0, t1, t2 }) = serde_json::from_str::<Msg>(&t) {
-                samples.push(PingSample {
-                    t0,
-                    t1,
-                    t2,
-                    t3: unix_secs(),
-                });
+        // A busy room interleaves roster/room chatter between Ping and
+        // Pong; taking exactly one message per ping deadlocks sync in
+        // real rooms. Drain everything until our Pong (2 s grace),
+        // applying room lists we happen to see.
+        let until = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match tokio::time::timeout_at(until, src.next()).await {
+                Err(_) | Ok(None) | Ok(Some(Err(_))) => break,
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    if let Ok(msg) = serde_json::from_str::<Msg>(&t) {
+                        match msg {
+                            Msg::Pong { t0, t1, t2 } => {
+                                samples.push(PingSample {
+                                    t0,
+                                    t1,
+                                    t2,
+                                    t3: unix_secs(),
+                                });
+                                break;
+                            }
+                            Msg::RoomStats { players } => {
+                                *snap.players.lock().unwrap() =
+                                    build_cards(&opts.name, 0.0, (0, 0, 0), players);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(Some(_)) => {}
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -391,27 +412,8 @@ async fn run_session(
                                 Msg::RoomStats { players } => {
                                     let (sent, heard, dropouts) =
                                         audio.lock().unwrap().counters();
-                                    let mut cards: Vec<Card> = players
-                                        .into_iter()
-                                        .filter(|p| p.name != name)
-                                        .map(|p| Card {
-                                            name: p.name,
-                                            rtt_ms: p.rtt_ms,
-                                            sent: p.sent,
-                                            heard: p.heard,
-                                            dropouts: p.dropouts,
-                                            you: false,
-                                        })
-                                        .collect();
-                                    cards.insert(0, Card {
-                                        name: name.clone(),
-                                        rtt_ms,
-                                        sent,
-                                        heard,
-                                        dropouts,
-                                        you: true,
-                                    });
-                                    *snap.players.lock().unwrap() = cards;
+                                    *snap.players.lock().unwrap() =
+                                        build_cards(&name, rtt_ms, (sent, heard, dropouts), players);
                                 }
                                 Msg::Pong { t0, .. } => {
                                     let r = (unix_secs() - t0) * 1000.0;
@@ -449,4 +451,39 @@ async fn run_session(
     };
     drop(streams);
     loop_res
+}
+
+/// Build the room-strip cards: our own card first, then the hub's list
+/// (our hub-side entry filtered out — we render fresher local counters).
+fn build_cards(
+    name: &str,
+    rtt_ms: f64,
+    own: (u64, u64, u64),
+    players: Vec<PlayerNet>,
+) -> Vec<Card> {
+    let (sent, heard, dropouts) = own;
+    let mut cards: Vec<Card> = players
+        .into_iter()
+        .filter(|p| p.name != name)
+        .map(|p| Card {
+            name: p.name,
+            rtt_ms: p.rtt_ms,
+            sent: p.sent,
+            heard: p.heard,
+            dropouts: p.dropouts,
+            you: false,
+        })
+        .collect();
+    cards.insert(
+        0,
+        Card {
+            name: name.to_string(),
+            rtt_ms,
+            sent,
+            heard,
+            dropouts,
+            you: true,
+        },
+    );
+    cards
 }
