@@ -24,6 +24,9 @@ services:
       # JAMJAR_TG_TOKEN: <bot-token>
       # JAMJAR_TG_CHAT: <chat-id>
       # JAMJAR_PUBLIC_URL: https://jam.yourdomain.example
+      #   ^ include the PUBLISHED PORT unless something listens on 443, e.g.
+      #   plain LAN use: JAMJAR_PUBLIC_URL: https://192.168.55.41:9443
+      #   (a link without the port sends browsers to 443 = "unable to connect")
       # JAMJAR_WS_URL: jam.yourdomain.example  # only if a reverse proxy terminates wss elsewhere
       # HTTPS + WSS ARE ON BY DEFAULT (private self-signed cert generated
       # once into the data volume at tls/ca.pem; the browser warns once —
