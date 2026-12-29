@@ -455,6 +455,18 @@ async fn run_session(
                     audio.lock().unwrap().received.len(),
                     down_seen
                 );
+                {
+                    let g = audio.lock().unwrap();
+                    let mut keys: Vec<(String, u64)> = g.received.keys().cloned().collect();
+                    keys.sort();
+                    eprintln!(
+                        "jj: clocks in_anchor={} out_next={} out_started={} keys={:?}",
+                        g.in_anchor,
+                        g.out_next,
+                        g.out_started,
+                        keys
+                    );
+                }
                 let stats = serde_json::to_string(&Msg::Stats {
                     sent,
                     heard,
