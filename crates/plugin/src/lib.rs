@@ -681,6 +681,8 @@ fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Re
             room: "session".into(),
             name: cfg.name.clone(),
             token: cfg.token.clone(),
+            // the plugin stays on the grid: it records, it does not fold
+            live: false,
         })
         .map_err(|e| e.to_string())?,
     ))
