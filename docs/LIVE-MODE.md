@@ -97,6 +97,14 @@ The reasoning above predates the decision to just build it. Slice 1 exists:
   auto-detects `mode:"jam"` and folds right there in the browser
   (WebCrypto + wasm Opus + delay-line rings), no install, nothing to
   select: the hub's room type *is* the selection.
+- **The selector (for humans, not admins):** run the hub with
+  `--mode both` and the join page shows two big cards — "Jam live:
+  nothing is recorded" and "Record a song: perfectly aligned, saved" —
+  one tap each, plain words, nothing to configure. The choice rides
+  `Join.live`; the hub still has the last word (`Welcome.mode`), so a
+  grid-only or jam-only hub keeps working with a single honest Join
+  button. `/api/state` publishes the hub's room mode; `/jam?m=jam` or
+  `?m=record` pre-picks for invite links.
 - **Measured, passive:** every fold source shows `buf / net ~rtt/2 / jit`
   from the delay line's own numbers; bloom grows the buffer instead of
   stuttering and offers a one-click reset. No probe tones anywhere.

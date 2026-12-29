@@ -4,6 +4,10 @@
 import init, { JsJam } from './jamjam.js';
 
 const qs = new URLSearchParams(location.search);
+// which room we ask for: ?m=jam / ?m=record, or the big cards below.
+// The hub stays boss — Welcome.mode is the truth and routes the page.
+const MODEQ = (qs.get('m') || '').toLowerCase();
+let wantLive = MODEQ !== 'record';
 const ADDR = qs.get('u');
 const CODE = qs.get('t') || '';
 const NAME = qs.get('n') || 'web';
@@ -78,7 +82,7 @@ async function join() {
   ws = new WebSocket(wsUrl());
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => ws.send(JSON.stringify(
-    { type: 'join', room: 'session', token: CODE, name: NAME, live: true }));
+    { type: 'join', room: 'session', token: CODE, name: NAME, live: wantLive }));
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
       const m = JSON.parse(ev.data);
@@ -656,6 +660,30 @@ function drawLive() {
     ? parts.join('  \u00b7  ') : 'waiting for the first fold\u2026';
   $('livereset').hidden = !bloom;
 }
+
+// mode picker: the whole entry is two big cards, no jargon, one tap each
+const PICK = $('pick'), PICKH = $('pickhint');
+function pickMode(m) {
+  wantLive = m !== 'record';
+  $('mJam').classList.toggle('sel', wantLive);
+  $('mRec').classList.toggle('sel', !wantLive);
+  $('go').textContent = wantLive ? '🎸 Join and jam live' : '🎙 Join and record';
+  PICK.dataset.chosen = '1';
+}
+if (MODEQ === 'jam' || MODEQ === 'record') pickMode(MODEQ);
+fetch('/api/state').then(r => (r.ok ? r.json() : null)).then(st => {
+  const mode = (st && st.mode) || 'both';
+  if (mode === 'both') {
+    if (!PICK.dataset.chosen) { PICK.hidden = false; PICKH.hidden = false; }
+  } else {
+    wantLive = mode === 'jam';
+    $('go').textContent = mode === 'jam' ? '🎸 Join and jam live' : '🎙 Join and record';
+  }
+}).catch(() => {
+  if (!PICK.dataset.chosen) { PICK.hidden = false; PICKH.hidden = false; }
+});
+$('mJam').addEventListener('click', () => pickMode('jam'));
+$('mRec').addEventListener('click', () => pickMode('record'));
 
 $('go').addEventListener('click', join);
 $('stop').addEventListener('click', () => {

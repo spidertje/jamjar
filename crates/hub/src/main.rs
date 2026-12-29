@@ -158,6 +158,8 @@ struct Hub {
     backing: Mutex<Backing>,
     /// live-fold room (docs/LIVE-WIRE.md): relay is blind, identity is salt
     jam: bool,
+    /// fold or grid per join: the web page's big buttons decide (Join.live)
+    both: bool,
     /// jam-room membership: name -> (salt announced over WS, UDP addr learned
     /// from the first valid packet — NAT rebinds update it)
     live: Mutex<std::collections::HashMap<String, LiveMember>>,
@@ -175,6 +177,11 @@ struct LiveMember {
 }
 
 impl Hub {
+    /// which room a joining connection lands in
+    fn fold_for(&self, live: bool) -> bool {
+        self.jam || (self.both && live)
+    }
+
     /// Push the salt roster to everyone in the jam room (join/leave event).
     async fn broadcast_roster(&self) {
         let mut peers: Vec<LivePeer> = {
@@ -401,9 +408,33 @@ pub async fn run_with_jam(
     bpi: u32,
     jam: bool,
 ) -> std::io::Result<()> {
+    run_with_modes(listener, dir, token, bpm, bpi, jam, false).await
+}
+
+/// `both` lets the web page pick fold or grid per join (docs/LIVE-MODE.md)
+pub async fn run_with_modes(
+    listener: TcpListener,
+    dir: &str,
+    token: &str,
+    bpm: f64,
+    bpi: u32,
+    jam: bool,
+    both: bool,
+) -> std::io::Result<()> {
     let local = listener.local_addr()?;
-    let hub = build_hub_tg(dir, token, bpm, bpi, 96_000, None, None, String::new(), jam)?;
-    if jam {
+    let hub = build_hub_tg(
+        dir,
+        token,
+        bpm,
+        bpi,
+        96_000,
+        None,
+        None,
+        String::new(),
+        jam,
+        both,
+    )?;
+    if jam || both {
         if let Ok(u) = tokio::net::UdpSocket::bind(local).await {
             let u = Arc::new(u);
             let _ = hub.udp.set(u.clone());
@@ -487,6 +518,7 @@ fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<
         None,
         String::new(),
         false,
+        false,
     )
 }
 
@@ -504,6 +536,7 @@ fn build_hub_tg(
     mail: Option<Mail>,
     public_url: String,
     jam: bool,
+    both: bool,
 ) -> std::io::Result<Arc<Hub>> {
     std::fs::create_dir_all(dir)?;
     // grid starts at the next whole second after hub start
@@ -535,6 +568,7 @@ fn build_hub_tg(
         guard: std::sync::Arc::new(guard::RateGuard::new()),
         backing: Mutex::new(Backing::default()),
         jam,
+        both,
         live: Mutex::new(std::collections::HashMap::new()),
         udp: std::sync::OnceLock::new(),
         live_key: {
@@ -563,10 +597,13 @@ where
         Ok(Some(Ok(Message::Text(t)))) => t,
         _ => return,
     };
-    let (room_name, tok, name) = match serde_json::from_str::<Msg>(&first) {
+    let (room_name, tok, name, live) = match serde_json::from_str::<Msg>(&first) {
         Ok(Msg::Join {
-            room, token, name, ..
-        }) => (room, token, name),
+            room,
+            token,
+            name,
+            live,
+        }) => (room, token, name, live),
         _ => return,
     };
     // names feed filesystem paths (stem dirs) and the wire: reject anything
@@ -644,8 +681,12 @@ where
             bpi: r.grid.bpi,
             t0_millis: r.t0_millis,
             bitrate: r.bitrate,
-            mode: if hub.jam { "jam".into() } else { "grid".into() },
-            live_key: if hub.jam {
+            mode: if hub.fold_for(live) {
+                "jam".into()
+            } else {
+                "grid".into()
+            },
+            live_key: if hub.fold_for(live) {
                 hub.live_key.iter().map(|b| format!("{b:02x}")).collect()
             } else {
                 String::new()
@@ -679,7 +720,7 @@ where
                                 }
                             }
                             Ok(Msg::LiveSalt { salt }) => {
-                                if hub.jam {
+                                if hub.jam || hub.both {
                                     hub.live
                                         .lock()
                                         .await
@@ -1175,6 +1216,7 @@ fn main() -> std::io::Result<()> {
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     let mut tls_opt: Option<bool> = None; // --self-signed / --insecure, last wins
     let mut jam_mode = false; // --mode jam: live fold room (docs/LIVE-WIRE.md)
+    let mut both_mode = false; // --mode both: the web page picks fold or grid per join
     let mut key: Option<String> = None;
     let mut http_addr: Option<String> = None;
     // wire bitrate: --bitrate accepts kbps (96) or bps (96000)
@@ -1276,12 +1318,12 @@ fn main() -> std::io::Result<()> {
             "--mode" => {
                 let v = args
                     .next()
-                    .unwrap_or_else(|| die("--mode needs grid|jam".into()));
-                jam_mode = match v.as_str() {
-                    "grid" => false,
-                    "jam" => true,
-                    _ => die("--mode must be grid or jam".into()),
-                };
+                    .unwrap_or_else(|| die("--mode needs grid|jam|both".into()));
+                both_mode = v == "both";
+                jam_mode = v == "jam";
+                if !both_mode && !jam_mode && v != "grid" {
+                    die("--mode must be grid, jam or both".into());
+                }
             }
             "--self-signed" => tls_opt = Some(true),
             "--insecure" => tls_opt = Some(false),
@@ -1425,8 +1467,9 @@ fn main() -> std::io::Result<()> {
             mail.clone(),
             public.clone(),
             jam_mode,
+            both_mode,
         )?;
-        if jam_mode {
+        if jam_mode || both_mode {
             // fold relay rides the same port over UDP; failure is not fatal,
             // the WS binary carrier still serves everyone (browser first)
             match tokio::net::UdpSocket::bind(local).await {
@@ -1596,6 +1639,66 @@ mod tests {
     /// LIVE fold end-to-end: WS signalling + UDP relay with learned
     /// addresses + WS->UDP + UDP->WS, real AES-GCM envelopes both ways.
     /// Everything below the audio layer, no devices needed.
+    #[tokio::test]
+    async fn both_mode_picks_the_room_per_join() {
+        let dir = std::env::temp_dir().join(format!(
+            "jamjar-both-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ds = dir.to_string_lossy().to_string();
+        tokio::spawn(async move {
+            run_with_modes(listener, &ds, "testtok", 120.0, 4, false, true)
+                .await
+                .unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let host = addr.to_string();
+
+        // live:true joins the fold: jam mode, delivered key, roster works
+        let (mut wf, key_hex) = join_live(&host, "fella").await;
+        assert_eq!(key_hex.len(), 64, "fold joiner must get the room key");
+        wf.send(Message::text(
+            serde_json::to_string(&Msg::LiveSalt { salt: [7u8; 4] }).unwrap(),
+        ))
+        .await
+        .unwrap();
+        wait_roster(&mut wf, 1).await;
+        drop(wf);
+
+        // live:false on the same hub: classic grid welcome, no key
+        let (mut wg, _) = connect_async(format!("ws://{host}")).await.unwrap();
+        let join = Msg::Join {
+            room: "session".into(),
+            token: "testtok".into(),
+            name: "gridder".into(),
+            live: false,
+        };
+        wg.send(Message::text(serde_json::to_string(&join).unwrap()))
+            .await
+            .unwrap();
+        loop {
+            match wg.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(Msg::Welcome { mode, live_key, .. }) = serde_json::from_str::<Msg>(&t)
+                    {
+                        assert_eq!(mode, "grid");
+                        assert!(live_key.is_empty(), "grid joiner gets no fold key");
+                        break;
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("closed before welcome"),
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fold_udp_end_to_end() {
         let dir = std::env::temp_dir().join(format!(

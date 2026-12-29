@@ -398,6 +398,7 @@ async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
     serde_json::json!({
         "now_millis": now_millis(),
         "live": live,
+        "mode": if hub.jam { "jam" } else if hub.both { "both" } else { "grid" },
         "grid": grid,
         "sessions": sessions,
         "ws_addr": ws_hint,
@@ -995,6 +996,14 @@ button:disabled{opacity:.5}
 #net .ok{color:#7bd88f}#net .mid{color:#e8c051}#net .bad{color:#ff7b72}
 #late{margin-top:8px;color:#e8c051;font-size:13px}
 input[type=range]{accent-color:#7bd88f}
+#pick{display:grid;gap:10px;margin-top:14px}
+.modeb{display:block;width:100%;padding:16px;border-radius:12px;background:#1c2027;
+ color:#e6e6e6;border:2px solid #2a303a;font-size:17px;font-weight:600;text-align:center}
+.modeb small{display:block;color:#9aa4ae;font-weight:400;font-size:12.5px;margin-top:3px}
+.modeb.sel{background:#7bd88f;color:#10231a;border-color:#7bd88f}
+.modeb.sel small{color:#28543a}
+@media(min-width:520px){#pick{grid-template-columns:1fr 1fr}}
+#pickhint{color:#9aa4ae;font-size:13px;margin-top:8px}
 </style>
 </head>
 <body>
@@ -1003,6 +1012,13 @@ input[type=range]{accent-color:#7bd88f}
  <p id="who">&hellip;</p>
  <button id="go">Join</button>
  <button id="stop" hidden>Leave</button>
+ <div id="pick" hidden>
+  <button id="mJam" class="modeb" type="button">🎸 Jam live
+   <small>real-time together &mdash; nothing is recorded</small></button>
+  <button id="mRec" class="modeb" type="button">🎙 Record a song
+   <small>perfectly aligned &mdash; your song is saved</small></button>
+ </div>
+ <p id="pickhint" hidden>everyone picks the same one &mdash; choose together.</p>
  <p id="st">headphones on &mdash; the mic permission comes next.</p>
  <p id="warn" hidden style="color:#e8a03c">this page is plain http, so the browser
   will not hand out the microphone here &mdash; you can listen, but not be heard. for
@@ -1817,6 +1833,7 @@ mod ui_tests {
             None,
             "https://jam.example".into(),
             false,
+            false,
         )
         .unwrap();
         let (status, _) = post(
@@ -1900,6 +1917,7 @@ mod ui_tests {
                 api: format!("http://127.0.0.1:{port}"),
             }),
             "https://jam.example".into(),
+            false,
             false,
         )
         .unwrap();
