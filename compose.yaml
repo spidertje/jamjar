@@ -24,10 +24,14 @@ services:
       # JAMJAR_TG_TOKEN: <bot-token>
       # JAMJAR_TG_CHAT: <chat-id>
       # JAMJAR_PUBLIC_URL: https://jam.yourdomain.example
-      #   ^ include the PUBLISHED PORT unless something listens on 443, e.g.
-      #   plain LAN use: JAMJAR_PUBLIC_URL: https://192.168.55.41:9443
-      #   (a link without the port sends browsers to 443 = "unable to connect")
-      # JAMJAR_WS_URL: jam.yourdomain.example  # only if a reverse proxy terminates wss elsewhere
+      #   TWO PORTS: 9444 = the site (invites, dashboard), 9443 = audio+WS.
+      #   Plain LAN use (no proxy) needs the published ports, and BOTH vars:
+      #     JAMJAR_PUBLIC_URL: https://192.168.55.41:9444
+      #     JAMJAR_WS_URL: wss://192.168.55.41:9443
+      #   A PUBLIC_URL without the port sends browsers to 443 ("unable to
+      #   connect"); pointing it at 9443 GETs the audio carrier instead of
+      #   the site (hub logs: ws handshake: No "Connection: upgrade").
+      # JAMJAR_WS_URL: jam.yourdomain.example  # audio host:port in invite links; needed whenever it differs from PUBLIC_URL's host:port
       # HTTPS + WSS ARE ON BY DEFAULT (private self-signed cert generated
       # once into the data volume at tls/ca.pem; the browser warns once —
       # pin shown at boot; bandmates verify fully with

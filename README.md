@@ -123,8 +123,11 @@ jamjar-hub --addr 127.0.0.1:9443 --dir ./sessions/live --http 127.0.0.1:9444 \
 # JAMJAR_MODE=both turns the join page into the two-card picker
 # (jam live / record a song) and invites carry both links;
 # map 9443/udp too, or native fold clients ride the websocket carrier.
+# The SITE is 9444, the AUDIO carrier is 9443 — tell invites both:
 docker run -p 9443:9443 -p 9443:9443/udp -p 9444:9444 \
            -e JAMJAR_TOKEN=<session-…-key> -e JAMJAR_MODE=both \
+           -e JAMJAR_PUBLIC_URL=https://THIS-HOST:9444 \
+           -e JAMJAR_WS_URL=wss://THIS-HOST:9443 \
            ghcr.io/spidertje/jamjar-hub:latest
 ```
 

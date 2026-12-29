@@ -115,6 +115,11 @@ The reasoning above predates the decision to just build it. Slice 1 exists:
   relay and sets `JAMJAR_MODE: both` — without the UDP mapping native
   clients fall back to the WS carrier (works, more jitter), and plain
   `docker run` containers can set `-e JAMJAR_MODE` instead of a flag.
+  Mind the TWO ports: the site (dashboard + invite links) is `9444`,
+  the audio/WS carrier is `9443` — on a LAN set both
+  `JAMJAR_PUBLIC_URL=https://<host>:9444` and
+  `JAMJAR_WS_URL=wss://<host>:9443`, or links land on the wrong socket
+  ("unable to connect", or the carrier logging `No "Connection: upgrade"`).
   The macOS `jamjar hub` verb defaults to `JJ_MODE=both` too. Native
   clients *ask* for the fold (TUI `--live` / `JAMJAR_LIVE=1`; the
   desktop records unless `JAMJAR_LIVE=1`) — a jam-only room still folds
