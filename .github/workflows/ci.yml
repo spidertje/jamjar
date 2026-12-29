@@ -81,7 +81,7 @@ jobs:
           cat > /tmp/ausmoke.swift <<EOF
           import AVFoundation
           func four(_ s: String) -> UInt32 { s.utf8.reduce(0) { (\$0 << 8) | UInt32(\$1) } }
-          func findAU(_ d: AudioComponentDescription) -> UnsafePointer<AudioComponent>? {
+          func findAU(_ d: AudioComponentDescription) -> AudioComponent? {
               var d = d
               for _ in 0..<10 {  // the registrar may need a beat after copy
                   if let c = AudioComponentFindNext(nil, &d) { return c }
@@ -96,20 +96,21 @@ jobs:
           guard AudioComponentInstanceNew(comp, &au) == noErr, let au = au else {
               fputs("FAIL: instance creation\n", stderr); exit(1) }
           var silence = AURenderCallbackStruct(
-              inputCallback: { _, _, _, _, _, ioData in
+              inputProc: { _, _, _, _, _, ioData in
                   if let d = ioData, let p = d.pointee.mBuffers.mData {
                       memset(p, 0, Int(d.pointee.mBuffers.mDataByteSize)) }
                   return noErr },
-              inputCallbackRefCon: nil)
+              inputProcRefCon: nil)
           AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback,
               kAudioUnitScope_Input, 1, &silence, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
           guard AudioUnitInitialize(au) == noErr else {
               fputs("FAIL: initialize\n", stderr); exit(1) }
           let frames: UInt32 = 512
+          var ts = AudioTimeStamp()
           var bufList = AudioBufferList(mNumberBuffers: 1, mBuffers:
               AudioBuffer(mNumberChannels: 1, mDataByteSize: frames * 4,
                   mData: UnsafeMutableRawPointer.allocate(byteCount: Int(frames) * 4, alignment: 16)))
-          let st = AudioUnitRender(au, nil, nil, frames, 0, &bufList)
+          let st = AudioUnitRender(au, nil, &ts, frames, 0, &bufList)
           bufList.mBuffers.mData?.deallocate()
           guard st == noErr else { fputs("FAIL: render status \\(st)\n", stderr); exit(1) }
           print("ok: AU registered, initialized and rendered \(frames) frames")
