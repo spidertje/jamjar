@@ -266,12 +266,10 @@ async fn run_session(
     *audio_slot.lock().unwrap() = Some(audio.clone());
 
     let err_fn = |e| eprintln!("audio stream error: {e}");
-    let streams = (|| -> Result<_, String> {
-        use cpal::traits::{DeviceTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let input_stream = (|| -> Result<cpal::Stream, String> {
         let in_dev = open_device(&opts.input, true)?;
-        let out_dev = open_device(&opts.output, false)?;
         let (in_cfg, in_fmt) = pick_config(&in_dev, true)?;
-        let (out_cfg, out_fmt) = pick_config(&out_dev, false)?;
         let s_in = audio.clone();
         let in_ch = in_cfg.channels() as usize;
         let in_stream = match in_fmt {
@@ -305,6 +303,12 @@ async fn run_session(
                 .map_err(|e| e.to_string())?,
             f => return Err(format!("input sample format {f:?} unsupported")),
         };
+        in_stream.play().map_err(|e| e.to_string())?;
+        Ok(in_stream)
+    })();
+    let output_stream = (|| -> Result<cpal::Stream, String> {
+        let out_dev = open_device(&opts.output, false)?;
+        let (out_cfg, out_fmt) = pick_config(&out_dev, false)?;
         let s_out = audio.clone();
         let out_ch = out_cfg.channels() as usize;
         let out_stream = match out_fmt {
@@ -349,18 +353,28 @@ async fn run_session(
                 .map_err(|e| e.to_string())?,
             f => return Err(format!("output sample format {f:?} unsupported")),
         };
-        in_stream.play().map_err(|e| e.to_string())?;
         out_stream.play().map_err(|e| e.to_string())?;
-        Ok((in_stream, out_stream))
+        Ok(out_stream)
     })();
-    let streams = match streams {
-        Ok(s) => s,
-        Err(e) => {
-            // Joined but deaf: surface the reason over the live session.
-            *snap.err.lock().unwrap() = Some(e);
-            return Err("audio device failure".into());
-        }
-    };
+    // One broken half must never drop the jam: macOS TCC can deny the mic
+    // outright and headless bandmates have no output. Keep whatever works,
+    // mute when there is no input, and stay in the room.
+    if let Err(e) = &input_stream {
+        eprintln!("jamjar: no input ({e}); staying as listener");
+    }
+    if let Err(e) = &output_stream {
+        eprintln!("jamjar: no output ({e}); you will not hear the room");
+    }
+    if input_stream.is_err() {
+        audio.lock().unwrap().muted.store(true, Ordering::Relaxed);
+    }
+    let mut streams: Vec<cpal::Stream> = Vec::new();
+    if let Ok(s) = output_stream {
+        streams.push(s);
+    }
+    if let Ok(s) = input_stream {
+        streams.push(s);
+    }
 
     // ---------- net loop ----------
     let mut codec = Codec::with_bitrate(bitrate as i32).map_err(|e| e.to_string())?;
