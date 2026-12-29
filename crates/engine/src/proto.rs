@@ -12,6 +12,9 @@ pub enum Msg {
         room: String,
         token: String,
         name: String,
+        /// live-fold (jam) request; absent/false = classic grid session.
+        #[serde(default)]
+        live: bool,
     },
     Welcome {
         session_id: String,
@@ -23,6 +26,10 @@ pub enum Msg {
         /// (which never send the field) at the historic 96 kbps.
         #[serde(default = "default_bitrate")]
         bitrate: u32,
+        /// room type: "grid" (recorded interval jam) or "jam" (live fold,
+        /// ephemeral). Absent = grid, so old clients keep working.
+        #[serde(default = "default_mode")]
+        mode: String,
     },
     Ping {
         t0: f64, // client local clock (s)
@@ -56,6 +63,23 @@ pub enum Msg {
     Kick {
         why: String,
     },
+    /// live-fold: a joined client announces its 4-byte sender salt so the
+    /// hub can map relayed packets (salt -> name) and peers can open them.
+    LiveSalt {
+        salt: [u8; 4],
+    },
+    /// hub broadcast in jam rooms: everyone's salt, so each client builds a
+    /// per-source opener and skips its own salt.
+    LiveRoster {
+        peers: Vec<LivePeer>,
+    },
+}
+
+/// One live sender's identity for the fold roster.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePeer {
+    pub name: String,
+    pub salt: [u8; 4],
 }
 
 /// One player's slice of the network story (round-trip + audio counters).
@@ -70,6 +94,10 @@ pub struct PlayerNet {
 
 pub fn default_bitrate() -> u32 {
     96_000
+}
+
+pub fn default_mode() -> String {
+    "grid".into()
 }
 
 /// Clients must reject nonsensical grids (bpm=0/NaN panics frame math).

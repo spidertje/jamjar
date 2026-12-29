@@ -1814,6 +1814,7 @@ mod ui_tests {
             }),
             None,
             "https://jam.example".into(),
+            false,
         )
         .unwrap();
         let (status, _) = post(
@@ -1897,6 +1898,7 @@ mod ui_tests {
                 api: format!("http://127.0.0.1:{port}"),
             }),
             "https://jam.example".into(),
+            false,
         )
         .unwrap();
         let (status, body) = post(

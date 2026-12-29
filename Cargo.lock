@@ -853,6 +853,7 @@ dependencies = [
  "futures-util",
  "hound",
  "jamjar-engine",
+ "jamjar-live",
  "rcgen",
  "rustls",
  "rustls-pemfile",
@@ -910,6 +911,7 @@ name = "jamjar-wasm"
 version = "0.3.0"
 dependencies = [
  "jamjar-engine",
+ "jamjar-live",
  "js-sys",
  "rusty-opus",
  "wasm-bindgen",

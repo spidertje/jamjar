@@ -79,6 +79,7 @@ async fn player(name: String, freq: f32, intervals: u64) {
         room: "session".into(),
         token,
         name: name.clone(),
+        live: false,
     };
     sink.send(Message::text(serde_json::to_string(&join).unwrap()))
         .await

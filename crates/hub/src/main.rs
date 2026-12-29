@@ -10,7 +10,7 @@ use jamjar_engine::{
     codec::Codec,
     frame::{self, KIND_UP},
     names::valid_name,
-    proto::{valid_grid, Msg, PlayerNet},
+    proto::{valid_grid, LivePeer, Msg, PlayerNet},
     stems::StemWriter,
     Grid,
 };
@@ -156,6 +156,82 @@ struct Hub {
     guard: std::sync::Arc<guard::RateGuard>,
     /// uploaded track streamed as the virtual player `backing`
     backing: Mutex<Backing>,
+    /// live-fold room (docs/LIVE-WIRE.md): relay is blind, identity is salt
+    jam: bool,
+    /// jam-room membership: name -> (salt announced over WS, UDP addr learned
+    /// from the first valid packet — NAT rebinds update it)
+    live: Mutex<std::collections::HashMap<String, LiveMember>>,
+    /// UDP side of the fold, same port as the WS (browser live rides the WS
+    /// instead; None = WS-only fold). Set once by main() after bind.
+    udp: std::sync::OnceLock<Arc<tokio::net::UdpSocket>>,
+}
+
+#[derive(Default)]
+struct LiveMember {
+    salt: Option<[u8; 4]>,
+    udp: Option<std::net::SocketAddr>,
+}
+
+impl Hub {
+    /// Push the salt roster to everyone in the jam room (join/leave event).
+    async fn broadcast_roster(&self) {
+        let mut peers: Vec<LivePeer> = {
+            let lv = self.live.lock().await;
+            lv.iter()
+                .filter_map(|(n, m)| {
+                    m.salt.map(|salt| LivePeer {
+                        name: n.clone(),
+                        salt,
+                    })
+                })
+                .collect()
+        };
+        peers.sort_by(|a, b| a.name.cmp(&b.name));
+        let msg = serde_json::to_string(&Msg::LiveRoster { peers }).unwrap();
+        self.room.lock().await.tx.send(Message::text(msg)).ok();
+    }
+}
+
+/// UDP fold relay: blind-forwards valid live packets to every other member
+/// (WS broadcast channel + learned UDP addrs). Unparsable or unknown-salt
+/// traffic is dropped silently — nothing here can decrypt anything.
+async fn udp_relay(hub: Arc<Hub>, sock: Arc<tokio::net::UdpSocket>) {
+    let mut buf = vec![0u8; 1500];
+    loop {
+        let (n, from) = match sock.recv_from(&mut buf).await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let pkt = &buf[..n];
+        if pkt.len() < jamjar_live::HDR + jamjar_live::TAG || pkt[0] != jamjar_live::V {
+            continue;
+        }
+        let salt = [pkt[1], pkt[2], pkt[3], pkt[4]];
+        {
+            let mut lv = hub.live.lock().await;
+            match lv.values_mut().find(|m| m.salt == Some(salt)) {
+                Some(m) => m.udp = Some(from),
+                None => continue, // unknown salt: not a member, stay silent
+            }
+        }
+        hub.room
+            .lock()
+            .await
+            .tx
+            .send(Message::binary(pkt.to_vec()))
+            .ok();
+        if let Some(u) = hub.udp.get() {
+            let lv = hub.live.lock().await;
+            for m in lv.values() {
+                if m.salt == Some(salt) {
+                    continue; // never echo to the sender
+                }
+                if let Some(a) = m.udp {
+                    let _ = u.send_to(pkt, a).await;
+                }
+            }
+        }
+    }
 }
 
 /// Hub-side backing lane (borrowed from SonoBus's shared backing track,
@@ -310,7 +386,28 @@ pub async fn run_with(
     bpm: f64,
     bpi: u32,
 ) -> std::io::Result<()> {
-    let hub = build_hub(dir, token, bpm, bpi)?;
+    run_with_jam(listener, dir, token, bpm, bpi, false).await
+}
+
+/// Grid or live-fold room (`jam` = docs/LIVE-WIRE.md); binds the UDP relay
+/// beside the WS when jamming, tolerating a UDP-less host.
+pub async fn run_with_jam(
+    listener: TcpListener,
+    dir: &str,
+    token: &str,
+    bpm: f64,
+    bpi: u32,
+    jam: bool,
+) -> std::io::Result<()> {
+    let local = listener.local_addr()?;
+    let hub = build_hub_tg(dir, token, bpm, bpi, 96_000, None, None, String::new(), jam)?;
+    if jam {
+        if let Ok(u) = tokio::net::UdpSocket::bind(local).await {
+            let u = Arc::new(u);
+            let _ = hub.udp.set(u.clone());
+            tokio::spawn(udp_relay(hub.clone(), u));
+        }
+    }
     serve_ws(listener, hub, None).await
 }
 
@@ -378,7 +475,17 @@ async fn serve_ws(
 }
 
 fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<Hub>> {
-    build_hub_tg(dir, token, bpm, bpi, 96_000, None, None, String::new())
+    build_hub_tg(
+        dir,
+        token,
+        bpm,
+        bpi,
+        96_000,
+        None,
+        None,
+        String::new(),
+        false,
+    )
 }
 
 /// Test/dev hub builder: everything main() can configure, in one call.
@@ -394,6 +501,7 @@ fn build_hub_tg(
     tg: Option<Tg>,
     mail: Option<Mail>,
     public_url: String,
+    jam: bool,
 ) -> std::io::Result<Arc<Hub>> {
     std::fs::create_dir_all(dir)?;
     // grid starts at the next whole second after hub start
@@ -424,6 +532,9 @@ fn build_hub_tg(
         public_url,
         guard: std::sync::Arc::new(guard::RateGuard::new()),
         backing: Mutex::new(Backing::default()),
+        jam,
+        live: Mutex::new(std::collections::HashMap::new()),
+        udp: std::sync::OnceLock::new(),
     }))
 }
 
@@ -446,7 +557,9 @@ where
         _ => return,
     };
     let (room_name, tok, name) = match serde_json::from_str::<Msg>(&first) {
-        Ok(Msg::Join { room, token, name }) => (room, token, name),
+        Ok(Msg::Join {
+            room, token, name, ..
+        }) => (room, token, name),
         _ => return,
     };
     // names feed filesystem paths (stem dirs) and the wire: reject anything
@@ -524,6 +637,7 @@ where
             bpi: r.grid.bpi,
             t0_millis: r.t0_millis,
             bitrate: r.bitrate,
+            mode: if hub.jam { "jam".into() } else { "grid".into() },
         })
         .unwrap()
     };
@@ -550,6 +664,17 @@ where
                                     serde_json::to_string(&Msg::Pong { t0, t1, t2 }).unwrap();
                                 if !send(&mut sink, Message::text(pong)).await {
                                     break;
+                                }
+                            }
+                            Ok(Msg::LiveSalt { salt }) => {
+                                if hub.jam {
+                                    hub.live
+                                        .lock()
+                                        .await
+                                        .entry(name.clone())
+                                        .or_default()
+                                        .salt = Some(salt);
+                                    hub.broadcast_roster().await;
                                 }
                             }
                             Ok(Msg::Stats {
@@ -584,6 +709,39 @@ where
                         }
                     }
                     Some(Ok(Message::Binary(b))) => {
+                        if hub.jam {
+                            // live fold packet (any carrier): blind relay.
+                            // salt identifies the sender; clients skip their
+                            // own salt, the hub never decrypts anything.
+                            if b.len() < jamjar_live::HDR + jamjar_live::TAG
+                                || b[0] != jamjar_live::V
+                            {
+                                continue;
+                            }
+                            let salt = [b[1], b[2], b[3], b[4]];
+                            if let Some(m) = hub
+                                .live
+                                .lock()
+                                .await
+                                .values_mut()
+                                .find(|m| m.salt == Some(salt))
+                            {
+                                m.udp = None; // this sender rides the WS
+                            }
+                            if let Some(u) = hub.udp.get() {
+                                let lv = hub.live.lock().await;
+                                for m in lv.values() {
+                                    if m.salt == Some(salt) {
+                                        continue;
+                                    }
+                                    if let Some(a) = m.udp {
+                                        let _ = u.send_to(&b, a).await;
+                                    }
+                                }
+                            }
+                            hub.room.lock().await.tx.send(Message::binary(b)).ok();
+                            continue;
+                        }
                         let f = match frame::parse(&b) { Ok(f) => f, Err(_) => continue };
                         if f.kind != KIND_UP { continue; }
                         let grid = hub.room.lock().await.grid;
@@ -634,6 +792,10 @@ where
         })
         .unwrap();
         r.tx.send(Message::text(n)).ok();
+    }
+    if hub.jam {
+        hub.live.lock().await.remove(&name);
+        hub.broadcast_roster().await;
     }
     write_manifest(&hub);
     println!("player left: {name}");
@@ -966,7 +1128,7 @@ fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let mut addr = "127.0.0.1:9443".to_string();
     let mut dir = "/tmp/jamjar-session".to_string();
-    // session key: --token > JAMJAR_TOKEN env > built-in demo value
+    // session key: --token «redacted-secret» JAMJAR_TOKEN env > built-in demo value
     let mut token = std::env::var("JAMJAR_TOKEN");
     let mut bpm = 120.0f64;
     let mut bpi = 4u32;
@@ -1000,6 +1162,7 @@ fn main() -> std::io::Result<()> {
         .filter(|s| !s.is_empty())
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     let mut tls_opt: Option<bool> = None; // --self-signed / --insecure, last wins
+    let mut jam_mode = false; // --mode jam: live fold room (docs/LIVE-WIRE.md)
     let mut key: Option<String> = None;
     let mut http_addr: Option<String> = None;
     // wire bitrate: --bitrate accepts kbps (96) or bps (96000)
@@ -1097,6 +1260,16 @@ fn main() -> std::io::Result<()> {
                     args.next()
                         .unwrap_or_else(|| die("--ws-url needs a value".into())),
                 )
+            }
+            "--mode" => {
+                let v = args
+                    .next()
+                    .unwrap_or_else(|| die("--mode needs grid|jam".into()));
+                jam_mode = match v.as_str() {
+                    "grid" => false,
+                    "jam" => true,
+                    _ => die("--mode must be grid or jam".into()),
+                };
             }
             "--self-signed" => tls_opt = Some(true),
             "--insecure" => tls_opt = Some(false),
@@ -1239,7 +1412,21 @@ fn main() -> std::io::Result<()> {
             tg.clone(),
             mail.clone(),
             public.clone(),
+            jam_mode,
         )?;
+        if jam_mode {
+            // fold relay rides the same port over UDP; failure is not fatal,
+            // the WS binary carrier still serves everyone (browser first)
+            match tokio::net::UdpSocket::bind(local).await {
+                Ok(u) => {
+                    let u = Arc::new(u);
+                    let _ = hub.udp.set(u.clone());
+                    println!("live fold: UDP relay on {local} (browser members ride the WS)");
+                    tokio::spawn(udp_relay(hub.clone(), u));
+                }
+                Err(e) => eprintln!("live fold: UDP bind failed ({e}); WS-carrier only"),
+            }
+        }
         if let Some(h) = &http_addr {
             let hl = tokio::net::TcpListener::bind(h).await?;
             let hub2 = hub.clone();
@@ -1341,12 +1528,103 @@ mod tests {
         (addr, dir)
     }
 
+    async fn ws_msg(ws: &mut Client) -> Message {
+        loop {
+            match ws.next().await {
+                Some(Ok(m @ (Message::Text(_) | Message::Binary(_)))) => return m,
+                Some(_) => continue,
+                None => panic!("socket closed"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_fold_ws_relay() {
+        let dir = std::env::temp_dir().join(format!(
+            "jamjar-live-{}-{}",
+            std::process::id(),
+            std::fs::read_dir(std::env::temp_dir())
+                .map(|d| d.count())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let ds = dir.to_string_lossy().to_string();
+        tokio::spawn(async move {
+            run_with_jam(listener, &ds, "testtok", 120.0, 4, true)
+                .await
+                .unwrap();
+        });
+
+        let (mut a, wa) = ws_join(&addr, "ella", "testtok").await;
+        let Msg::Welcome { mode, .. } = &wa else {
+            panic!("no welcome: {wa:?}")
+        };
+        assert_eq!(mode, "jam", "jam hub must announce jam mode");
+        let (mut b, _) = ws_join(&addr, "john", "testtok").await;
+
+        a.send(Message::text(
+            serde_json::to_string(&Msg::LiveSalt { salt: [1, 1, 1, 1] }).unwrap(),
+        ))
+        .await
+        .unwrap();
+        b.send(Message::text(
+            serde_json::to_string(&Msg::LiveSalt { salt: [2, 2, 2, 2] }).unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        // both sides eventually see the two-peer roster
+        for ws in [&mut a, &mut b] {
+            loop {
+                if let Message::Text(t) = ws_msg(ws).await {
+                    if let Ok(Msg::LiveRoster { peers }) = serde_json::from_str::<Msg>(&t) {
+                        if peers.len() == 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // blind relay: a well-formed packet from ella reaches john byte-exact
+        let mut pkt = vec![jamjar_live::V, 1, 1, 1, 1];
+        pkt.extend_from_slice(&42u64.to_be_bytes());
+        pkt.extend_from_slice(&[7u8; 32]);
+        a.send(Message::binary(pkt.clone())).await.unwrap();
+        let mut relayed = false;
+        for _ in 0..8 {
+            if let Message::Binary(v) = ws_msg(&mut b).await {
+                if v[..] == pkt[..] {
+                    relayed = true;
+                    break;
+                }
+            }
+        }
+        assert!(relayed, "fold packet did not relay over WS");
+
+        // leave: roster shrinks for the survivor
+        drop(b);
+        loop {
+            if let Message::Text(t) = ws_msg(&mut a).await {
+                if let Ok(Msg::LiveRoster { peers }) = serde_json::from_str::<Msg>(&t) {
+                    assert_eq!(peers.len(), 1);
+                    assert_eq!(peers[0].name, "ella");
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     async fn ws_join(addr: &str, name: &str, token: &str) -> (Client, Msg) {
         let (mut ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
         let join = serde_json::to_string(&Msg::Join {
             room: "session".into(),
             token: token.to_string(),
             name: name.to_string(),
+            live: false,
         })
         .unwrap();
         ws.send(Message::text(join)).await.unwrap();
@@ -1491,6 +1769,7 @@ mod tests {
             room: "session".into(),
             token: "testtok".into(),
             name: "tlsw".into(),
+            live: false,
         })
         .unwrap();
         ws.send(Message::text(join)).await.unwrap();

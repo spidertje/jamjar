@@ -198,6 +198,8 @@ fn main() -> Result<(), String> {
             room: "session".into(),
             token: args.token.clone(),
             name: args.name.clone(),
+            // capability flag: hub owns the room type, Welcome.mode rules
+            live: true,
         };
         sink.send(Message::text(serde_json::to_string(&join).unwrap()))
             .await
