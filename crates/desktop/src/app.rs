@@ -121,51 +121,18 @@ impl App {
         self.outputs = mk(false);
     }
 
-    /// Grab the current window pixels into `path` as PNG (GL readback).
-    fn snapshot(
-        &self,
-        ctx: &egui::Context,
-        frame: &eframe::Frame,
-        path: &std::path::Path,
-    ) -> Result<(), String> {
-        let ppp = ctx.pixels_per_point();
-        let size = ctx.viewport_rect().size();
-        let w = (size.x * ppp).round() as i32;
-        let h = (size.y * ppp).round() as i32;
-        if w < 8 || h < 8 {
-            return Err("window too small".into());
-        }
-        let gl = frame.gl().ok_or("no gl context (not the glow backend?)")?;
-        use eframe::glow::HasContext as _;
-        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-        unsafe {
-            gl.read_pixels(
-                0,
-                0,
-                w,
-                h,
-                eframe::glow::RGBA,
-                eframe::glow::UNSIGNED_BYTE,
-                eframe::glow::PixelPackData::Slice(Some(&mut buf)),
-            );
-        }
-        // GL rows are bottom-up, PNG is top-down; force opaque alpha.
-        let stride = w as usize * 4;
-        let mut out = vec![0u8; buf.len()];
-        for row in 0..h as usize {
-            let dst = row * stride;
-            let src = (h as usize - 1 - row) * stride;
-            out[dst..dst + stride].copy_from_slice(&buf[src..src + stride]);
-            for px in out[dst..dst + stride].as_chunks_mut::<4>().0 {
-                px[3] = 255;
-            }
+    /// Encode a screenshot callback image (top-down RGBA) into a PNG file.
+    fn write_shot(path: &std::path::Path, img: &egui::ColorImage) -> Result<(), String> {
+        let mut rgba = Vec::with_capacity(img.pixels.len() * 4);
+        for px in &img.pixels {
+            rgba.extend_from_slice(&px.to_array());
         }
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-        let mut enc = png::Encoder::new(file, w as u32, h as u32);
+        let mut enc = png::Encoder::new(file, img.size[0] as u32, img.size[1] as u32);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-        writer.write_image_data(&out).map_err(|e| e.to_string())?;
+        writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -464,7 +431,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let busy = self.sess.is_some();
         let live = busy
             && matches!(
@@ -596,10 +563,12 @@ impl eframe::App for App {
             if let Some(path) = self.shot_path.clone() {
                 if self.born.elapsed().as_secs_f64() >= self.shot_after {
                     self.shot_done = true;
-                    match self.snapshot(ui.ctx(), frame, &path) {
-                        Ok(()) => eprintln!("jamjar: shot written {}", path.display()),
-                        Err(e) => eprintln!("jamjar: shot failed: {e}"),
-                    }
+                    // backend grabs pixels right after this frame is painted
+                    ui.ctx()
+                        .request_screenshot(move |img| match Self::write_shot(&path, &img) {
+                            Ok(()) => eprintln!("jamjar: shot written {}", path.display()),
+                            Err(e) => eprintln!("jamjar: shot failed: {e}"),
+                        });
                 }
             }
         }
