@@ -2,7 +2,7 @@
 resolver = "2"
 members = ["crates/engine", "crates/hub", "crates/sim", "crates/client", "crates/plugin",
     "crates/wasm", "crates/clapcheck", "crates/au", "crates/vst3core",
-    "crates/play"]
+    "crates/play", "crates/live"]
 # jamjar-desktop lives in its own workspace: eframe's wasm-bindgen
 # requirement (via js-sys) conflicts with the =0.2.100 pin that the
 # committed jamjam.js browser artifacts were generated against.
