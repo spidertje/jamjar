@@ -57,6 +57,31 @@ impl Jam {
         Ok(out)
     }
 
+    /// one 960-sample frame -> bare opus packet (LIVE envelope is JS's job)
+    fn live_encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>, String> {
+        let mut packet = vec![0u8; 4000];
+        let data: std::borrow::Cow<[f32]> = if pcm.len() == FRAME_SAMPLES {
+            std::borrow::Cow::Borrowed(pcm)
+        } else {
+            let mut padded = pcm.to_vec();
+            padded.resize(FRAME_SAMPLES, 0.0);
+            std::borrow::Cow::Owned(padded)
+        };
+        let n = self
+            .enc
+            .encode(&data, FRAME_SAMPLES, &mut packet)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(packet[..n].to_vec())
+    }
+
+    fn live_decode(&mut self, blob: &[u8]) -> Result<Vec<f32>, String> {
+        let written = self
+            .dec
+            .decode(blob, FRAME_SAMPLES, &mut self.scratch)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(self.scratch[..written].to_vec())
+    }
+
     fn decode(&mut self, blob: &[u8], frames: usize) -> Result<Vec<f32>, String> {
         let mut pcm = Vec::with_capacity(frames);
         let mut off = 0usize;
@@ -146,6 +171,24 @@ impl JsJam {
         v.extend_from_slice(&blob);
         Ok(js_sys::Uint8Array::from(v.as_slice()))
     }
+
+    /// Encode a 960-sample PCM frame for live (jam) mode.
+    /// Returns a Uint8Array containing just theopus frame bytes (no envelope).
+    /// The caller (JS) is responsible for adding the LIVE envelope via WebCrypto.
+    #[wasm_bindgen(js_name = liveEncode)]
+    pub fn live_encode(&mut self, pcm: &[f32]) -> Result<js_sys::Uint8Array, String> {
+        let out = self.inner.live_encode(pcm)?;
+        Ok(js_sys::Uint8Array::from(out.as_slice()))
+    }
+
+    /// Decode ONE live (jam) opus packet to PCM. The LIVE envelope
+    /// (V|salt|seq|tag) is opened by JS via WebCrypto before calling this;
+    /// what arrives here is the bare opus frame. Float32Array @48k mono.
+    #[wasm_bindgen(js_name = liveDecode)]
+    pub fn live_decode(&mut self, blob: &[u8]) -> Result<js_sys::Float32Array, String> {
+        let pcm = self.inner.live_decode(blob)?;
+        Ok(js_sys::Float32Array::from(pcm.as_slice()))
+    }
 }
 
 #[cfg(test)]
@@ -174,5 +217,37 @@ mod tests {
         let mut j = Jam::new_inner().unwrap();
         let back = j.decode(&blob, FRAME_SAMPLES * 4).unwrap();
         assert_eq!(back.len(), FRAME_SAMPLES * 4);
+    }
+    #[test]
+    fn live_frame_roundtrips_through_libopus() {
+        // the pure-Rust live packet must be decodable by the hub's libopus
+        let mut j = Jam::new_inner().unwrap();
+        let pcm = vec![0.3f32; FRAME_SAMPLES];
+        let opus_bytes = j.live_encode(&pcm).unwrap();
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(opus_bytes.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&opus_bytes);
+        let mut engine = jamjar_engine::codec::Codec::new().unwrap();
+        let back = engine.decode_interval(&framed, FRAME_SAMPLES).unwrap();
+        assert_eq!(back.len(), FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn live_envelope_and_opus_roundtrip() {
+        // full browser-side pipeline minus network and WebCrypto:
+        // encode -> seal -> open -> decode stays frame-accurate
+        use jamjar_live::{Opener, Seal};
+        let key = [3u8; 32];
+        let mut j = Jam::new_inner().unwrap();
+        let pcm: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| 0.3 * (i as f32 * 0.05).sin())
+            .collect();
+        let opus = j.live_encode(&pcm).unwrap();
+        let mut seal = Seal::new(&key, [1, 2, 3, 4]);
+        let mut opener = Opener::new(&key, [1, 2, 3, 4]);
+        let opened = opener.open(&seal.seal(&opus)).unwrap();
+        let mut j2 = Jam::new_inner().unwrap();
+        let back = j2.live_decode(&opened).unwrap();
+        assert_eq!(back.len(), FRAME_SAMPLES);
     }
 }

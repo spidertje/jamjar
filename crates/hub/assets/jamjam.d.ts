@@ -3,6 +3,18 @@
 export class JsJam {
   free(): void;
   /**
+   * Decode ONE live (jam) opus packet to PCM. The LIVE envelope
+   * (V|salt|seq|tag) is opened by JS via WebCrypto before calling this;
+   * what arrives here is the bare opus frame. Float32Array @48k mono.
+   */
+  liveDecode(blob: Uint8Array): Float32Array;
+  /**
+   * Encode a 960-sample PCM frame for live (jam) mode.
+   * Returns a Uint8Array containing just theopus frame bytes (no envelope).
+   * The caller (JS) is responsible for adding the LIVE envelope via WebCrypto.
+   */
+  liveEncode(pcm: Float32Array): Uint8Array;
+  /**
    * Pin the encoder rate (the hub broadcasts its --bitrate in Welcome).
    */
   setBitrate(bps: number): void;
@@ -27,6 +39,8 @@ export interface InitOutput {
   readonly __wbg_jsjam_free: (a: number, b: number) => void;
   readonly jsjam_decodeFrame: (a: number, b: number, c: number, d: number) => [number, number, number];
   readonly jsjam_encodeFrame: (a: number, b: number, c: number, d: number) => [number, number, number];
+  readonly jsjam_liveDecode: (a: number, b: number, c: number) => [number, number, number];
+  readonly jsjam_liveEncode: (a: number, b: number, c: number) => [number, number, number];
   readonly jsjam_new: () => [number, number, number];
   readonly jsjam_setBitrate: (a: number, b: number) => void;
   readonly __wbindgen_exn_store: (a: number) => void;

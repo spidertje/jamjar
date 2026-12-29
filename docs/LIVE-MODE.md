@@ -76,3 +76,31 @@ on numbers, not vibes. Until then: the grid, plus the mixer and network
 board that make the grid legible — plus the backing lane, which removes
 the most common "I need the click-track under me" reason to want LIVE
 mode in the first place.
+
+---
+
+## SLICE 1 SHIPPED (this is now fact, not proposal)
+
+The reasoning above predates the decision to just build it. Slice 1 exists:
+
+- **Contract:** `docs/LIVE-WIRE.md` — AES-256-GCM envelopes
+  (`V|salt|seq|ct+tag`), key delivered per session in `Welcome.live_key`,
+  Opus 48k mono 20 ms CBR, replay window, grow-on-underrun delay lines.
+- **Hub:** `--mode jam` — blind relay (never opens audio) over UDP beside
+  the WS *and* the WS as binary carrier for browsers; `LiveSalt`/
+  `LiveRoster` signalling; salt-bound learned addresses for NAT rebind.
+- **Clients that speak LIVE:** the desktop/TUI client (`jamjar-client`,
+  UDP or `--live-ws` carrier), and the **hub web UI** — the join page
+  auto-detects `mode:"jam"` and folds right there in the browser
+  (WebCrypto + wasm Opus + delay-line rings), no install, nothing to
+  select: the hub's room type *is* the selection.
+- **Measured, passive:** every fold source shows `buf / net ~rtt/2 / jit`
+  from the delay line's own numbers; bloom grows the buffer instead of
+  stuttering and offers a one-click reset. No probe tones anywhere.
+- **What LIVE never does:** record. The grid stays the take-perfect system.
+
+Verified: hub E2E test (`fold_udp_end_to_end`: UDP↔UDP, WS→UDP, UDP→WS,
+replay rejected) and two real headless-Chrome members folding tone over
+the relay (send → relay → open → decode at ~13 ms arrival jitter). The
+speaker-side drain (ScriptProcessor pulling the ring) needs a live audio
+device and is the remaining real-hardware check for Mac and Linux.

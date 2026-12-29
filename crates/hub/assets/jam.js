@@ -29,6 +29,14 @@ const chan = new Map(); // player -> {gain, pan}
 // network story
 let sent = 0, heard = 0, dropouts = 0, rttMs = 0;
 let lastDrop = 0, catchTimer = 0;
+// LIVE fold (jam room): ephemeral mix, nothing recorded — docs/LIVE-WIRE.md
+let MODE = 'grid';
+let liveKey = null, ourSalt = null, liveSeq = 0n;
+let liveSent = 0, liveHeard = 0;
+let liveFifo = new Float32Array(0);
+let liveChain = Promise.resolve();
+const liveSrc = new Map();  // salt key -> fold source
+const saltKey = (u) => u.join('.');
 
 // hub-side valid_name restricts players to [A-Za-z0-9_-], but the page is
 // also reachable with an attacker-chosen ?n=, so never trust it raw
@@ -70,7 +78,7 @@ async function join() {
   ws = new WebSocket(wsUrl());
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => ws.send(JSON.stringify(
-    { type: 'join', room: 'session', token: CODE, name: NAME }));
+    { type: 'join', room: 'session', token: CODE, name: NAME, live: true }));
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
       const m = JSON.parse(ev.data);
@@ -80,6 +88,9 @@ async function join() {
       else if (m.type === 'room_stats') drawNet(m.players);
       else if (m.type === 'error') st.textContent = 'hub says: ' + m.why;
       else if (m.type === 'kick') st.textContent = 'kicked: ' + (m.why || '');
+      else if (m.type === 'live_roster') liveRoster(m.peers);
+    } else if (MODE === 'jam') {
+      liveIn(new Uint8Array(ev.data));
     } else if (started) {
       try { play(jam.decodeFrame(new Uint8Array(ev.data), frames)); }
       catch (e) { console.warn('decode', e); }
@@ -90,6 +101,7 @@ async function join() {
 }
 
 async function onWelcome(m) {
+  if (m.mode === 'jam') return startLive(m);
   bpm = m.bpm; bpi = m.bpi; t0 = m.t0_millis;
   bitrate = m.bitrate || 96000;
   iv = bpi * 60 / bpm;
@@ -141,6 +153,7 @@ function pumpRtt() {
 
 function pumpNet() {
   if (!started) return;
+  if (MODE === 'jam') { liveStats(); return; }
   ws.send(JSON.stringify({ type: 'stats', sent, heard, dropouts, rtt_ms: rttMs }));
   ws.send(JSON.stringify({ type: 'ping', t0: Date.now() / 1000 }));
   setTimeout(pumpRtt, 400);
@@ -343,6 +356,35 @@ function micDenied(e) {
 
 function startCapture() {
   if (TONE) {
+    // fold rooms: exact 20 ms pacing from a worker clock (main-thread
+    // timers throttle to ~1 Hz in background tabs, which would starve
+    // the fold — the receiver's bloom absorbs that, but the test source
+    // must be honest first)
+    if (MODE === 'jam') {
+      const step = 960;
+      let next = 0; // sample index of the next frame to emit
+      const emit = () => {
+        const wall = Math.floor(performance.now() * 48);
+        let guard = 0;
+        while (next <= wall - step && guard++ < 10) {
+          const out = new Float32Array(step);
+          for (let i = 0; i < step; i++)
+            out[i] = 0.4 * Math.sin(2 * Math.PI * 220 * (next + i) / 48000);
+          pushChunk(out);
+          next += step;
+        }
+        if (next < wall - step * 10) next = wall; // fell far behind: resync
+      };
+      // a worker's timers are NOT background-tab throttled; this keeps the
+      // fold fed even when nobody is looking at this tab
+      try {
+        const w = new Worker(URL.createObjectURL(new Blob(
+          ['setInterval(() => postMessage(1), 20)'],
+          { type: 'text/javascript' })));
+        w.onmessage = emit;
+      } catch (e) { setInterval(emit, 20); } // file:// or CSP: wall clock
+      return;
+    }
     setInterval(() => {
       const out = new Float32Array(4800);
       const t = Date.now() / 1000;
@@ -386,6 +428,7 @@ function gateChunk(f) {
 
 function pushChunk(chunk) {
   gateChunk(chunk);
+  if (MODE === 'jam') return liveFifoPush(chunk);
   const cur = bucketIndex();
   if (cur !== bucketN) {
     flush(bucketN);
@@ -408,6 +451,210 @@ function flush(n) {
   } catch (e) {
     console.warn('encode', e);
   }
+}
+
+// ================= LIVE fold =================
+
+function hexBytes(h) {
+  const b = new Uint8Array(h.length >> 1);
+  for (let i = 0; i < b.length; i++) b[i] = parseInt(h.substr(i * 2, 2), 16);
+  return b;
+}
+
+async function startLive(m) {
+  MODE = 'jam';
+  bitrate = m.bitrate || 96000;
+  if (!window.isSecureContext || !crypto.subtle) {
+    st.textContent = 'live rooms need https or localhost (WebCrypto).';
+    return;
+  }
+  if (!m.live_key) {
+    st.textContent = 'fold room, but this hub sent no live key \u2014 update the hub.';
+    return;
+  }
+  try {
+    liveKey = await crypto.subtle.importKey(
+      'raw', hexBytes(m.live_key), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  } catch (e) { st.textContent = 'live key refused: ' + e; return; }
+  ourSalt = crypto.getRandomValues(new Uint8Array(4));
+  started = true;
+  $('ctl').hidden = false;
+  $('stop').hidden = false;
+  $('livepanel').hidden = false;
+  $('livereset').addEventListener('click', () => {
+    for (const s of liveSrc.values()) { s.target = 2880; s.bloomed = false; }
+    drawLive();
+  });
+  ws.send(JSON.stringify({ type: 'live_salt', salt: Array.from(ourSalt) }));
+  st.textContent = 'in the fold as ' + NAME + (TONE ? ' [test tone]' : '') +
+    ' \u2014 live, nothing recorded, expect ~60 ms';
+  setInterval(pumpNet, 5000);
+  drawLive();
+  try { startCapture(); } catch (e) { micDenied(e); }
+}
+
+// --- out: mic FIFO -> 20 ms opus frames -> sealed packets, chain-ordered
+function liveFifoPush(chunk) {
+  if (!liveKey) return;
+  const nf = new Float32Array(liveFifo.length + chunk.length);
+  nf.set(liveFifo); nf.set(chunk, liveFifo.length);
+  liveFifo = nf;
+  let off = 0;
+  while (liveFifo.length - off >= 960) {
+    const frame = liveFifo.subarray(off, off + 960);
+    off += 960;
+    let opus;
+    try { jam.setBitrate(bitrate); opus = jam.liveEncode(frame); }
+    catch (e) { console.warn('live encode', e); continue; }
+    liveChain = liveChain.then(() => liveSend(opus));
+  }
+  liveFifo = liveFifo.slice(off);
+}
+
+async function liveSend(payload) {
+  if (!ws || ws.readyState !== 1) return;
+  const hdr = new Uint8Array(13);
+  hdr[0] = 1;
+  hdr.set(ourSalt, 1);
+  new DataView(hdr.buffer).setBigUint64(5, ++liveSeq, false);
+  try {
+    const ct = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: hdr.subarray(1, 13), additionalData: hdr },
+      liveKey, payload);
+    const out = new Uint8Array(13 + ct.byteLength);
+    out.set(hdr); out.set(new Uint8Array(ct), 13);
+    ws.send(out.buffer);
+    liveSent++;
+  } catch (e) { console.warn('live seal', e); }
+}
+
+// --- in: open, replay-guard, decode, ring
+async function liveIn(pkt) {
+  if (!liveKey || pkt.length < 29 || pkt[0] !== 1) return;
+  const key = saltKey(pkt.subarray(1, 5));
+  if (key === saltKey(ourSalt)) return; // hub echoes; fold is not a monitor
+  const dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+  const seq = dv.getBigUint64(5, false);
+  const s = liveSrc.get(key) || liveAdd(key);
+  // replay window, same shape as jamjar_live::Opener
+  if (s.newest < 0n || seq > s.newest) {
+    const shift = s.newest < 0n ? 1 : Number(seq - s.newest);
+    s.seen = shift >= 128 ? 1n : (s.seen << BigInt(shift)) | 1n;
+    s.newest = seq;
+  } else {
+    const back = Number(s.newest - seq);
+    if (back >= 128 || ((s.seen >> BigInt(back)) & 1n)) return;
+    s.seen |= 1n << BigInt(back);
+  }
+  let plain;
+  try {
+    plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: pkt.subarray(1, 13),
+        additionalData: pkt.subarray(0, 13) },
+      liveKey, pkt.subarray(13));
+  } catch (e) { s.bad = (s.bad || 0) + 1; return; }
+  if (!plain.byteLength) return; // keepalive hello
+  let pcm;
+  try { pcm = jam.liveDecode(new Uint8Array(plain)); }
+  catch (e) { return; }
+  livePushPcm(s, pcm);
+  liveHeard++;
+}
+
+function liveAdd(key) {
+  const s = { key, name: '', chanName: null,
+    ring: new Float32Array(48000), w: 0, r: 0,
+    target: 2880, minStart: 480, drops: 0, bloomed: false, blooming: false,
+    jit: 0, lastIn: 0, newest: -1n, seen: 0n, bad: 0, node: null };
+  const sp = ctx.createScriptProcessor(2048, 0, 1);
+  sp.onaudioprocess = (e) => liveDrain(s, e);
+  sp.connect(master); // until the roster names it: direct, muted-ish path
+  s.node = sp;
+  liveSrc.set(key, s);
+  return s;
+}
+
+function livePushPcm(s, pcm) {
+  const now = performance.now();
+  if (s.lastIn) s.jit = s.jit * 0.9 + Math.abs(now - s.lastIn - 20) * 0.1;
+  s.lastIn = now;
+  const cap = s.ring.length;
+  for (let i = 0; i < pcm.length; i++) s.ring[(s.w + i) % cap] = pcm[i];
+  s.w += pcm.length;
+  if (s.w - s.r > cap) { s.r = s.w - cap; s.drops++; }
+}
+
+function liveDrain(s, e) {
+  const out = e.outputBuffer.getChannelData(0);
+  const cap = s.ring.length;
+  if (s.lastIn && performance.now() - s.lastIn > 1000) { s.r = s.w; } // stale
+  let fill = s.w - s.r;
+  if (fill < s.minStart) {
+    out.fill(0);
+    // starving while frames still land: grow the fold buffer, never stutter
+    if (fill > 0 && !s.blooming && s.target < cap - 960) {
+      s.blooming = true;
+      s.target += 960;
+      s.bloomed = true;
+    }
+    return;
+  }
+  s.blooming = false;
+  const n = Math.min(out.length, fill);
+  for (let i = 0; i < n; i++) out[i] = s.ring[(s.r + i) % cap];
+  out.fill(0, n);
+  s.r += n;
+}
+
+function liveRoster(peers) {
+  const names = new Map((peers || []).map((p) => [saltKey(p.salt), p.name]));
+  for (const [key, s] of liveSrc) {
+    if (!names.has(key)) {
+      try { s.node.disconnect(); } catch (e) {}
+      liveSrc.delete(key);
+    }
+  }
+  for (const [key, name] of names) {
+    if (name === NAME) continue;
+    const s = liveSrc.get(key) || liveAdd(key);
+    s.name = name;
+    if (s.chanName !== name) {
+      const c = chanFor(name); // mixer row (vol/pan/mute) per fold source
+      try { s.node.disconnect(); } catch (e) {}
+      s.node.connect(c.gain);
+      s.chanName = name;
+    }
+  }
+  drawLive();
+}
+
+function liveStats() {
+  if (!ws || ws.readyState !== 1) return;
+  const drops = [...liveSrc.values()].reduce((a, s) => a + s.drops, 0);
+  // live counts are FRAMES (20 ms), not grid intervals: the hub board is
+  // display-only here
+  ws.send(JSON.stringify({ type: 'stats', sent: liveSent, heard: liveHeard,
+    dropouts: drops, rtt_ms: rttMs }));
+  ws.send(JSON.stringify({ type: 'ping', t0: Date.now() / 1000 }));
+  setTimeout(pumpRtt, 400);
+  drawLive();
+}
+
+function drawLive() {
+  const parts = [];
+  let bloom = false;
+  for (const s of liveSrc.values()) {
+    if (!s.name) continue;
+    const fill = Math.round((s.w - s.r) / 48);
+    const net = rttMs ? Math.round(rttMs / 2) : 0;
+    parts.push('<span>' + esc(s.name) + ' \u00b7 buf ' + fill +
+      ' ms \u00b7 net ~' + net + ' ms' +
+      (s.jit > 1 ? ' \u00b7 jit ' + Math.round(s.jit) + ' ms' : '') + '</span>');
+    if (s.bloomed) bloom = true;
+  }
+  $('livenet').innerHTML = parts.length
+    ? parts.join('  \u00b7  ') : 'waiting for the first fold\u2026';
+  $('livereset').hidden = !bloom;
 }
 
 $('go').addEventListener('click', join);

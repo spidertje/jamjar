@@ -17,3 +17,4 @@ rusty-opus = "1.2"
 
 [dev-dependencies]
 jamjar-engine = { path = "../engine" }
+jamjar-live = { path = "../live" }

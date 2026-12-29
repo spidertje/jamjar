@@ -1019,6 +1019,8 @@ input[type=range]{accent-color:#7bd88f}
  </div>
  <p id="late" hidden>catching up&hellip;</p>
  <p id="net"></p>
+ <p id="livepanel" hidden>LIVE fold · nothing recorded · <span id="livenet"></span>
+  <button id="livereset" hidden>reset buffer</button></p>
 </main>
 <script type="module" src="/jam.js"></script>
 </body>
