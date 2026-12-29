@@ -292,15 +292,34 @@ pub(crate) fn valid_email(s: &str) -> bool {
         })
 }
 
-/// Subject + plain-text body of an invite mail.
-pub(crate) fn invite_mail(name: &str, link: &str, hours: u64) -> (String, String) {
+/// Subject + plain-text body of an invite mail. One labeled link is the
+/// classic invite; two means the hub offers both rooms and the player picks.
+pub(crate) fn invite_mail(name: &str, links: &[(String, String)], hours: u64) -> (String, String) {
+    let many = links.len() > 1;
+    let body_links = links
+        .iter()
+        .map(|(label, url)| format!("{label}\n{url}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
     (
         format!("jamjar: one-use jam invite for {name}"),
         format!(
-            "Hey {name},\n\nYour one-use invite for the jam:\n\n{link}\n\n\
-Open it in a browser (Chrome, Edge or Firefox), allow the microphone, \
-headphones on. The link works exactly once and expires in about {hours} h \
-— ping me for a fresh one if it went stale.\n\n— a jamjar hub\n"
+            "Hey {name},\n\n{}:\n\n{}\n\n\
+Open {} in a browser (Chrome, Edge or Firefox), allow the microphone, \
+headphones on. {} and expires in about {hours} h \
+— ping me for a fresh one if it went stale.\n\n— a jamjar hub\n",
+            if many {
+                "Your invite — pick one, choose the same as the band"
+            } else {
+                "Your one-use invite for the jam"
+            },
+            body_links,
+            if many { "either" } else { "it" },
+            if many {
+                "Whichever you use works exactly once"
+            } else {
+                "The link works exactly once"
+            },
         ),
     )
 }
@@ -1159,6 +1178,43 @@ pub(crate) fn san_host(s: &str) -> Option<String> {
         }
         _ if !s.is_empty() => Some(s.to_string()),
         _ => None,
+    }
+}
+
+/// Labeled join links for invites. A `both` hub lets the bandmate pick the
+/// room: the jam link goes straight to the browser fold (no setup page —
+/// tap and play), recording keeps the setup lobby. Single-mode hubs show
+/// the one honest link.
+pub fn invite_links(
+    public: &str,
+    ws_hint: &str,
+    code: &str,
+    name: &str,
+    jam: bool,
+    both: bool,
+) -> Vec<(String, String)> {
+    let base = format!("u={}&t={}&n={}", pct(ws_hint), code, pct(name));
+    let abs = |path: &str, extra: &str| {
+        format!("{}{}?{}{}", public.trim_end_matches('/'), path, base, extra)
+    };
+    if both {
+        vec![
+            (
+                "\u{1F3B8} Jam live \u{2014} nothing is recorded".to_string(),
+                abs("/jam", "&m=jam"),
+            ),
+            (
+                "\u{1F399} Record a song \u{2014} your song is saved".to_string(),
+                abs("/join", "&m=record"),
+            ),
+        ]
+    } else if jam {
+        vec![(
+            "\u{1F3B8} Jam live \u{2014} nothing is recorded".to_string(),
+            abs("/join", ""),
+        )]
+    } else {
+        vec![("\u{1F399} Record a song".to_string(), abs("/join", ""))]
     }
 }
 

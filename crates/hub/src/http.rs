@@ -848,17 +848,40 @@ async fn admin(
                         code,
                         name
                     );
+                    let links = crate::invite_links(
+                        &hub.public_url,
+                        ws_hint,
+                        &code,
+                        name,
+                        hub.jam,
+                        hub.both,
+                    );
                     if hub.tg.is_some() {
-                        let abs = crate::invite_link(&hub.public_url, ws_hint, &code, name);
+                        let body = links
+                            .iter()
+                            .map(|(label, url)| format!("{label}:\n{url}"))
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        let pick = if links.len() > 1 {
+                            ", pick one \u{2014} choose the same as the band"
+                        } else {
+                            ", tap to join"
+                        };
                         crate::tg_send(
                             hub,
                             format!(
-                                "\u{1F3B8} {name}, tap to join the jam (one-use link, \
-                                 good for {hours:.0} h):\n{abs}"
+                                "\u{1F3B8} {name}{pick} (one-use link, good for \
+                                 {hours:.0} h):\n\n{body}"
                             ),
                         );
                     }
-                    json(serde_json::json!({"code": code, "name": name, "link": link}))
+                    let link_json: Vec<_> = links
+                        .iter()
+                        .map(|(label, url)| serde_json::json!({"label": label, "url": url}))
+                        .collect();
+                    json(serde_json::json!({
+                        "code": code, "name": name, "link": link, "links": link_json
+                    }))
                 }
                 None => (
                     400,
@@ -901,8 +924,9 @@ async fn admin(
                 );
             };
             let hours = ((exp.saturating_sub(crate::now_millis())) / 3_600_000).max(1);
-            let abs = crate::invite_link(&hub.public_url, ws_hint, code, &name);
-            let (subject, text) = crate::invite_mail(&name, &abs, hours);
+            let links =
+                crate::invite_links(&hub.public_url, ws_hint, code, &name, hub.jam, hub.both);
+            let (subject, text) = crate::invite_mail(&name, &links, hours);
             // provider POST on a helper thread; the wait runs off-executor
             // so a slow mail service can never stall the jam runtime
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1206,6 +1230,8 @@ const JOINPAGE: &str = r##"<!doctype html>
  <div class="hint" style="margin-top:6px">your host chose this name &mdash; it labels your track in the recording. letters, digits, dash, underscore; the commands update as you type.</div></div>
 <script>
 const ADDR="{{ADDR}}", CODE="{{CODE}}", NAME="{{NAME_RAW}}";
+const MINV=(()=>{const m=new URLSearchParams(location.search).get('m');
+ return (m==='jam'||m==='record')?'&m='+m:''})();
 function wsurl(){return (location.protocol==='https:'?'wss':'ws')+'://'+ADDR}
 function render(){
  const n=document.getElementById('pname').value.trim()||NAME||'me';
@@ -1216,7 +1242,7 @@ function render(){
   'cd Downloads\\jamjar-windows\n.\\jamjar-client.exe --url '
   +wsurl()+' --token *** --name '+n
  document.getElementById('jamlink').href=
-  '/jam?u='+ADDR+'&t='+CODE+'&n='+encodeURIComponent(n||'web');
+  '/jam?u='+ADDR+'&t='+CODE+'&n='+encodeURIComponent(n||'web')+MINV;
  document.getElementById('cmdL').textContent=
   './jamjar-client --url '+wsurl()+' --token *** --name '+n
  const pw=/Win/.test(navigator.platform+ua());
@@ -1670,11 +1696,15 @@ async function mkinvite(){
  const r=await api('/api/invite',{name:nm,hours:h});
  const out=document.getElementById('invout');
  if(r.error){out.innerHTML='<span style="color:#f85149">'+esc(r.error)+'</span>';return}
- const link=location.origin+r.link;
- const txt='jamjar invite for '+r.name+' (one-use): '+link;
- out.innerHTML=`one-use invite for <b>${esc(r.name)}</b> (${h}h) &mdash; send this link:<br>
-  <code style="user-select:all;font-size:12px;word-break:break-all">${esc(link)}</code>
-  <a class="btn sec" style="margin-top:6px" href="#" onclick="cpText(this.dataset.l).then(()=>{this.textContent='copied'}).catch(()=>{this.textContent='select + Ctrl+C'});return false" data-l="${esc(link)}">copy</a>
+ const L=((r.links&&r.links.length)?r.links:[{label:'',url:r.link}])
+  .map(o=>({label:o.label,url:o.url.startsWith('http')?o.url:location.origin+o.url}));
+ const link=L[0].url;
+ const txt='jamjar invite for '+r.name+' (one-use):\n'
+  +L.map(o=>(o.label?o.label+': ':'')+o.url).join('\n');
+ const row=o=>`${o.label?esc(o.label)+'<br>':''}<code style="user-select:all;font-size:12px;word-break:break-all">${esc(o.url)}</code> `
+  +`<a class="btn sec" style="margin-top:4px" href="#" onclick="cpText(this.dataset.l).then(()=>{this.textContent='copied'}).catch(()=>{this.textContent='select + Ctrl+C'});return false" data-l="${esc(o.url)}">copy</a><br>`;
+ out.innerHTML=`one-use invite for <b>${esc(r.name)}</b> (${h}h) &mdash; ${L.length>1?'pick one together, then send:':'send this link:'}<br>
+  ${L.map(row).join('')}
   <a class="btn sec" style="margin-top:6px" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(txt)}">WhatsApp</a>
   <a class="btn sec" style="margin-top:6px" target="_blank" rel="noopener" href="https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(txt)}">Telegram</a>
   <button class="btn sec" id="ishr" style="display:none;margin-top:6px">Share…</button><br>
@@ -1865,11 +1895,34 @@ mod ui_tests {
 
     #[test]
     fn invite_mail_carries_link_and_once_rule() {
-        let (subject, body) = crate::invite_mail("sax", "https://jam.test/join?t=abc", 3);
+        let links = vec![(
+            "Record a song".to_string(),
+            "https://jam.test/join?t=abc".to_string(),
+        )];
+        let (subject, body) = crate::invite_mail("sax", &links, 3);
         assert!(subject.contains("sax"));
         assert!(body.contains("https://jam.test/join?t=abc"));
         assert!(body.contains("once"));
         assert!(body.contains("3 h"));
+    }
+
+    #[test]
+    fn invite_links_both_hubs_offer_both_rooms() {
+        let one = crate::invite_links("https://jam.test", "1.2.3.4:9", "c1", "sax", false, false);
+        assert_eq!(one.len(), 1, "grid hub: one honest link");
+        let jam = crate::invite_links("https://jam.test", "1.2.3.4:9", "c1", "sax", true, false);
+        assert_eq!(jam.len(), 1, "jam hub: one honest link");
+        assert!(
+            !jam[0].1.contains("m="),
+            "single-mode hubs need no picker param"
+        );
+        let both = crate::invite_links("https://jam.test", "1.2.3.4:9", "c1", "sax", false, true);
+        assert_eq!(both.len(), 2);
+        assert!(
+            both[0].1.contains("/jam?") && both[0].1.contains("&m=jam"),
+            "tap-and-fold link"
+        );
+        assert!(both[1].1.contains("/join?") && both[1].1.contains("&m=record"));
     }
 
     #[test]

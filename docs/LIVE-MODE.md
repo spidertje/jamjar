@@ -105,6 +105,12 @@ The reasoning above predates the decision to just build it. Slice 1 exists:
   grid-only or jam-only hub keeps working with a single honest Join
   button. `/api/state` publishes the hub's room mode; `/jam?m=jam` or
   `?m=record` pre-picks for invite links.
+- **Invites carry the choice:** on a `both` hub the Telegram push and
+  the e-mail body offer both links labeled in plain words — the jam
+  link goes straight to the browser fold (tap and play, no setup page),
+  the record link keeps the setup lobby with the pick pre-chosen; the
+  dashboard invite dialog shows both, copyable. One tap each; the
+  invite itself still works exactly once, whichever card is used.
 - **Measured, passive:** every fold source shows `buf / net ~rtt/2 / jit`
   from the delay line's own numbers; bloom grows the buffer instead of
   stuttering and offers a one-click reset. No probe tones anywhere.
