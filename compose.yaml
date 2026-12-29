@@ -5,10 +5,17 @@ services:
     image: ghcr.io/spidertje/jamjar-hub:latest
     ports:
       - "9443:9443" # hub audio/control (wss by default; plain ws with --insecure)
+      - "9443:9443/udp" # live-fold relay rides the same port over UDP — without
+      #   this mapping the desktop/TUI fold falls back to the WS carrier (works,
+      #   more jitter); browser fold always rides WS, so nothing hard-breaks
       - "9444:9444" # session browser dashboard (https by default)
     environment:
       # the session key your band types once (or uses invites instead):
       JAMJAR_TOKEN: <session-key>
+      # room type: both = the join page shows two big cards (🎸 jam live —
+      # nothing recorded / 🎙 record a song) and invites carry both links;
+      # grid = classic recording room only; jam = fold-only room.
+      JAMJAR_MODE: both
       # optional email invites via a provider API (default Resend;
       # --mail-api/JAMJAR_MAIL_API swaps providers) — see docs/INTERNET.md:
       # JAMJAR_MAIL_KEY: <provider-token>

@@ -1273,6 +1273,15 @@ fn main() -> std::io::Result<()> {
     let mut tls_opt: Option<bool> = None; // --self-signed / --insecure, last wins
     let mut jam_mode = false; // --mode jam: live fold room (docs/LIVE-WIRE.md)
     let mut both_mode = false; // --mode both: the web page picks fold or grid per join
+                               // container default knob: JAMJAR_MODE=grid|jam|both (--mode still wins)
+    if let Ok(m) = std::env::var("JAMJAR_MODE") {
+        match m.trim().to_ascii_lowercase().as_str() {
+            "grid" | "" => {}
+            "jam" => jam_mode = true,
+            "both" => both_mode = true,
+            _ => die(format!("JAMJAR_MODE must be grid, jam or both (got {m:?})")),
+        }
+    }
     let mut key: Option<String> = None;
     let mut http_addr: Option<String> = None;
     // wire bitrate: --bitrate accepts kbps (96) or bps (96000)

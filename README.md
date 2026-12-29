@@ -120,7 +120,11 @@ jamjar-hub --addr 127.0.0.1:9443 --dir ./sessions/live --http 127.0.0.1:9444 \
            --tg-token <bot-token> --tg-chat <chat-id> --public-url <your-reachable-url>
 
 # or in a container (image builds on CI, details in docs/INTERNET.md):
-docker run -p 9443:9443 -p 9444:9444 -e JAMJAR_TOKEN=<session-…-key> \
+# JAMJAR_MODE=both turns the join page into the two-card picker
+# (jam live / record a song) and invites carry both links;
+# map 9443/udp too, or native fold clients ride the websocket carrier.
+docker run -p 9443:9443 -p 9443:9443/udp -p 9444:9444 \
+           -e JAMJAR_TOKEN=<session-…-key> -e JAMJAR_MODE=both \
            ghcr.io/spidertje/jamjar-hub:latest
 ```
 

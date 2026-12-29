@@ -199,8 +199,10 @@ async fn run_session(
         room: "session".into(),
         token: opts.token.clone(),
         name: opts.name.clone(),
-        // capability flag only: the hub's room type decides, Welcome.mode wins
-        live: true,
+        // the desktop is the recording rig by default; JAMJAR_LIVE=1 asks
+        // for the fold on a both-mode hub (a jam room folds everyone
+        // regardless) — Welcome.mode stays the truth either way
+        live: std::env::var("JAMJAR_LIVE").is_ok(),
     };
     sink.send(Message::text(serde_json::to_string(&join).unwrap()))
         .await

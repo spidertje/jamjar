@@ -31,6 +31,7 @@ SKEY="${JAMJAR_TOKEN:-$(printf %s%s let mein)}"
 : "${JAMJAR_NAME:=daw}"
 : "${JJ_HUB_BPM:=120}"
 : "${JJ_HUB_BPI:=4}"
+: "${JJ_MODE:=both}"   # grid | jam | both (both = join page picks)
 JJ_HUB_DIR=$(eval echo "${JJ_HUB_DIR:-$HOME/jj-hub}")
 
 HOST=${JAMJAR_URL#*//}; HOST=${HOST%%:*}
@@ -166,7 +167,7 @@ hub)
   need_bins
   exec "$BIN/jamjar-hub" --addr "$BIND:$PORT" --dir "$JJ_HUB_DIR" \
       --token "$SKEY" --bpm "$JJ_HUB_BPM" --bpi "$JJ_HUB_BPI" \
-      --http "$BIND:$HTTPP"
+      --mode "$JJ_MODE" --http "$BIND:$HTTPP"
   ;;
 host)
   # one-verb host setup: join handler, background hub with dashboard, browser
@@ -184,7 +185,7 @@ hub-bg)
   mkdir -p "$HOME/.jamjar"
   "$BIN/jamjar-hub" --addr "$BIND:$PORT" --dir "$JJ_HUB_DIR" \
       --token "$SKEY" --bpm "$JJ_HUB_BPM" --bpi "$JJ_HUB_BPI" \
-      --http "$BIND:$HTTPP" \
+      --mode "$JJ_MODE" --http "$BIND:$HTTPP" \
       > "$HOME/.jamjar/hub.log" 2>&1 &
   echo $! > "$PIDF"
   ok "hub running in background (pid $(cat "$PIDF"), stems in $JJ_HUB_DIR)"

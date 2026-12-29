@@ -111,6 +111,14 @@ The reasoning above predates the decision to just build it. Slice 1 exists:
   the record link keeps the setup lobby with the pick pre-chosen; the
   dashboard invite dialog shows both, copyable. One tap each; the
   invite itself still works exactly once, whichever card is used.
+- **Deployed (docker):** the compose file maps `9443/udp` for the fold
+  relay and sets `JAMJAR_MODE: both` — without the UDP mapping native
+  clients fall back to the WS carrier (works, more jitter), and plain
+  `docker run` containers can set `-e JAMJAR_MODE` instead of a flag.
+  The macOS `jamjar hub` verb defaults to `JJ_MODE=both` too. Native
+  clients *ask* for the fold (TUI `--live` / `JAMJAR_LIVE=1`; the
+  desktop records unless `JAMJAR_LIVE=1`) — a jam-only room still folds
+  everyone, and the desktop's fold panel lights up there unchanged.
 - **Measured, passive:** every fold source shows `buf / net ~rtt/2 / jit`
   from the delay line's own numbers; bloom grows the buffer instead of
   stuttering and offers a one-click reset. No probe tones anywhere.

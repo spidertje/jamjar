@@ -47,6 +47,9 @@ struct Args {
     ca: Option<String>,
     /// noise-gate threshold in dBFS for the capture path (None = off)
     gate: Option<f64>,
+    /// live fold: ask the hub for the fold room (a jam room takes
+    /// you anyway; a both-room hub only folds those who ask)
+    live: bool,
     /// live fold: ride the WS instead of UDP (NAT-hostile networks; the
     /// browser client always rides the WS)
     live_ws: bool,
@@ -70,6 +73,7 @@ fn parse_args() -> Args {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|db: &f64| (-90.0..=-20.0).contains(db)),
+        live: std::env::var("JAMJAR_LIVE").is_ok(),
         live_ws: std::env::var("JAMJAR_LIVE_WS").is_ok(),
         live_buf: std::env::var("JAMJAR_LIVE_BUF")
             .ok()
@@ -86,6 +90,7 @@ fn parse_args() -> Args {
             "--in" => a.input = it.next(),
             "--out" => a.output = it.next(),
             "--devices" => a.devices = true,
+            "--live" => a.live = true,
             "--live-ws" => a.live_ws = true,
             "--live-buffer" => {
                 a.live_buf = it
@@ -220,8 +225,9 @@ fn main() -> Result<(), String> {
                 room: "session".into(),
                 token: args.token.clone(),
                 name: args.name.clone(),
-                // capability flag: hub owns the room type, Welcome.mode rules
-                live: true,
+                // want: fold only if asked (jam rooms take everyone, grid
+                // rooms nobody) — Welcome.mode rules
+                live: args.live,
             };
             sink.send(Message::text(serde_json::to_string(&join).unwrap()))
                 .await

@@ -55,13 +55,17 @@ COPY --from=build /src/target/release/jamjar-pkg /usr/local/bin/
 USER jamjar
 WORKDIR /data
 
-# 9443 audio/control (ws or wss), 9444 session browser
-EXPOSE 9443 9444
+# 9443 audio/control (ws or wss) + the live-fold relay on the SAME port over
+# UDP, 9444 session browser. Map 9443/udp too or native fold clients fall
+# back to the (workable but jitter-prone) WS carrier — browsers always ride WS.
+EXPOSE 9443 9443/udp 9444
 VOLUME /data
 
 # recording dir persists; dashboard default on -> a useful health signal
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
     CMD curl -fsSk -o /dev/null https://127.0.0.1:9444/api/state || exit 1
 
-# session key via -e JAMJAR_TOKEN=... (the built-in demo key is LAN-only)
+# session key via -e JAMJAR_TOKEN=... (the built-in demo key is LAN-only);
+# room type via -e JAMJAR_MODE=grid|jam|both (default grid; `both` turns the
+# web page's two big cards on — docs/LIVE-MODE.md)
 ENTRYPOINT ["jamjar-hub", "--addr", "0.0.0.0:9443", "--http", "0.0.0.0:9444", "--dir", "/data"]

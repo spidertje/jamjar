@@ -11,6 +11,7 @@ User=jamjar
 EnvironmentFile=/etc/jamjar/hub.env
 ExecStart=/usr/local/bin/jamjar-hub \
   --addr 0.0.0.0:9443 \
+  --mode both \
   --dir /var/lib/jamjar \
   --cert /etc/letsencrypt/live/jam.example.org/fullchain.pem \
   --key /etc/letsencrypt/live/jam.example.org/privkey.pem
