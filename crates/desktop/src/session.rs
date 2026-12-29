@@ -260,7 +260,15 @@ async fn run_session(
     let mut st = AudioState::new(grid, up_tx);
     st.in_anchor = now_frame(hub_secs);
     st.out_anchor = st.in_anchor;
-    st.out_next = st.in_anchor;
+    // Play one interval behind the hub clock. The TUI can afford zero
+    // lead; a GUI shares its process with a renderer, and the network
+    // loop then lands a beat late — without lead every arrival misses
+    // its window and counts as a dropout.
+    st.out_next = st.in_anchor.saturating_sub(
+        i64::try_from(grid.frames_per_interval())
+            .unwrap_or(0)
+            .max(0) as u64,
+    );
     st.cap_n = grid.interval_at(st.in_anchor);
     let audio = Arc::new(Mutex::new(st));
     *audio_slot.lock().unwrap() = Some(audio.clone());
