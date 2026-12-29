@@ -90,7 +90,10 @@ The reasoning above predates the decision to just build it. Slice 1 exists:
   the WS *and* the WS as binary carrier for browsers; `LiveSalt`/
   `LiveRoster` signalling; salt-bound learned addresses for NAT rebind.
 - **Clients that speak LIVE:** the TUI client (`jamjar-client`,
-  UDP or `--live-ws` carrier) and the **hub web UI** — the join page
+  UDP or `--live-ws` carrier), the egui desktop app (UDP with WS
+  fallback; fold panel with per-source buf/jitter and bloom reset;
+  `--probe` verifies a jam room headless) and the **hub web UI** —
+  the join page
   auto-detects `mode:"jam"` and folds right there in the browser
   (WebCrypto + wasm Opus + delay-line rings), no install, nothing to
   select: the hub's room type *is* the selection.
@@ -104,4 +107,6 @@ replay rejected) and two real headless-Chrome members folding tone over
 the relay (send → relay → open → decode at ~13 ms arrival jitter). The
 speaker-side drain (ScriptProcessor pulling the ring) needs a live audio
 device and is the remaining real-hardware check for Mac and Linux. The
-egui desktop app speaks grid only for now — its fold path is next.
+desktop fold was verified headless in both directions: two `--probe`
+members over the loopback relay saw each other's rows (jit ~9-18 ms,
+bloom engaged on the silent-device starve, exactly as designed).

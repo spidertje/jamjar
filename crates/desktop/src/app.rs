@@ -5,7 +5,7 @@
 //! Text is ASCII-only and every icon is a painter shape: egui's bundled
 //! fonts never tofu, whatever the OS ships (the U+23F8 lesson).
 
-use crate::session::{Card, Handle, JoinOpts, ST_CONNECTED, ST_CONNECTING, ST_ERROR};
+use crate::session::{Card, FoldRow, Handle, JoinOpts, ST_CONNECTED, ST_CONNECTING, ST_ERROR};
 use eframe::egui::{self, Color32, FontId, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -178,11 +178,16 @@ impl App {
     /// The big unmistakable transmit state; also SPACE (when not typing).
     fn tx_button(&mut self, ui: &mut egui::Ui) {
         let Some(sess) = &self.sess else { return };
-        let Some(audio) = sess.audio() else {
-            ui.spinner();
-            return;
+        // grid rooms mute AudioState, fold rooms mute LiveAudio — same bolt
+        let muted_flag = match (sess.live(), sess.audio()) {
+            (Some(la), _) => la.lock().unwrap().handles().muted.clone(),
+            (None, Some(a)) => a.lock().unwrap().muted.clone(),
+            (None, None) => {
+                ui.spinner();
+                return;
+            }
         };
-        let muted = audio.lock().unwrap().muted.load(Ordering::Relaxed);
+        let muted = muted_flag.load(Ordering::Relaxed);
         let space_pressed = ui.input(|i| i.key_pressed(egui::Key::Space))
             && ui.ctx().memory(|m| m.focused().is_none());
         let label = if muted { "MUTED" } else { "TRANSMITTING" };
@@ -199,7 +204,7 @@ impl App {
                 .min_size(Vec2::new(150.0, 30.0)),
         );
         if resp.clicked() || space_pressed {
-            audio.lock().unwrap().muted.store(!muted, Ordering::Relaxed);
+            muted_flag.store(!muted, Ordering::Relaxed);
         }
     }
 
@@ -251,10 +256,16 @@ impl App {
     }
 
     fn mic_meter(&self, ui: &mut egui::Ui) {
-        let Some(audio) = self.sess.as_ref().and_then(|s| s.audio()) else {
-            return;
+        let peak = match (
+            self.sess.as_ref().and_then(|s| s.live()),
+            self.sess.as_ref().and_then(|s| s.audio()),
+        ) {
+            (Some(la), _) => {
+                f32::from_bits(la.lock().unwrap().handles().peak.swap(0, Ordering::Relaxed))
+            }
+            (None, Some(a)) => a.lock().unwrap().drain_peak(),
+            (None, None) => return,
         };
-        let peak = audio.lock().unwrap().drain_peak();
         let frac = ((dbfs(peak) + 60.0) / 60.0).clamp(0.0, 1.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("mic").color(DIM).size(12.0));
@@ -280,6 +291,64 @@ impl App {
                     .size(12.0),
             );
         });
+    }
+
+    /// LIVE fold panel: per-source buffer/jitter readout straight from the
+    /// delay lines (passive), plus the bloom acknowledgement reset.
+    fn fold_panel(&self, ui: &mut egui::Ui) {
+        let Some(sess) = &self.sess else { return };
+        let Some(la) = sess.live() else { return };
+        let rows: Vec<FoldRow> = sess.snap.fold.lock().unwrap().clone();
+        let bloom = sess.snap.bloom.load(Ordering::Relaxed);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(
+            egui::RichText::new("LIVE FOLD - nothing is recorded")
+                .strong()
+                .color(YELLOW)
+                .size(12.0),
+        );
+        if rows.is_empty() {
+            ui.label(
+                egui::RichText::new("waiting for the first fold...")
+                    .color(DIM)
+                    .italics(),
+            );
+        }
+        for row in rows {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(&row.name)
+                        .strong()
+                        .color(TEXT)
+                        .size(15.0),
+                );
+                let buf_col = if row.fill_ms > 250 { YELLOW } else { GREEN };
+                ui.label(
+                    egui::RichText::new(format!("buf {} ms", row.fill_ms))
+                        .color(buf_col)
+                        .size(12.0),
+                );
+                ui.label(
+                    egui::RichText::new(format!("jit {:.0} ms", row.jit_ms))
+                        .color(DIM)
+                        .size(12.0),
+                );
+                if row.bloomed {
+                    ui.label(egui::RichText::new("bloomed").color(YELLOW).size(12.0));
+                }
+            });
+        }
+        if bloom {
+            ui.label(
+                egui::RichText::new("fold buffer grew to absorb jitter - sound is later but whole")
+                    .color(YELLOW)
+                    .size(12.0),
+            );
+            if ui.button("reset buffer").clicked() {
+                la.lock().unwrap().reset_bloom();
+            }
+        }
     }
 
     fn room_rows(&self, ui: &mut egui::Ui) {
@@ -558,6 +627,7 @@ impl eframe::App for App {
                         .size(12.0),
                 );
                 self.room_rows(ui);
+                self.fold_panel(ui);
             });
 
         if !self.shot_done {

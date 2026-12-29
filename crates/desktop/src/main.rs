@@ -89,6 +89,49 @@ fn probe(a: &Args) -> Result<(), String> {
                     let p = au.lock().unwrap().drain_peak();
                     peak_seen = peak_seen.max(p);
                 }
+                if h.live().is_some() {
+                    // fold room: no grid clock by design — success is a
+                    // jam-mode session that has actually seen a peer
+                    // fold; hold a few seconds of overlap before leaving
+                    let seen_peer = h
+                        .live()
+                        .map(|la| !la.lock().unwrap().fold_rows().is_empty())
+                        .unwrap_or(false);
+                    // hold six seconds AFTER the first peer lands: members
+                    // that join late must still be folding when we report,
+                    // and everyone reads their rows a beat before leaving
+                    let at = if seen_peer {
+                        *first_ok.get_or_insert_with(Instant::now)
+                    } else {
+                        first_ok = None;
+                        continue;
+                    };
+                    if at.elapsed() < Duration::from_secs(6) {
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    // read the fold directly: snap.fold is a 1 s GUI
+                    // snapshot and would race a roster that just landed
+                    let rows: Vec<(String, u32, f64, bool)> = h
+                        .live()
+                        .map(|la| la.lock().unwrap().fold_rows())
+                        .unwrap_or_default();
+                    let fold: Vec<String> = rows
+                        .iter()
+                        .map(|(name, fill_ms, jit_ms, bloomed)| {
+                            format!(
+                                r#"{{"name":{:?},"buf_ms":{},"jit_ms":{:.1},"bloomed":{}}}"#,
+                                name, fill_ms, jit_ms, bloomed
+                            )
+                        })
+                        .collect();
+                    ok = true;
+                    report = format!(
+                        r#"{{"status":"folded","mode":"jam","peak_seen":{peak_seen:.5},"fold":[{}]}}"#,
+                        fold.join(",")
+                    );
+                    break;
+                }
                 if take_start.is_some() && !players.is_empty() {
                     // hold 3 s so the take counter must actually advance
                     let at = *first_ok.get_or_insert_with(Instant::now);

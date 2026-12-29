@@ -12,7 +12,8 @@ use jamjar_engine::{
     proto::{valid_grid, Msg, PlayerNet},
     Grid,
 };
-use jamjar_play::{ca_config, open_device, pick_config, unix_secs, AudioState};
+use jamjar_live::{Opener, Seal, HDR, TAG, V};
+use jamjar_play::{ca_config, live::LiveAudio, open_device, pick_config, unix_secs, AudioState};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,6 +66,19 @@ impl Clock {
     }
 }
 
+/// LiveAudio behind the one lock the audio callbacks need (same pattern
+/// as the TUI; UI reads are short-lock snapshots).
+pub type LiveCell = Arc<Mutex<LiveAudio>>;
+
+/// One fold source for the LIVE panel (peeks are passive, 1 s cadence).
+#[derive(Clone, Debug)]
+pub struct FoldRow {
+    pub name: String,
+    pub fill_ms: u32,
+    pub jit_ms: f64,
+    pub bloomed: bool,
+}
+
 #[derive(Default)]
 pub struct Snap {
     pub status: AtomicU8,
@@ -74,11 +88,14 @@ pub struct Snap {
     pub own_rtt: AtomicU64,
     pub clock: Mutex<Option<Clock>>,
     pub joined_at: Mutex<Option<Instant>>,
+    pub fold: Mutex<Vec<FoldRow>>,
+    pub bloom: AtomicBool,
 }
 
 pub struct Handle {
     pub snap: Arc<Snap>,
     audio: Arc<Mutex<Option<Arc<Mutex<AudioState>>>>>,
+    live: Arc<Mutex<Option<LiveCell>>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -88,12 +105,13 @@ impl Handle {
     pub fn join(opts: JoinOpts) -> Arc<Handle> {
         let snap: Arc<Snap> = Arc::new(Snap::default());
         let audio: Arc<Mutex<Option<Arc<Mutex<AudioState>>>>> = Arc::new(Mutex::new(None));
+        let live: Arc<Mutex<Option<LiveCell>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         snap.status.store(ST_CONNECTING, Ordering::SeqCst);
-        let (s2, a2, st2) = (snap.clone(), audio.clone(), stop.clone());
+        let (s2, a2, l2, st2) = (snap.clone(), audio.clone(), live.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            let r = rt.block_on(run_session(&opts, &s2, &a2, &st2));
+            let r = rt.block_on(run_session(&opts, &s2, &a2, &l2, &st2));
             let stopping = st2.load(Ordering::SeqCst);
             s2.status
                 .store(if stopping { ST_IDLE } else { ST_ERROR }, Ordering::SeqCst);
@@ -108,10 +126,14 @@ impl Handle {
             *s2.clock.lock().unwrap() = None;
             *s2.joined_at.lock().unwrap() = None;
             *a2.lock().unwrap() = None;
+            *l2.lock().unwrap() = None;
+            s2.fold.lock().unwrap().clear();
+            s2.bloom.store(false, Ordering::SeqCst);
         });
         Arc::new(Handle {
             snap,
             audio,
+            live,
             stop,
             thread: Some(thread),
         })
@@ -119,6 +141,11 @@ impl Handle {
 
     pub fn status(&self) -> u8 {
         self.snap.status.load(Ordering::SeqCst)
+    }
+
+    /// Live fold state (None unless we are in a jam room).
+    pub fn live(&self) -> Option<LiveCell> {
+        self.live.lock().unwrap().clone()
     }
 
     /// Live audio state (None until devices opened).
@@ -146,6 +173,7 @@ async fn run_session(
     opts: &JoinOpts,
     snap: &Arc<Snap>,
     audio_slot: &Arc<Mutex<Option<Arc<Mutex<AudioState>>>>>,
+    live_slot: &Arc<Mutex<Option<LiveCell>>>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     use tokio_tungstenite::tungstenite::Message;
@@ -171,26 +199,32 @@ async fn run_session(
         room: "session".into(),
         token: opts.token.clone(),
         name: opts.name.clone(),
-        // LIVE fold in the desktop app is a later slice; stay on the grid
-        live: false,
+        // capability flag only: the hub's room type decides, Welcome.mode wins
+        live: true,
     };
     sink.send(Message::text(serde_json::to_string(&join).unwrap()))
         .await
         .map_err(|e| e.to_string())?;
-    let (bpm, bpi, t0_millis, bitrate) = match src.next().await {
+    let (bpm, bpi, t0_millis, bitrate, mode, live_key) = match src.next().await {
         Some(Ok(Message::Text(t))) => match serde_json::from_str::<Msg>(&t) {
             Ok(Msg::Welcome {
                 bpm,
                 bpi,
                 t0_millis,
                 bitrate,
+                mode,
+                live_key,
                 ..
-            }) => (bpm, bpi, t0_millis, bitrate),
+            }) => (bpm, bpi, t0_millis, bitrate, mode, live_key),
             Ok(Msg::Error { why }) => return Err(why),
             _ => return Err("unexpected welcome".into()),
         },
         _ => return Err("no welcome".into()),
     };
+    if mode == "jam" {
+        let key = parse_hex_key(&live_key)?;
+        return run_live_session(opts, sink, src, snap, live_slot, stop, key, bitrate).await;
+    }
     if !valid_grid(bpm, bpi) {
         return Err(format!("hub sent invalid grid: bpm={bpm} bpi={bpi}"));
     }
@@ -510,4 +544,382 @@ fn build_cards(
         },
     );
     cards
+}
+
+// ================= LIVE FOLD =================
+
+fn parse_hex_key(hex: &str) -> Result<[u8; 32], String> {
+    let b = hex.as_bytes();
+    if b.len() != 64 {
+        return Err("hub sent no live key — hub and client versions differ".into());
+    }
+    let mut k = [0u8; 32];
+    for (i, chunk) in b.chunks(2).enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| "bad key hex")?;
+        k[i] = u8::from_str_radix(s, 16).map_err(|_| "bad key hex")?;
+    }
+    Ok(k)
+}
+
+/// hub UDP endpoint: same authority as the ws:// URL, scheme-default ports
+async fn hub_hostport(url: &str) -> Result<std::net::SocketAddr, String> {
+    let rest = url.split("://").nth(1).ok_or("bad url")?;
+    let auth = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = match auth.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "bad port")?),
+        None => (auth, if url.starts_with("wss") { 443 } else { 80 }),
+    };
+    tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("hub resolve {host}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("hub does not resolve: {host}:{port}"))
+}
+
+fn mono_ms() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Open one wire packet into the fold lines. Anything that fails the
+/// envelope dies silently: a fold must not stutter on garbage.
+#[allow(clippy::too_many_arguments)]
+fn ingest_live(
+    b: &[u8],
+    own_salt: [u8; 4],
+    key: &[u8; 32],
+    openers: &mut std::collections::HashMap<[u8; 4], Opener>,
+    dec: &mut opus::Decoder,
+    decode_buf: &mut [f32],
+    la: &LiveCell,
+) {
+    if b.len() < HDR + TAG || b[0] != V {
+        return;
+    }
+    let salt: [u8; 4] = b[1..5].try_into().unwrap();
+    if salt == own_salt {
+        return; // the hub echoes; the fold is not a monitor
+    }
+    let opened = {
+        let op = openers
+            .entry(salt)
+            .or_insert_with(|| Opener::new(key, salt));
+        op.open(b)
+    };
+    let Ok(payload) = opened else { return };
+    if payload.is_empty() {
+        return; // keepalive hello
+    }
+    if let Ok(n) = dec.decode_float(&payload, decode_buf, false) {
+        la.lock()
+            .unwrap()
+            .push_pcm(salt, &decode_buf[..n], mono_ms());
+    }
+}
+
+/// The desktop fold: same ephemeral contract as the TUI (docs/LIVE-WIRE.md),
+/// GUI plumbing on top — passive snapshots in `Snap::fold`, bloom flag for
+/// the banner, mute through `LiveHandles`.
+#[allow(clippy::too_many_arguments)]
+async fn run_live_session<S, R>(
+    opts: &JoinOpts,
+    mut sink: S,
+    mut src: R,
+    snap: &Arc<Snap>,
+    live_slot: &Arc<Mutex<Option<LiveCell>>>,
+    stop: &Arc<AtomicBool>,
+    key: [u8; 32],
+    bitrate: u32,
+) -> Result<(), String>
+where
+    S: futures_util::SinkExt<
+            tokio_tungstenite::tungstenite::Message,
+            Error = tokio_tungstenite::tungstenite::Error,
+        > + Unpin,
+    R: futures_util::StreamExt<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let la: LiveCell = Arc::new(Mutex::new(LiveAudio::new(60, 200)));
+    *live_slot.lock().unwrap() = Some(la.clone());
+    let handles = la.lock().unwrap().handles();
+    let err_fn = |e| eprintln!("audio stream error: {e}");
+
+    let input_stream = (|| -> Result<cpal::Stream, String> {
+        let in_dev = open_device(&opts.input, true)?;
+        let (in_cfg, in_fmt) = pick_config(&in_dev, true)?;
+        let s_in = la.clone();
+        let in_ch = in_cfg.channels() as usize;
+        let in_stream = match in_fmt {
+            cpal::SampleFormat::F32 => in_dev
+                .build_input_stream(
+                    &in_cfg.config(),
+                    move |data: &[f32], _| {
+                        let mono = if in_ch == 1 {
+                            data.to_vec()
+                        } else {
+                            data.chunks(in_ch)
+                                .map(|f| f.iter().sum::<f32>() / in_ch as f32)
+                                .collect()
+                        };
+                        s_in.lock().unwrap().capture(&mono);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| e.to_string())?,
+            cpal::SampleFormat::I16 => in_dev
+                .build_input_stream(
+                    &in_cfg.config(),
+                    move |data: &[i16], _| {
+                        let mono = jamjar_play::downmix(data, in_ch);
+                        s_in.lock().unwrap().capture(&mono);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| e.to_string())?,
+            f => return Err(format!("input sample format {f:?} unsupported")),
+        };
+        in_stream.play().map_err(|e| e.to_string())?;
+        Ok(in_stream)
+    })();
+    let output_stream = (|| -> Result<cpal::Stream, String> {
+        let out_dev = open_device(&opts.output, false)?;
+        let (out_cfg, out_fmt) = pick_config(&out_dev, false)?;
+        let s_out = la.clone();
+        let out_ch = out_cfg.channels() as usize;
+        let out_stream = match out_fmt {
+            cpal::SampleFormat::F32 => out_dev
+                .build_output_stream(
+                    &out_cfg.config(),
+                    move |data: &mut [f32], _| {
+                        let n = data.len() / out_ch;
+                        let mut mono = vec![0.0f32; n];
+                        s_out.lock().unwrap().play(&mut mono);
+                        for (i, m) in mono.iter().enumerate() {
+                            for c in 0..out_ch {
+                                data[i * out_ch + c] = *m;
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| e.to_string())?,
+            cpal::SampleFormat::I16 => out_dev
+                .build_output_stream(
+                    &out_cfg.config(),
+                    move |data: &mut [i16], _| {
+                        let n = data.len() / out_ch;
+                        let mut mono = vec![0.0f32; n];
+                        s_out.lock().unwrap().play(&mut mono);
+                        let mut pos = 0usize;
+                        for m in mono.iter() {
+                            let v = <i16 as cpal::FromSample<f32>>::from_sample_(*m);
+                            for _ in 0..out_ch {
+                                data[pos] = v;
+                                pos += 1;
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| e.to_string())?,
+            f => return Err(format!("output sample format {f:?} unsupported")),
+        };
+        out_stream.play().map_err(|e| e.to_string())?;
+        Ok(out_stream)
+    })();
+    if input_stream.is_err() || output_stream.is_err() {
+        // fold degrades like the grid: keep whatever halves exist
+        handles
+            .muted
+            .store(input_stream.is_err(), Ordering::Relaxed);
+    }
+    let mut streams: Vec<cpal::Stream> = Vec::new();
+    if let Ok(x) = output_stream {
+        streams.push(x);
+    }
+    if let Ok(x) = input_stream {
+        streams.push(x);
+    }
+
+    // ---------- identity + carriers ----------
+    let mut salt = [0u8; 4];
+    getrandom::getrandom(&mut salt).map_err(|e| e.to_string())?;
+    let mut seal = Seal::new(&key, salt);
+    let mut enc = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::LowDelay)
+        .map_err(|e| e.to_string())?;
+    enc.set_signal(opus::Signal::Music)
+        .map_err(|e| e.to_string())?;
+    enc.set_bitrate(opus::Bitrate::Bits(bitrate as i32))
+        .map_err(|e| e.to_string())?;
+    enc.set_vbr(false).map_err(|e| e.to_string())?;
+    let mut dec = opus::Decoder::new(48_000, opus::Channels::Mono).map_err(|e| e.to_string())?;
+
+    let udp = match hub_hostport(&opts.url).await {
+        Ok(hp) => match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            Ok(u) if u.connect(hp).await.is_ok() => Some(u),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    if udp.is_none() {
+        eprintln!("live fold: UDP unavailable, riding the websocket");
+    }
+    sink.send(Message::text(
+        serde_json::to_string(&Msg::LiveSalt { salt }).unwrap(),
+    ))
+    .await
+    .map_err(|e| e.to_string())?;
+    *snap.joined_at.lock().unwrap() = Some(Instant::now());
+    snap.status.store(ST_CONNECTED, Ordering::SeqCst);
+
+    let mut openers: std::collections::HashMap<[u8; 4], Opener> = std::collections::HashMap::new();
+    let mut sent_total = 0u64;
+    let mut heard_total = 0u64;
+    let mut drop_total = 0u64;
+    let mut rtt_ms: f64 = f64::NAN;
+    let mut decode_buf = vec![0.0f32; 960];
+    let mut rbuf = vec![0u8; 2048];
+    let mut encbuf = vec![0u8; 1275];
+
+    let mut feed = tokio::time::interval(Duration::from_millis(20));
+    feed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut keep = tokio::time::interval(Duration::from_secs(2));
+    keep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut net_ticker = tokio::time::interval(Duration::from_secs(5));
+    net_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut fold_ticker = tokio::time::interval(Duration::from_secs(1));
+    fold_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut stop_ticker = tokio::time::interval(Duration::from_millis(200));
+    let name = opts.name.clone();
+
+    let loop_res: Result<(), String> = loop {
+        tokio::select! {
+            _ = stop_ticker.tick() => {
+                if stop.load(Ordering::SeqCst) { break Ok(()); }
+            }
+            _ = feed.tick() => {
+                let frames = la.lock().unwrap().take_capture();
+                for f in frames {
+                    let Ok(n) = enc.encode_float(&f, &mut encbuf) else { continue };
+                    let pkt = seal.seal(&encbuf[..n]);
+                    let ok = match &udp {
+                        Some(u) => u.send(&pkt).await.is_ok(),
+                        None => sink.send(Message::binary(pkt)).await.is_ok(),
+                    };
+                    if ok {
+                        sent_total += 1;
+                        handles.sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            _ = keep.tick() => {
+                if let Some(u) = &udp {
+                    // sealed hello: binds/keeps our address in the hub even
+                    // while we only listen (NAT)
+                    let hello = seal.seal(b"");
+                    u.send(&hello).await.ok();
+                }
+            }
+            r = async { match &udp { Some(u) => u.recv(&mut rbuf).await, None => std::future::pending().await } }, if udp.is_some() => {
+                if let Ok(n) = r {
+                    let pkt: Vec<u8> = rbuf[..n].to_vec();
+                    ingest_live(&pkt, salt, &key, &mut openers, &mut dec, &mut decode_buf, &la);
+                }
+            }
+            msg = src.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(b))) => {
+                        ingest_live(&b, salt, &key, &mut openers, &mut dec, &mut decode_buf, &la);
+                    }
+                    Some(Ok(Message::Text(t))) => {
+                        if let Ok(m) = serde_json::from_str::<Msg>(&t) {
+                            match m {
+                                Msg::LiveRoster { peers } => {
+                                    let named: Vec<(String, [u8; 4])> = peers.iter()
+                                        .filter(|p| p.salt != salt)
+                                        .map(|p| (p.name.clone(), p.salt))
+                                        .collect();
+                                    for p in &peers {
+                                        openers.entry(p.salt).or_insert_with(|| Opener::new(&key, p.salt));
+                                    }
+                                    la.lock().unwrap().apply_roster(&named);
+                                }
+                                Msg::RoomStats { players } => {
+                                    *snap.players.lock().unwrap() = build_cards(
+                                        &name,
+                                        if rtt_ms.is_finite() { rtt_ms } else { 0.0 },
+                                        (sent_total, heard_total, drop_total),
+                                        players,
+                                    );
+                                }
+                                Msg::Pong { t0, .. } => {
+                                    let r = (unix_secs() - t0) * 1000.0;
+                                    if (0.0..30_000.0).contains(&r) {
+                                        rtt_ms = r;
+                                        snap.own_rtt.store(r.to_bits(), Ordering::Relaxed);
+                                    }
+                                }
+                                Msg::Kick { why } => break Err(why),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Err(e)) => break Err(format!("ws: {e}")),
+                    None => break Err("hub closed the connection".into()),
+                    _ => {}
+                }
+            }
+            _ = net_ticker.tick() => {
+                let st = la.lock().unwrap().stats();
+                heard_total += st.heard;
+                drop_total += st.dropouts;
+                let stats = serde_json::to_string(&Msg::Stats {
+                    sent: sent_total,
+                    heard: heard_total,
+                    dropouts: drop_total,
+                    rtt_ms: if rtt_ms.is_finite() { rtt_ms } else { 0.0 },
+                })
+                .unwrap();
+                sink.send(Message::text(stats)).await.ok();
+                let t0 = unix_secs();
+                sink.send(Message::text(serde_json::to_string(&Msg::Ping { t0 }).unwrap()))
+                    .await
+                    .ok();
+            }
+            _ = fold_ticker.tick() => {
+                let (rows, st) = {
+                    let g = la.lock().unwrap();
+                    let rows: Vec<FoldRow> = g
+                        .fold_rows()
+                        .into_iter()
+                        .map(|(name, fill_ms, jit_ms, bloomed)| FoldRow {
+                            name,
+                            fill_ms,
+                            jit_ms,
+                            bloomed,
+                        })
+                        .collect();
+                    (rows, g.stats())
+                };
+                heard_total += st.heard;
+                drop_total += st.dropouts;
+                let bloom = rows.iter().any(|r| r.bloomed);
+                snap.bloom.store(bloom, Ordering::Relaxed);
+                *snap.fold.lock().unwrap() = rows;
+            }
+        }
+    };
+    drop(streams);
+    loop_res
 }
