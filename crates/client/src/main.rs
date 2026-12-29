@@ -28,9 +28,10 @@ use jamjar_engine::{
     proto::{valid_grid, Msg},
     Grid,
 };
+use jamjar_live::{Opener, Seal, FRAME_SAMPLES, HDR, TAG, V};
 use jamjar_play::{
-    ca_config, default_name, device_list, device_name, downmix, open_device, pick_config,
-    unix_secs, AudioState,
+    ca_config, default_name, device_list, device_name, downmix, live::LiveAudio, open_device,
+    pick_config, unix_secs, AudioState,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,6 +47,11 @@ struct Args {
     ca: Option<String>,
     /// noise-gate threshold in dBFS for the capture path (None = off)
     gate: Option<f64>,
+    /// live fold: ride the WS instead of UDP (NAT-hostile networks; the
+    /// browser client always rides the WS)
+    live_ws: bool,
+    /// live fold receiver buffer in ms (20..200)
+    live_buf: u32,
 }
 
 fn parse_args() -> Args {
@@ -64,6 +70,12 @@ fn parse_args() -> Args {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|db: &f64| (-90.0..=-20.0).contains(db)),
+        live_ws: std::env::var("JAMJAR_LIVE_WS").is_ok(),
+        live_buf: std::env::var("JAMJAR_LIVE_BUF")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60)
+            .clamp(20, 200),
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -74,6 +86,15 @@ fn parse_args() -> Args {
             "--in" => a.input = it.next(),
             "--out" => a.output = it.next(),
             "--devices" => a.devices = true,
+            "--live-ws" => a.live_ws = true,
+            "--live-buffer" => {
+                a.live_buf = it
+                    .next()
+                    .expect("--live-buffer")
+                    .parse::<u32>()
+                    .expect("--live-buffer takes ms (20..200)")
+                    .clamp(20, 200)
+            }
             "--ca" => a.ca = Some(it.next().expect("--ca")),
             "--gate" => {
                 a.gate = Some(
@@ -176,74 +197,87 @@ fn main() -> Result<(), String> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
 
     // ---------- connect + join + clock-sync ----------
-    let (bpm, bpi, t0_millis, bitrate, sync, mut sink, mut src) = rt.block_on(async {
-        use tokio_tungstenite::connect_async;
-        use tokio_tungstenite::tungstenite::Message;
-        let (ws, _) = match &args.ca {
-            Some(ca) => {
-                let cfg = ca_config(ca)?;
-                tokio_tungstenite::connect_async_tls_with_config(
-                    &args.url,
-                    None,
-                    false,
-                    Some(tokio_tungstenite::Connector::Rustls(cfg)),
-                )
-                .await
-                .map_err(|e| e.to_string())?
-            }
-            None => connect_async(&args.url).await.map_err(|e| e.to_string())?,
-        };
-        let (mut sink, mut src) = ws.split();
-        let join = Msg::Join {
-            room: "session".into(),
-            token: args.token.clone(),
-            name: args.name.clone(),
-            // capability flag: hub owns the room type, Welcome.mode rules
-            live: true,
-        };
-        sink.send(Message::text(serde_json::to_string(&join).unwrap()))
-            .await
-            .map_err(|e| e.to_string())?;
-        let (bpm, bpi, t0_millis, bitrate) = match src.next().await {
-            Some(Ok(Message::Text(t))) => match serde_json::from_str::<Msg>(&t) {
-                Ok(Msg::Welcome {
-                    bpm,
-                    bpi,
-                    t0_millis,
-                    bitrate,
-                    ..
-                }) => (bpm, bpi, t0_millis, bitrate),
-                Ok(Msg::Error { why }) => return Err(why),
-                _ => return Err("unexpected welcome".into()),
-            },
-            _ => return Err("no welcome".into()),
-        };
-        if !valid_grid(bpm, bpi) {
-            return Err(format!("hub sent invalid grid: bpm={bpm} bpi={bpi}"));
-        }
-        let mut samples = Vec::new();
-        for _ in 0..4 {
-            let t0 = unix_secs();
-            sink.send(Message::text(
-                serde_json::to_string(&Msg::Ping { t0 }).unwrap(),
-            ))
-            .await
-            .map_err(|e| e.to_string())?;
-            if let Some(Ok(Message::Text(t))) = src.next().await {
-                if let Ok(Msg::Pong { t0, t1, t2 }) = serde_json::from_str::<Msg>(&t) {
-                    samples.push(PingSample {
-                        t0,
-                        t1,
-                        t2,
-                        t3: unix_secs(),
-                    });
+    let (bpm, bpi, t0_millis, bitrate, mode, live_key, sync, mut sink, mut src) =
+        rt.block_on(async {
+            use tokio_tungstenite::connect_async;
+            use tokio_tungstenite::tungstenite::Message;
+            let (ws, _) = match &args.ca {
+                Some(ca) => {
+                    let cfg = ca_config(ca)?;
+                    tokio_tungstenite::connect_async_tls_with_config(
+                        &args.url,
+                        None,
+                        false,
+                        Some(tokio_tungstenite::Connector::Rustls(cfg)),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
                 }
+                None => connect_async(&args.url).await.map_err(|e| e.to_string())?,
+            };
+            let (mut sink, mut src) = ws.split();
+            let join = Msg::Join {
+                room: "session".into(),
+                token: args.token.clone(),
+                name: args.name.clone(),
+                // capability flag: hub owns the room type, Welcome.mode rules
+                live: true,
+            };
+            sink.send(Message::text(serde_json::to_string(&join).unwrap()))
+                .await
+                .map_err(|e| e.to_string())?;
+            let (bpm, bpi, t0_millis, bitrate, mode, live_key) = match src.next().await {
+                Some(Ok(Message::Text(t))) => match serde_json::from_str::<Msg>(&t) {
+                    Ok(Msg::Welcome {
+                        bpm,
+                        bpi,
+                        t0_millis,
+                        bitrate,
+                        mode,
+                        live_key,
+                        ..
+                    }) => (bpm, bpi, t0_millis, bitrate, mode, live_key),
+                    Ok(Msg::Error { why }) => return Err(why),
+                    _ => return Err("unexpected welcome".into()),
+                },
+                _ => return Err("no welcome".into()),
+            };
+            if !valid_grid(bpm, bpi) {
+                return Err(format!("hub sent invalid grid: bpm={bpm} bpi={bpi}"));
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let sync = estimate(&samples).ok_or("no pong samples")?;
-        Ok::<_, String>((bpm, bpi, t0_millis, bitrate, sync, sink, src))
-    })?;
+            let mut samples = Vec::new();
+            for _ in 0..4 {
+                let t0 = unix_secs();
+                sink.send(Message::text(
+                    serde_json::to_string(&Msg::Ping { t0 }).unwrap(),
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+                if let Some(Ok(Message::Text(t))) = src.next().await {
+                    if let Ok(Msg::Pong { t0, t1, t2 }) = serde_json::from_str::<Msg>(&t) {
+                        samples.push(PingSample {
+                            t0,
+                            t1,
+                            t2,
+                            t3: unix_secs(),
+                        });
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let sync = estimate(&samples).ok_or("no pong samples")?;
+            Ok::<_, String>((
+                bpm, bpi, t0_millis, bitrate, mode, live_key, sync, sink, src,
+            ))
+        })?;
+
+    // ---------- LIVE fold: a different animal, a different path ----------
+    if mode == "jam" {
+        let key = parse_hex_key(&live_key)?;
+        return rt.block_on(run_live(
+            &args, key, bitrate, sink, src, in_dev, in_cfg, in_fmt, out_dev, out_cfg, out_fmt,
+        ));
+    }
 
     let grid = Grid {
         bpm,
@@ -485,4 +519,359 @@ fn main() -> Result<(), String> {
             }
         }
     })
+}
+
+// ================= LIVE FOLD (docs/LIVE-WIRE.md) =================
+
+fn parse_hex_key(hex: &str) -> Result<[u8; 32], String> {
+    let b = hex.as_bytes();
+    if b.len() != 64 {
+        return Err("hub sent no live key — hub and client versions differ".into());
+    }
+    let mut k = [0u8; 32];
+    for (i, chunk) in b.chunks(2).enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| "bad key hex")?;
+        k[i] = u8::from_str_radix(s, 16).map_err(|_| "bad key hex")?;
+    }
+    Ok(k)
+}
+
+/// hub UDP endpoint: same authority as the ws:// URL, scheme-default ports
+async fn hub_hostport(url: &str) -> Result<std::net::SocketAddr, String> {
+    let rest = url.split("://").nth(1).ok_or("bad url")?;
+    let auth = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = match auth.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "bad port")?),
+        None => (auth, if url.starts_with("wss") { 443 } else { 80 }),
+    };
+    tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("hub resolve {host}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("hub does not resolve: {host}:{port}"))
+}
+
+fn mono_ms() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Ephemeral fold session: hear everyone ~60 ms back, nothing recorded.
+#[allow(clippy::too_many_arguments)]
+async fn run_live<S, R>(
+    args: &Args,
+    key: [u8; 32],
+    bitrate: u32,
+    mut sink: S,
+    mut src: R,
+    in_dev: cpal::Device,
+    in_cfg: cpal::SupportedStreamConfig,
+    in_fmt: SampleFormat,
+    out_dev: cpal::Device,
+    out_cfg: cpal::SupportedStreamConfig,
+    out_fmt: SampleFormat,
+) -> Result<(), String>
+where
+    S: futures_util::SinkExt<
+            tokio_tungstenite::tungstenite::Message,
+            Error = tokio_tungstenite::tungstenite::Error,
+        > + Unpin,
+    R: futures_util::StreamExt<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    use tokio_tungstenite::tungstenite::Message;
+
+    let la = Arc::new(std::sync::Mutex::new(LiveAudio::new(args.live_buf, 200)));
+    let err_fn = |e| eprintln!("audio stream error: {e}");
+
+    // ---------- audio in: meter + 20 ms FIFO (inside LiveAudio) ----------
+    let s_in = la.clone();
+    let in_ch = in_cfg.channels() as usize;
+    let _in_stream = match in_fmt {
+        SampleFormat::F32 => in_dev
+            .build_input_stream(
+                &in_cfg.config(),
+                move |data: &[f32], _| {
+                    let mono = if in_ch == 1 {
+                        data.to_vec()
+                    } else {
+                        data.chunks(in_ch)
+                            .map(|f| f.iter().sum::<f32>() / in_ch as f32)
+                            .collect()
+                    };
+                    s_in.lock().unwrap().capture(&mono);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        SampleFormat::I16 => in_dev
+            .build_input_stream(
+                &in_cfg.config(),
+                move |data: &[i16], _| {
+                    let mono = downmix(data, in_ch);
+                    s_in.lock().unwrap().capture(&mono);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        f => return Err(format!("input sample format {f:?} unsupported")),
+    };
+
+    // ---------- audio out: sum the fold, fold back to N channels ----------
+    let s_out = la.clone();
+    let out_ch = out_cfg.channels() as usize;
+    let _out_stream = match out_fmt {
+        SampleFormat::F32 => out_dev
+            .build_output_stream(
+                &out_cfg.config(),
+                move |data: &mut [f32], _| {
+                    let mut st = s_out.lock().unwrap();
+                    let n = data.len() / out_ch;
+                    let mut mono = vec![0.0f32; n];
+                    st.play(&mut mono);
+                    for (i, m) in mono.iter().enumerate() {
+                        for c in 0..out_ch {
+                            data[i * out_ch + c] = *m;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        SampleFormat::I16 => out_dev
+            .build_output_stream(
+                &out_cfg.config(),
+                move |data: &mut [i16], _| {
+                    let mut st = s_out.lock().unwrap();
+                    let n = data.len() / out_ch;
+                    let mut mono = vec![0.0f32; n];
+                    st.play(&mut mono);
+                    let mut pos = 0usize;
+                    for m in mono.iter() {
+                        let v = <i16 as cpal::FromSample<f32>>::from_sample_(*m);
+                        for _ in 0..out_ch {
+                            data[pos] = v;
+                            pos += 1;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        f => return Err(format!("output sample format {f:?} unsupported")),
+    };
+    _in_stream.play().map_err(|e| e.to_string())?;
+    _out_stream.play().map_err(|e| e.to_string())?;
+
+    // ---------- fold identity + carriers ----------
+    let mut salt = [0u8; 4];
+    getrandom::getrandom(&mut salt).map_err(|e| e.to_string())?;
+    let mut seal = Seal::new(&key, salt);
+    let mut enc = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::LowDelay)
+        .map_err(|e| e.to_string())?;
+    enc.set_signal(opus::Signal::Music)
+        .map_err(|e| e.to_string())?;
+    enc.set_bitrate(opus::Bitrate::Bits(bitrate as i32))
+        .map_err(|e| e.to_string())?;
+    enc.set_vbr(false).map_err(|e| e.to_string())?;
+    let mut dec = opus::Decoder::new(48_000, opus::Channels::Mono).map_err(|e| e.to_string())?;
+
+    let hub = hub_hostport(&args.url).await?;
+    let udp = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("udp bind: {e}"))?;
+    // connected UDP: the fold only ever comes from the hub
+    udp.connect(hub).await.map_err(|e| e.to_string())?;
+    sink.send(Message::text(
+        serde_json::to_string(&Msg::LiveSalt { salt }).unwrap(),
+    ))
+    .await
+    .map_err(|e| e.to_string())?;
+    eprintln!(
+        "[{}] LIVE fold: buffer {} ms, opus {} kbps CBR, relay {}",
+        args.name,
+        args.live_buf,
+        bitrate / 1000,
+        if args.live_ws { "websockets" } else { "udp" }
+    );
+
+    let mut openers: std::collections::HashMap<[u8; 4], Opener> = std::collections::HashMap::new();
+    let started = Instant::now();
+    let mut sent_total = 0u64;
+    let mut heard_total = 0u64;
+    let mut drop_total = 0u64;
+    let mut rtt_ms: f64 = f64::NAN;
+    let mut decode_buf = vec![0.0f32; FRAME_SAMPLES];
+    let mut rbuf = vec![0u8; 2048];
+    let mut encbuf = vec![0u8; 1275];
+
+    let mut feed = tokio::time::interval(Duration::from_millis(20));
+    feed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut keep = tokio::time::interval(Duration::from_secs(2));
+    keep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut stats_t = tokio::time::interval(Duration::from_secs(5));
+    stats_t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut report = tokio::time::interval(Duration::from_secs(10));
+    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = feed.tick() => {
+                let frames = la.lock().unwrap().take_capture();
+                for f in frames {
+                    let Ok(n) = enc.encode_float(&f, &mut encbuf) else { continue };
+                    let pkt = seal.seal(&encbuf[..n]);
+                    let ok = if args.live_ws {
+                        sink.send(Message::binary(pkt)).await.is_ok()
+                    } else {
+                        udp.send(&pkt).await.is_ok()
+                    };
+                    if ok {
+                        sent_total += 1;
+                    }
+                }
+            }
+            // empty sealed hello: binds/keeps alive the hub's view of our
+            // UDP address even while we only listen (NAT)
+            _ = keep.tick() => {
+                if !args.live_ws {
+                    let hello = seal.seal(b"");
+                    udp.send(&hello).await.ok();
+                }
+            }
+            r = udp.recv(&mut rbuf) => {
+                if let Ok(n) = r {
+                    let pkt: Vec<u8> = rbuf[..n].to_vec();
+                    ingest_live(&pkt, salt, &key, &mut openers, &mut dec, &mut decode_buf, &la);
+                }
+            }
+            msg = src.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(b))) => {
+                        ingest_live(&b, salt, &key, &mut openers, &mut dec, &mut decode_buf, &la);
+                    }
+                    Some(Ok(Message::Text(t))) => {
+                        if let Ok(m) = serde_json::from_str::<Msg>(&t) {
+                            match m {
+                                Msg::LiveRoster { peers } => {
+                                    let named: Vec<(String, [u8; 4])> = peers
+                                        .iter()
+                                        .filter(|p| p.salt != salt)
+                                        .map(|p| (p.name.clone(), p.salt))
+                                        .collect();
+                                    for p in &peers {
+                                        openers
+                                            .entry(p.salt)
+                                            .or_insert_with(|| Opener::new(&key, p.salt));
+                                    }
+                                    la.lock().unwrap().apply_roster(&named);
+                                    let who: Vec<&str> = named.iter().map(|(n, _)| n.as_str()).collect();
+                                    eprintln!("fold: {} source(s): [{}]", named.len(), who.join(", "));
+                                }
+                                Msg::Pong { t0, .. } => {
+                                    let r = (unix_secs() - t0) * 1000.0;
+                                    if (0.0..30_000.0).contains(&r) {
+                                        rtt_ms = r;
+                                    }
+                                }
+                                Msg::RoomStats { players } => {
+                                    let bad: Vec<String> = players
+                                        .iter()
+                                        .filter(|p| p.rtt_ms > 400.0 || p.dropouts > 30)
+                                        .map(|p| format!("{} {:.0}ms {}drop", p.name, p.rtt_ms, p.dropouts))
+                                        .collect();
+                                    if !bad.is_empty() {
+                                        eprintln!("net trouble: {}", bad.join(", "));
+                                    }
+                                }
+                                Msg::Kick { why } => return Err(why),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Err(e)) => return Err(format!("ws: {e}")),
+                    None => return Err("hub closed the connection".into()),
+                    _ => {}
+                }
+            }
+            _ = stats_t.tick() => {
+                let st = la.lock().unwrap().stats();
+                heard_total += st.heard;
+                drop_total += st.dropouts;
+                let stats = serde_json::to_string(&Msg::Stats {
+                    sent: sent_total,
+                    heard: heard_total,
+                    dropouts: drop_total,
+                    rtt_ms: if rtt_ms.is_finite() { rtt_ms } else { 0.0 },
+                })
+                .unwrap();
+                sink.send(Message::text(stats)).await.ok();
+                let t0 = unix_secs();
+                sink.send(Message::text(
+                    serde_json::to_string(&Msg::Ping { t0 }).unwrap(),
+                ))
+                .await
+                .ok();
+            }
+            _ = report.tick() => {
+                let (fill, jit, bloomed, sources, target) = la.lock().unwrap().peek();
+                let rtt = if rtt_ms.is_finite() { format!("{rtt_ms:.0} ms") } else { "n/a".into() };
+                eprintln!(
+                    "[{} {:>4.1}min] LIVE sent {} heard {} drops {} | {} src, buf {} ms, jit {:.1} ms, rtt {}",
+                    args.name, started.elapsed().as_secs_f64() / 60.0,
+                    sent_total, heard_total, drop_total, sources, fill, jit, rtt
+                );
+                if bloomed {
+                    eprintln!(
+                        "fold buffer bloomed (jitter absorb) — target now {} ms; restart to shrink",
+                        target
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Open one wire packet and hand fresh audio to the delay lines. Bad
+/// salt/tag/replay packets are counted invisible: live mode stays quiet.
+#[allow(clippy::too_many_arguments)]
+fn ingest_live(
+    b: &[u8],
+    own_salt: [u8; 4],
+    key: &[u8; 32],
+    openers: &mut std::collections::HashMap<[u8; 4], Opener>,
+    dec: &mut opus::Decoder,
+    decode_buf: &mut [f32],
+    la: &std::sync::Arc<std::sync::Mutex<LiveAudio>>,
+) {
+    if b.len() < HDR + TAG || b[0] != V {
+        return;
+    }
+    let salt: [u8; 4] = b[1..5].try_into().unwrap();
+    if salt == own_salt {
+        return; // hub echoes our own packets on the broadcast
+    }
+    let opened = {
+        let op = openers
+            .entry(salt)
+            .or_insert_with(|| Opener::new(key, salt));
+        op.open(b)
+    };
+    let Ok(payload) = opened else { return };
+    if payload.is_empty() {
+        return; // keepalive hello
+    }
+    if let Ok(n) = dec.decode_float(&payload, decode_buf, false) {
+        la.lock()
+            .unwrap()
+            .push_pcm(salt, &decode_buf[..n], mono_ms());
+    }
 }

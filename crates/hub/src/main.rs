@@ -164,6 +164,8 @@ struct Hub {
     /// UDP side of the fold, same port as the WS (browser live rides the WS
     /// instead; None = WS-only fold). Set once by main() after bind.
     udp: std::sync::OnceLock<Arc<tokio::net::UdpSocket>>,
+    /// fold room key: random per boot, handed to members in Welcome
+    live_key: [u8; 32],
 }
 
 #[derive(Default)]
@@ -535,6 +537,11 @@ fn build_hub_tg(
         jam,
         live: Mutex::new(std::collections::HashMap::new()),
         udp: std::sync::OnceLock::new(),
+        live_key: {
+            let mut k = [0u8; 32];
+            getrandom::getrandom(&mut k).expect("getrandom");
+            k
+        },
     }))
 }
 
@@ -638,6 +645,11 @@ where
             t0_millis: r.t0_millis,
             bitrate: r.bitrate,
             mode: if hub.jam { "jam".into() } else { "grid".into() },
+            live_key: if hub.jam {
+                hub.live_key.iter().map(|b| format!("{b:02x}")).collect()
+            } else {
+                String::new()
+            },
         })
         .unwrap()
     };
@@ -1505,6 +1517,7 @@ mod tests {
     }
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use jamjar_live::{Opener, Seal, HDR, TAG, V};
     use tokio::net::TcpStream as TokioTcp;
     use tokio_tungstenite::connect_async;
 
@@ -1526,6 +1539,166 @@ mod tests {
             run_with(listener, &ds, "testtok", 120.0, 4).await.unwrap();
         });
         (addr, dir)
+    }
+
+    fn hexkey(h: &str) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        for (i, c) in h.as_bytes().chunks(2).enumerate() {
+            k[i] = u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap();
+        }
+        k
+    }
+
+    async fn join_live(addr: &str, name: &str) -> (Client, String) {
+        let (mut ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        let join = Msg::Join {
+            room: "session".into(),
+            token: "testtok".into(),
+            name: name.into(),
+            live: true,
+        };
+        ws.send(Message::text(serde_json::to_string(&join).unwrap()))
+            .await
+            .unwrap();
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(Msg::Welcome { mode, live_key, .. }) = serde_json::from_str::<Msg>(&t)
+                    {
+                        assert_eq!(mode, "jam");
+                        assert_eq!(live_key.len(), 64, "hub must deliver a live key");
+                        return (ws, live_key);
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("closed before welcome"),
+            }
+        }
+    }
+
+    async fn wait_roster(ws: &mut Client, n: usize) {
+        for _ in 0..24 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    if let Ok(Msg::LiveRoster { peers }) = serde_json::from_str::<Msg>(&t) {
+                        if peers.len() == n {
+                            return;
+                        }
+                    }
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => panic!("no roster {n}"),
+            }
+        }
+        panic!("roster never reached {n} peers");
+    }
+
+    /// LIVE fold end-to-end: WS signalling + UDP relay with learned
+    /// addresses + WS->UDP + UDP->WS, real AES-GCM envelopes both ways.
+    /// Everything below the audio layer, no devices needed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fold_udp_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "jamjar-fold-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ds = dir.to_string_lossy().to_string();
+        tokio::spawn(async move {
+            run_with_jam(listener, &ds, "testtok", 120.0, 4, true)
+                .await
+                .unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let host = addr.to_string();
+
+        let (mut wa, key_hex) = join_live(&host, "ella").await;
+        let (mut wb, key_hex_b) = join_live(&host, "john").await;
+        assert_eq!(key_hex, key_hex_b, "one room, one key");
+        let key = hexkey(&key_hex);
+
+        let salt_a = [0xa5u8; 4];
+        let salt_b = [0x5bu8; 4];
+        wa.send(Message::text(
+            serde_json::to_string(&Msg::LiveSalt { salt: salt_a }).unwrap(),
+        ))
+        .await
+        .unwrap();
+        wb.send(Message::text(
+            serde_json::to_string(&Msg::LiveSalt { salt: salt_b }).unwrap(),
+        ))
+        .await
+        .unwrap();
+        wait_roster(&mut wa, 2).await;
+        wait_roster(&mut wb, 2).await;
+
+        // B rides UDP (the desktop/TUI path): hello binds the learned addr
+        let udp_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp_b.connect(addr).await.unwrap();
+        let mut seal_b = Seal::new(&key, salt_b);
+        udp_b.send(&seal_b.seal(b"")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // A -> hub over UDP -> B over UDP (learned-address relay)
+        let mut seal_a = Seal::new(&key, salt_a);
+        let payload = b"fold me over udp".to_vec();
+        let pkt = seal_a.seal(&payload);
+        let udp_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp_a.connect(addr).await.unwrap();
+        udp_a.send(&pkt).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), udp_b.recv(&mut buf))
+            .await
+            .expect("no UDP relay to B")
+            .unwrap();
+        assert!(n >= HDR + TAG && buf[0] == V);
+        let mut opener = Opener::new(&key, salt_a);
+        assert_eq!(opener.open(&buf[..n]).unwrap(), payload);
+
+        // A -> hub over WS (browser carrier) -> B over UDP
+        let payload2 = b"fold from ws to udp".to_vec();
+        let pkt2 = seal_a.seal(&payload2);
+        wa.send(Message::binary(pkt2)).await.unwrap();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), udp_b.recv(&mut buf))
+            .await
+            .expect("no WS->UDP relay to B")
+            .unwrap();
+        assert_eq!(opener.open(&buf[..n]).unwrap(), payload2);
+
+        // replay of the exact bytes B already accepted must not open twice
+        assert!(opener.open(&buf[..n]).is_err(), "replay must not open");
+
+        // B (UDP member) -> hub -> broadcast lands on A's WS, intact
+        let payload3 = b"fold from udp to ws".to_vec();
+        let pkt3 = seal_b.seal(&payload3);
+        udp_b.send(&pkt3).await.unwrap();
+        let mut seen = false;
+        for _ in 0..8 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), wa.next()).await {
+                Ok(Some(Ok(Message::Binary(b)))) => {
+                    if b.len() >= HDR + TAG && b[1..5] == salt_b {
+                        // B's UDP hello (empty payload) may ride along; only
+                        // the real frame closes the loop
+                        if let Ok(p) = Opener::new(&key, salt_b).open(&b) {
+                            if p == payload3 {
+                                seen = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert!(seen, "UDP->WS broadcast missing");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     async fn ws_msg(ws: &mut Client) -> Message {

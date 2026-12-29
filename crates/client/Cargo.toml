@@ -6,10 +6,13 @@ edition = "2021"
 [dependencies]
 jamjar-engine = { path = "../engine" }
 jamjar-play = { path = "../play" }
+jamjar-live = { path = "../live" }
 cpal = "0.15"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
 futures-util = "0.3"
 serde_json = "1"
+opus = "0.3"
+getrandom = "0.2"

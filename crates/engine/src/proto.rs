@@ -30,6 +30,11 @@ pub enum Msg {
         /// ephemeral). Absent = grid, so old clients keep working.
         #[serde(default = "default_mode")]
         mode: String,
+        /// live fold room key, 64 hex chars: random per hub boot, delivered
+        /// to every member over the (w)ss channel — invite-code joiners
+        /// never see the room token, so the key cannot be derived from it.
+        #[serde(default)]
+        live_key: String,
     },
     Ping {
         t0: f64, // client local clock (s)

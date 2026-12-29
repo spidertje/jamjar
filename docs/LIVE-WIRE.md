@@ -20,14 +20,12 @@ Opus, 48 kHz **mono**, 20 ms frames — but a single frame per packet
 
 ## Cryptography
 
-AES-256-GCM, one key per room:
-
-```
-key = SHA-256( "jamjar-live-v1" || session_token_utf8 )
-```
-
-Both WebCrypto (`crypto.subtle.digest`) and Rust (`sha2`) do this in
-one line. Per sender, a random 4-byte `salt` (fixed at sender start)
+AES-256-GCM, one random key per hub boot, delivered to every member in
+`Welcome.live_key` (64 hex chars). It is NOT derived from the session
+token: invite-code joiners never learn the room token, so derivation
+would lock them out. WSS protects it at delivery — the grid path ships
+its audio unencrypted on the same channel, so this can only be stricter
+than the status quo. Per sender, a random 4-byte `salt` (fixed at sender start)
 composes the 12-byte GCM nonce together with the 8-byte sequence:
 
 ```

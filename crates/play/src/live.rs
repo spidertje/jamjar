@@ -34,6 +34,9 @@ pub struct LiveAudio {
     /// mic frames (20 ms mono) for the net thread to encode+seal+send
     pub cap_tx: std::sync::mpsc::SyncSender<Vec<f32>>,
     cap_rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    /// cpal buffers are arbitrary sizes; this FIFO cuts them into 20 ms
+    /// frames for the encoder (a few ms of extra delay, nothing more)
+    pending: Mutex<Vec<f32>>,
     target_ms: u32,
     max_ms: u32,
 }
@@ -53,6 +56,7 @@ impl LiveAudio {
             },
             cap_tx,
             cap_rx,
+            pending: Mutex::new(Vec::with_capacity(4 * FRAME_SAMPLES)),
             target_ms: target_ms.clamp(20, 200),
             max_ms: max_ms.max(target_ms),
         }
@@ -145,9 +149,17 @@ impl LiveAudio {
         if self.handles.muted.load(Relaxed) {
             return;
         }
-        // never block the audio callback: a full queue means the net thread
-        // is behind — dropping mic frames is the honest live-mode failure
-        let _ = self.cap_tx.try_send(mono_raw.to_vec());
+        // never block the audio callback beyond two memcpys: a full queue
+        // means the net thread is behind — dropping mic frames is the
+        // honest live-mode failure
+        let mut pend = self.pending.lock().unwrap();
+        pend.extend_from_slice(mono_raw);
+        while pend.len() >= FRAME_SAMPLES {
+            let frame: Vec<f32> = pend.drain(..FRAME_SAMPLES).collect();
+            if self.cap_tx.try_send(frame).is_err() {
+                break;
+            }
+        }
     }
 
     /// Net thread: take any pending mic frames (drains at most a few).
@@ -184,6 +196,21 @@ impl LiveAudio {
             target_ms: self.target_ms,
             sources: src.len(),
         }
+    }
+
+    /// Display snapshot that does NOT reset counters (report lines).
+    /// (max fill ms, max jitter ms, any bloomed, source count, target ms)
+    pub fn peek(&self) -> (u32, f64, bool, usize, u32) {
+        let src = self.sources.lock().unwrap();
+        let mut fill = 0u32;
+        let mut jit = 0.0f64;
+        let mut bloomed = false;
+        for x in src.values() {
+            fill = fill.max(x.line.fill_ms());
+            jit = jit.max(x.line.jitter_ms());
+            bloomed |= x.line.bloomed;
+        }
+        (fill, jit, bloomed, src.len(), self.target_ms)
     }
 
     /// Player acknowledged a bloom: reset every line to the base target.
@@ -248,8 +275,13 @@ mod tests {
     #[test]
     fn capture_queue_and_mute() {
         let la = LiveAudio::new(60, 200);
+        la.capture(&[0.1f32; FRAME_SAMPLES / 2]);
+        assert_eq!(la.take_capture().len(), 0, "half frames wait in the FIFO");
+        la.capture(&[0.1f32; FRAME_SAMPLES / 2]);
         la.capture(&[0.1f32; FRAME_SAMPLES]);
-        assert_eq!(la.take_capture().len(), 1);
+        let f = la.take_capture();
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].len(), FRAME_SAMPLES);
         la.handles.muted.store(true, Relaxed);
         la.capture(&[0.1f32; FRAME_SAMPLES]);
         assert_eq!(la.take_capture().len(), 0);

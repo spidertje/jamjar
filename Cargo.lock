@@ -825,8 +825,11 @@ version = "0.3.0"
 dependencies = [
  "cpal",
  "futures-util",
+ "getrandom 0.2.17",
  "jamjar-engine",
+ "jamjar-live",
  "jamjar-play",
+ "opus",
  "rustls",
  "rustls-pemfile",
  "serde_json",
@@ -851,6 +854,7 @@ name = "jamjar-hub"
 version = "0.3.0"
 dependencies = [
  "futures-util",
+ "getrandom 0.2.17",
  "hound",
  "jamjar-engine",
  "jamjar-live",
@@ -872,7 +876,6 @@ name = "jamjar-live"
 version = "0.3.0"
 dependencies = [
  "aes-gcm",
- "sha2",
 ]
 
 [[package]]

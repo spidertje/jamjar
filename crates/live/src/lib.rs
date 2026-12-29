@@ -27,16 +27,6 @@ pub const MAX_PAYLOAD: usize = 4096;
 /// count as fresh (bits of the window).
 pub const WINDOW: u64 = 256;
 
-/// Room key: `SHA-256("jamjar-live-v1" || session_token_utf8)` — one line
-/// each in sha2 and WebCrypto, identical result.
-pub fn derive_key(token: &str) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"jamjar-live-v1");
-    h.update(token.as_bytes());
-    h.finalize().into()
-}
-
 fn make_nonce(salt: [u8; SALT_LEN], seq: u64) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[..4].copy_from_slice(&salt);
@@ -53,9 +43,10 @@ pub struct Seal {
 }
 
 impl Seal {
-    pub fn new(token: &str, salt: [u8; SALT_LEN]) -> Self {
+    /// `key` = the room key the hub delivered in Welcome.live_key (hex).
+    pub fn new(key: &[u8; 32], salt: [u8; SALT_LEN]) -> Self {
         Self {
-            cipher: Aes256Gcm::new_from_slice(&derive_key(token)).expect("32-byte key"),
+            cipher: Aes256Gcm::new_from_slice(key).expect("32-byte key"),
             salt,
             seq: 0,
         }
@@ -107,9 +98,9 @@ pub struct Opener {
 }
 
 impl Opener {
-    pub fn new(token: &str, salt: [u8; SALT_LEN]) -> Self {
+    pub fn new(key: &[u8; 32], salt: [u8; SALT_LEN]) -> Self {
         Self {
-            cipher: Aes256Gcm::new_from_slice(&derive_key(token)).expect("32-byte key"),
+            cipher: Aes256Gcm::new_from_slice(key).expect("32-byte key"),
             salt,
             newest: 0,
             seen: 0,
@@ -294,11 +285,15 @@ mod tests {
         vec![i; 200]
     }
 
+    fn key() -> [u8; 32] {
+        [7u8; 32]
+    }
+
     #[test]
     fn seal_open_roundtrip() {
         let salt = [1, 2, 3, 4];
-        let mut seal = Seal::new("letmein", salt);
-        let mut open = Opener::new("letmein", salt);
+        let mut seal = Seal::new(&key(), salt);
+        let mut open = Opener::new(&key(), salt);
         for i in 0..5u8 {
             let pkt = seal.seal(&payload(i));
             assert_eq!(pkt[0], V);
@@ -309,9 +304,9 @@ mod tests {
     #[test]
     fn wrong_key_and_wrong_salt_never_open() {
         let salt = [9; 4];
-        let mut seal = Seal::new("a", salt);
-        let mut wrong_key = Opener::new("b", salt);
-        let mut wrong_salt = Opener::new("a", [8; 4]);
+        let mut seal = Seal::new(&key(), salt);
+        let mut wrong_key = Opener::new(&[9u8; 32], salt);
+        let mut wrong_salt = Opener::new(&key(), [8; 4]);
         let pkt = seal.seal(&payload(1));
         assert_eq!(wrong_key.open(&pkt), Err(OpenError::Tag));
         assert_eq!(wrong_salt.open(&pkt), Err(OpenError::Tag));
@@ -320,8 +315,8 @@ mod tests {
     #[test]
     fn tamper_detected() {
         let salt = [5; 4];
-        let mut seal = Seal::new("k", salt);
-        let mut open = Opener::new("k", salt);
+        let mut seal = Seal::new(&key(), salt);
+        let mut open = Opener::new(&key(), salt);
         let mut pkt = seal.seal(&payload(1));
         let mid = HDR + 3;
         pkt[mid] ^= 0x01;
@@ -331,8 +326,8 @@ mod tests {
     #[test]
     fn replay_rejected_out_of_order_accepted() {
         let salt = [7; 4];
-        let mut seal = Seal::new("k", salt);
-        let mut open = Opener::new("k", salt);
+        let mut seal = Seal::new(&key(), salt);
+        let mut open = Opener::new(&key(), salt);
         let p3 = seal.seal(&payload(3));
         let p4 = seal.seal(&payload(4));
         let p5 = seal.seal(&payload(5));
@@ -346,8 +341,8 @@ mod tests {
     #[test]
     fn too_old_rejected_too_far_future_rejected() {
         let salt = [2; 4];
-        let mut seal = Seal::new("k", salt);
-        let mut open = Opener::new("k", salt);
+        let mut seal = Seal::new(&key(), salt);
+        let mut open = Opener::new(&key(), salt);
         let first = seal.seal(&payload(0));
         assert!(open.open(&first).is_ok());
         // jump the seal far ahead
@@ -357,7 +352,7 @@ mod tests {
         assert_eq!(open.open(&first), Err(OpenError::Replay)); // aged out
         let far = seal.seal(&payload(2));
         // pretend we only ever saw seq 0: far packet is absurd future
-        let mut fresh = Opener::new("k", salt);
+        let mut fresh = Opener::new(&key(), salt);
         fresh.open(&first).unwrap();
         assert_eq!(fresh.open(&far), Err(OpenError::Replay));
     }
@@ -365,7 +360,7 @@ mod tests {
     #[test]
     fn short_and_version() {
         let salt = [3; 4];
-        let mut open = Opener::new("k", salt);
+        let mut open = Opener::new(&key(), salt);
         assert_eq!(open.open(&[0; 10]), Err(OpenError::Short));
         let mut pkt = vec![0u8; HDR + TAG];
         pkt[1..1 + SALT_LEN].copy_from_slice(&salt);
@@ -398,11 +393,5 @@ mod tests {
         }
         assert!(dl.trims > 0);
         assert!(dl.fill_ms() <= 20 + 5 * 20);
-    }
-
-    #[test]
-    fn key_stable_across_calls() {
-        assert_eq!(derive_key("letmein"), derive_key("letmein"));
-        assert_ne!(derive_key("letmein"), derive_key("letmeiN"));
     }
 }

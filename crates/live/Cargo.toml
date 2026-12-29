@@ -7,5 +7,3 @@ description = "Live-fold wire codec: AES-GCM envelopes, replay windows and the r
 [dependencies]
 # explicit-nonce API only (salt||seq): no RNG needed inside, wasm-safe.
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
-sha2 = "0.10"
-
