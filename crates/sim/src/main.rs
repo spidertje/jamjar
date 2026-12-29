@@ -125,6 +125,16 @@ async fn player(name: String, freq: f32, intervals: u64) {
         ((((unix_secs() + offset) - t0_ms / 1000.0) / interval_secs).floor() as i64).max(0) as u64;
     let mut codec = Codec::new().unwrap();
     let local = StemWriter::new(format!("/tmp/jamjar-local-{name}")).unwrap();
+    // real clients report a network card; do the same so gates (and docs
+    // screenshots) see a full room_stats board, not a lonely "me" row
+    let rtt_ms = samples
+        .iter()
+        .map(|s| (s.t3 - s.t0) * 1000.0)
+        .fold(f64::INFINITY, f64::min)
+        .min(f64::from(u32::MAX));
+    let rtt_ms = if rtt_ms.is_finite() { rtt_ms } else { 1.0 };
+    let mut heard_live: u64 = 0;
+    let mut last_stats = unix_secs();
     for k in 0..intervals {
         // honour a host kick even while pacing uploads
         while let Ok(Some(Ok(m))) =
@@ -135,6 +145,13 @@ async fn player(name: String, freq: f32, intervals: u64) {
                     if let Ok(Msg::Kick { why }) = serde_json::from_str::<Msg>(&t) {
                         println!("[{name}] {why}");
                         return;
+                    }
+                }
+                Message::Binary(b) => {
+                    if let Ok(f) = frame::parse(&b) {
+                        if f.player.is_some_and(|p| p != name) {
+                            heard_live += 1;
+                        }
                     }
                 }
                 Message::Close(_) => {
@@ -158,6 +175,18 @@ async fn player(name: String, freq: f32, intervals: u64) {
         let bytes = frame::build_up(n, &payload);
         let ratio = payload.len() as f64 / (s.len() * 4) as f64;
         sink.send(Message::binary(bytes)).await.unwrap();
+        if unix_secs() - last_stats >= 2.0 {
+            let st = Msg::Stats {
+                sent: k + 1,
+                heard: heard_live,
+                dropouts: 0,
+                rtt_ms,
+            };
+            sink.send(Message::text(serde_json::to_string(&st).unwrap()))
+                .await
+                .unwrap();
+            last_stats = unix_secs();
+        }
         println!(
             "[{name}] uploaded interval {n}: {} KB PCM -> {} KB Opus ({:.1}%)",
             s.len() * 4 / 1024,
