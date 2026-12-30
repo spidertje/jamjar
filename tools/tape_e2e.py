@@ -204,6 +204,17 @@ def main():
         wav = get("/api/session/live-legacy/wav/taperA/tape")
         assert wav[:4] == b"RIFF", len(wav)
         print("docker-layout tape visible + playable: OK")
+        # the bundle must BUILD in this layout too: it writes its zip next
+        # to the session; the old hub.dir.parent() rule pointed at / and
+        # 500'd on the real Docker hub while everything else looked fine
+        import io as _io
+        import zipfile as _zip
+        zp = get("/bundle/live-legacy")
+        assert zp[:2] == b"PK", f"bundle not a zip: {zp[:80]!r}"
+        names2 = sorted(_zip.ZipFile(_io.BytesIO(zp)).namelist())
+        assert "stems/taperA.wav" in names2 and "mixdown.wav" in names2, names2
+        assert "session.json" in names2 and "README.txt" in names2, names2
+        print("docker-layout bundle builds:", names2, "OK")
     finally:
         hub3.kill()
     print("LIVE TAPE E2E: ALL OK")

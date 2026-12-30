@@ -364,10 +364,13 @@ fn session_file(hub: &Hub, name: &str) -> Option<std::path::PathBuf> {
 /// hub dir itself (tape sessions in the Docker/legacy layouts).
 fn session_roots(hub: &Hub) -> Vec<std::path::PathBuf> {
     let cur = std::path::Path::new(&hub.dir);
-    let mut v: Vec<std::path::PathBuf> = cur
-        .parent()
-        .map(|p| vec![p.to_path_buf()])
-        .unwrap_or_default();
+    // same rule as tape_root: a parent that IS the filesystem root is not a
+    // library - scanning / on every dashboard refresh (and finding nothing)
+    // is waste at best
+    let mut v: Vec<std::path::PathBuf> = match cur.parent() {
+        Some(pp) if !pp.as_os_str().is_empty() && pp.parent().is_some() => vec![pp.to_path_buf()],
+        _ => Vec::new(),
+    };
     if !v.iter().any(|r| r == cur) {
         v.push(cur.to_path_buf());
     }
@@ -521,10 +524,12 @@ async fn bundle(hub: &Hub, name: &str) -> (u16, &'static str, Vec<u8>) {
     let Some(dir) = session_file(hub, name) else {
         return (400, "text/plain", b"invalid session name".to_vec());
     };
-    let zip_path = std::path::Path::new(&hub.dir)
-        .parent()
-        .map(|p| p.join(format!("{name}.zip")))
-        .unwrap_or_else(|| dir.join(format!("{name}.zip")));
+    // the zip lives ALONGSIDE the session dir - which is the library root
+    // for whichever layout discovered it. Deriving it from hub.dir instead
+    // pointed at / in the Docker layout (uid 10001 cannot write there) and
+    // made /bundle 500 on a live tape that was otherwise perfectly fine.
+    let out = dir.parent().map(|p| p.to_path_buf()).unwrap_or(dir.clone());
+    let zip_path = out.join(format!("{name}.zip"));
     // a live tape grows until the room empties; its zip is cheap, rebuild
     let is_tape = std::fs::read_to_string(dir.join("session.json"))
         .ok()
@@ -545,10 +550,6 @@ async fn bundle(hub: &Hub, name: &str) -> (u16, &'static str, Vec<u8>) {
     if !matches!(fresh, Some(true)) {
         // packaging is CPU-bound but sub-second for typical jams; the UI
         // is host-facing, so a blocking rebuild on request is acceptable.
-        let out = std::path::Path::new(&hub.dir)
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from(&hub.dir));
         let sess = dir.clone();
         let done = tokio::task::spawn_blocking(move || {
             if is_tape {
@@ -1416,11 +1417,11 @@ render();
 /// Per-listener mixer memory lives next to the sessions (one small JSON
 /// per player name) so a mixer card follows the name across devices.
 fn mix_file(hub: &Hub, name: &str) -> Option<std::path::PathBuf> {
-    if !jamjar_engine::names::valid_name(name) {
-        return None;
-    }
-    let root = std::path::Path::new(&hub.dir);
-    let root = root.parent().unwrap_or(root);
+    // anchors to the session actually found on disk: its parent is the
+    // library root of whichever layout holds it (hub.dir.parent() is / in
+    // Docker - unwritable, and mixes would silently never persist)
+    let dir = session_file(hub, name)?;
+    let root = dir.parent().unwrap_or(&dir);
     Some(root.join(format!("mix-{name}.json")))
 }
 
