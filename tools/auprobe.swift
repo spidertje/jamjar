@@ -2,7 +2,7 @@ import AVFoundation
 
 func four(_ s: String) -> UInt32 { s.utf8.reduce(0) { ($0 << 8) | UInt32($1) } }
 
-func silenceCb(_ inContext: UnsafeMutableRawPointer?, _ actionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>?, _ timeStamp: UnsafePointer<AudioTimeStamp>?, _ frameCount: UInt32, _ inputElement: UInt32, _ ioData: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
+func silenceCb(_ inContext: UnsafeMutableRawPointer, _ actionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>, _ timeStamp: UnsafePointer<AudioTimeStamp>, _ frameCount: UInt32, _ inputElement: UInt32, _ ioData: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
     if let d = ioData, let p = d.pointee.mBuffers.mData {
         memset(p, 0, Int(d.pointee.mBuffers.mDataByteSize))
     }
