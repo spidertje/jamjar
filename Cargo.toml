@@ -6,12 +6,4 @@ members = ["crates/engine", "crates/hub", "crates/sim", "crates/client", "crates
 # jamjar-desktop lives in its own workspace: eframe's wasm-bindgen
 # requirement (via js-sys) conflicts with the =0.2.100 pin that the
 # committed jamjam.js browser artifacts were generated against.
-exclude = ["crates/desktop", "vendor"]
-
-# Fork note: vendor/manguebyte-au carries the AUv2 element-convention fix
-# (element 0 is reserved for hosts; the main bus is element 1). Upstream 0.2.0
-# numbers from 0, which Apple's AudioUnitRender glue rejects before dispatch -
-# no DAW could ever render the unit. Patch sites are marked JAMJAR in the
-# vendored wrapper.rs.
-[patch.crates-io]
-manguebyte-au = { path = "vendor/manguebyte-au" }
+exclude = ["crates/desktop"]
