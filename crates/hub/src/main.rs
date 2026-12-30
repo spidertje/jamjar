@@ -218,11 +218,33 @@ pub(crate) struct TapeState {
 
 /// Where tape sessions live: siblings of the hub dir — exactly where the
 /// session browser, /preview and /bundle already look for recordings.
+/// Exception: a hub dir pinned directly under the filesystem root (Docker
+/// ENTRYPOINT: /data) has no usable sibling — sessions would land OUTSIDE
+/// any volume and vanish on the next container restart. They go inside the
+/// hub dir then; the session browser scans there too (see session_file).
 fn tape_root(hub_dir: &str) -> std::path::PathBuf {
-    std::path::Path::new(hub_dir)
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::Path::new(hub_dir).to_path_buf())
+    let p = std::path::Path::new(hub_dir);
+    match p.parent() {
+        Some(pp) if !pp.as_os_str().is_empty() && pp.parent().is_some() => pp.to_path_buf(),
+        _ => p.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tape_root_tests {
+    use super::tape_root;
+
+    #[test]
+    fn tape_root_never_escapes_a_volume() {
+        // LAN layout: sessions beside the room the hub records into
+        assert_eq!(tape_root("/x/room"), std::path::Path::new("/x"));
+        assert_eq!(tape_root("/home/u/jj-hub"), std::path::Path::new("/home/u"));
+        // Docker ENTRYPOINT pins --dir /data: the sibling would be / and
+        // the next container restart would eat every tape -> stay inside
+        assert_eq!(tape_root("/data"), std::path::Path::new("/data"));
+        // relative dirs must not write next to the process cwd's root
+        assert_eq!(tape_root("room"), std::path::Path::new("room"));
+    }
 }
 
 /// Commands for the tape writer thread: decoding, placement and file I/O

@@ -175,8 +175,37 @@ def main():
         print("bundle:", names, f"({len(zp)} bytes); manifest intact")
         page = get(f"/tape/{sess}").decode()
         assert "tape.js" in page, "tape page missing"
+        st = json.loads(get("/api/state").decode())
+        cards = [s["name"] for s in st.get("sessions", [])]
+        assert sess in cards, f"tape card gone from dashboard after restart: {cards}"
+        print("dashboard card survives restart: OK")
     finally:
         hub2.kill()
+
+    # 8) docker-layout simulation: the ENTRYPOINT pins --dir to a fixed dir
+    # (like /data) whose parent is unusable, so tapes live INSIDE the hub
+    # dir. A session placed that way must still surface on the dashboard.
+    docker_dir = DIR + "/data"
+    os.makedirs(docker_dir, exist_ok=True)
+    shutil.copytree(sessions[0], os.path.join(docker_dir, "live-legacy"))
+    hub3 = subprocess.Popen(
+        ["/opt/data/jamjar/target/release/jamjar-hub", "--addr", WSA,
+         "--http", f"{HUB}:9794", "--dir", docker_dir, "--token", TOKEN,
+         "--mode", "both", "--bpm", "120", "--bpi", "4",
+         "--public-url", HTTP],
+        stdout=open("/tmp/jjtape-hub3.log", "wb"), stderr=subprocess.STDOUT)
+    try:
+        time.sleep(1.2)
+        st = json.loads(get("/api/state").decode())
+        cards = [s["name"] for s in st.get("sessions", [])]
+        assert "live-legacy" in cards, f"in-dir tape invisible: {cards}"
+        tj = json.loads(get("/api/session/live-legacy").decode())
+        assert tj["mode"] == "live" and len(tj["players"]) == 2, tj
+        wav = get("/api/session/live-legacy/wav/taperA/tape")
+        assert wav[:4] == b"RIFF", len(wav)
+        print("docker-layout tape visible + playable: OK")
+    finally:
+        hub3.kill()
     print("LIVE TAPE E2E: ALL OK")
 
 if __name__ == "__main__":

@@ -339,6 +339,9 @@ pub async fn route(
 
 /// The hub records into <root>/<current>. Sessions on disk are the children
 /// of <root>; the current session is addressed by its own directory name.
+/// Tape sessions additionally may sit INSIDE the hub dir (Docker layout per
+/// tape_root, and layouts written before the sibling fix) — scan there too,
+/// keyed on a real session.json so plain player dirs never pose as sessions.
 fn session_file(hub: &Hub, name: &str) -> Option<std::path::PathBuf> {
     if !valid_name(name) {
         return None;
@@ -347,33 +350,54 @@ fn session_file(hub: &Hub, name: &str) -> Option<std::path::PathBuf> {
     if name == cur.file_name()?.to_string_lossy() {
         return Some(cur.to_path_buf());
     }
-    let p = cur.parent()?.join(name);
-    // must be a direct child directory that actually holds a session
-    (p.is_dir() && p.join("session.json").exists()).then_some(p)
+    for root in [cur.parent(), Some(cur)] {
+        let p = root?.join(name);
+        // must be a direct child directory that actually holds a session
+        if p.is_dir() && p.join("session.json").exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Every directory that may hold a session: the parent library plus the
+/// hub dir itself (tape sessions in the Docker/legacy layouts).
+fn session_roots(hub: &Hub) -> Vec<std::path::PathBuf> {
+    let cur = std::path::Path::new(&hub.dir);
+    let mut v: Vec<std::path::PathBuf> = cur
+        .parent()
+        .map(|p| vec![p.to_path_buf()])
+        .unwrap_or_default();
+    if !v.iter().any(|r| r == cur) {
+        v.push(cur.to_path_buf());
+    }
+    v
 }
 
 async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
     let cur = std::path::Path::new(&hub.dir);
-    let root = cur.parent().unwrap_or(cur);
     let cur_name = cur
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let mut sessions = Vec::new();
-    // recorded sessions = child dirs of the root that hold manifests;
-    // the currently recording session shows as `live`, not duplicated here
-    if let Ok(rd) = std::fs::read_dir(root) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().to_string();
-            if name == cur_name {
-                continue;
-            }
-            if let Some(info) = session_info(&p, &name, false) {
-                sessions.push(info);
+    // recorded sessions = child dirs of the library roots that hold
+    // manifests (parent library + hub dir, see session_roots); the
+    // currently recording session shows as `live`, not duplicated here
+    for root in session_roots(hub) {
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == cur_name {
+                    continue;
+                }
+                if let Some(info) = session_info(&p, &name, false) {
+                    sessions.push(info);
+                }
             }
         }
     }
@@ -2164,6 +2188,67 @@ mod ui_tests {
         )
         .await;
         assert_eq!(status, 400, "address checked before lookup");
+    }
+
+    #[tokio::test]
+    async fn session_browser_finds_tapes_in_both_layouts() {
+        // regression: the live tape vanished whenever its dir was NOT a
+        // sibling of hub.dir - Docker pins --dir /data (no usable sibling
+        // above the filesystem root; tapes would land outside the volume),
+        // and builds before the sibling fix wrote them INSIDE the hub dir.
+        // The scanner must find manifests in the parent library AND inside
+        // hub.dir, and must never mistake a player lane for a session.
+        let root = std::env::temp_dir().join(format!("jjtapelayout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cur = root.join("room");
+        std::fs::create_dir_all(&cur).unwrap();
+        mk_session(&cur);
+        let sib = root.join("live-111");
+        std::fs::create_dir_all(&sib).unwrap();
+        mk_session(&sib);
+        let inside = cur.join("live-222");
+        std::fs::create_dir_all(&inside).unwrap();
+        mk_session(&inside);
+        // a player lane inside the current session: no manifest, stays hidden
+        std::fs::create_dir_all(cur.join("bob")).unwrap();
+        let hub = build_hub(cur.to_str().unwrap(), "tok", 120.0, 4).unwrap();
+
+        let (st, _, body) = route(&hub, "GET", "/api/state", b"", "127.0.0.1:0", "testip").await;
+        assert_eq!(st, 200);
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = j["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"live-111"), "sibling tape gone: {names:?}");
+        assert!(names.contains(&"live-222"), "in-dir tape gone: {names:?}");
+        assert!(!names.contains(&"bob"), "player dir posed as a session");
+
+        // both layouts resolve for the tape page itself
+        for n in ["live-111", "live-222"] {
+            let (st, _, _) = route(
+                &hub,
+                "GET",
+                &format!("/tape/{n}"),
+                b"",
+                "127.0.0.1:0",
+                "testip",
+            )
+            .await;
+            assert_eq!(st, 200, "tape page {n}");
+            let (st, _, _) = route(
+                &hub,
+                "GET",
+                &format!("/api/session/{n}"),
+                b"",
+                "127.0.0.1:0",
+                "testip",
+            )
+            .await;
+            assert_eq!(st, 200, "session json {n}");
+        }
     }
 
     #[tokio::test]
