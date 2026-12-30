@@ -141,7 +141,9 @@ members on a `both --live-tape` hub: consent copy, REC handshake, JTP1
 upload over the browser socket, hub placement of exactly 150 tone
 slots per member (holes stay exact silence), wav finalize, session
 rotation, and the serve side (`/api/session`, wav download, zip bundle
-with stems + mixdown).
+with stems + mixdown). Against a RUNNING production hub (Docker included,
+API-only) the same lanes are proven by `tools/tape_proof_remote.py`:
+`JJ_PROOF_BASE=https://hub:9444 JJ_PROOF_WS=hub%3A9443 JJ_PROOF_TOKEN=*** python3 tools/tape_proof_remote.py`.
 
 Remaining honest edges: the **speaker-side drain** (browser
 ScriptProcessor-era pull, desktop output) needs a live audio device —
