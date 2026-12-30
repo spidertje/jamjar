@@ -13,12 +13,12 @@ func asbd() -> AudioStreamBasicDescription {
     var a = AudioStreamBasicDescription()
     a.mSampleRate = 48000
     a.mFormatID = kAudioFormatLinearPCM
-    a.mFormatFlags = kLinearPCMFormatFlagIsFloat | kLinearPCMFormatFlagIsPacked
+    a.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsNonInterleaved
     a.mChannelsPerFrame = 2
     a.mBitsPerChannel = 32
-    a.mBytesPerFrame = 8
+    a.mBytesPerFrame = 4
     a.mFramesPerPacket = 1
-    a.mBytesPerPacket = 8
+    a.mBytesPerPacket = 4
     return a
 }
 
@@ -40,9 +40,18 @@ func makeList(_ nbuf: Int, _ frames: Int) -> (UnsafeMutableRawPointer, [UnsafeMu
     return (raw, ptrs)
 }
 
+func dump_fmt(_ label: String, _ au: AudioUnit, _ scope: AudioUnitScope, _ el: UInt32) {
+    var a = AudioStreamBasicDescription()
+    var sz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    let st = AudioUnitGetProperty(au, kAudioUnitProperty_StreamFormat, scope, el, &a, &sz)
+    print(label, "fmt scope", scope, "el", el, "st", st, "rate", a.mSampleRate,
+          "flags", a.mFormatFlags, "ch", a.mChannelsPerFrame, "bpf", a.mBytesPerFrame)
+}
+
 func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, _ setFmt: Bool) {
     var desc = AudioComponentDescription(componentType: four("aufx"), componentSubType: four("pui2"), componentManufacturer: four("Hmkl"), componentFlags: 0, componentFlagsMask: 0)
     guard let comp = AudioComponentFindNext(nil, &desc) else { print(label, "comp not found"); return }
+    print(label, "compversion", comp.pointee.version, "bundle", String(describing: comp.pointee.componentBundlePath))
     var au: AudioUnit?
     var st = AudioComponentInstanceNew(comp, &au)
     guard st == noErr, let au = au else { print(label, "instance", st); return }
@@ -53,6 +62,8 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
     sz = UInt32(MemoryLayout<UInt32>.size)
     AudioUnitGetProperty(au, kAudioUnitProperty_ElementCount, kAudioUnitScope_Output, 0, &cnt, &sz)
     print(label, "outputCount", cnt)
+    dump_fmt(label, au, kAudioUnitScope_Input, 0)
+    dump_fmt(label, au, kAudioUnitScope_Output, 0)
     if let cbEl = cbEl {
         var cb = AURenderCallbackStruct(inputProc: silenceCb, inputProcRefCon: nil)
         st = AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, cbEl, &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
@@ -72,6 +83,17 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
     var ts = AudioTimeStamp()
     st = AudioUnitRender(au, nil, &ts, UInt32(frames), renderEl, raw.assumingMemoryBound(to: AudioBufferList.self))
     print(label, "RENDER element", renderEl, "buffers", nbuf, "st", st)
+    if label.hasPrefix("D") {
+        var ts2 = AudioTimeStamp()
+        ts2.mSampleTime = 0
+        ts2.mHostTime = mach_absolute_time()
+        ts2.mFlags = AudioTimeStampFlags(rawValue: 0x01 | 0x04)  // mSampleTimeValid | mHostTimeValid
+        var flags2: AudioUnitRenderActionFlags = []
+        let stn = AudioUnitRender(au, &flags2, &ts2, UInt32(frames), renderEl, raw.assumingMemoryBound(to: AudioBufferList.self))
+        print(label, "RENDER-with-ts", stn)
+        let stnil = AudioUnitRender(au, nil, nil, UInt32(frames), renderEl, raw.assumingMemoryBound(to: AudioBufferList.self))
+        print(label, "RENDER-nil-ts", stnil)
+    }
     if st != noErr {
         var last: OSStatus = 0
         sz = UInt32(MemoryLayout<OSStatus>.size)
