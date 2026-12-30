@@ -83,6 +83,11 @@ jobs:
           # install there too
           mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
           cp -R dist/JamJar.component "$HOME/Library/Audio/Plug-Ins/Components/"
+          # macOS caches the Audio Component DB - lsregister -f is what made
+          # the unit visible on real hardware (macOS 15.7, install-au.sh);
+          # without it the registrar respawn alone never finds it.
+          LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+          [[ -x $LSREG ]] && "$LSREG" -f "$HOME/Library/Audio/Plug-Ins/Components/JamJar.component"
           # CoreAudio does not rescan mid-session on its own - make it:
           # delete the AU cache, run the registrar binary wherever this OS
           # keeps it (the XPC path moved in a 2026 update), and kill the
