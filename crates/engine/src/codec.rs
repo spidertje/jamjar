@@ -92,6 +92,30 @@ impl Default for Codec {
     }
 }
 
+/// Single-fold-frame decoder for the rehearsal tape: fold payloads are one
+/// raw Opus 20 ms frame each (LIVE-WIRE), not interval blobs, so the tape
+/// writer on the hub needs a frame-at-a-time path. Decode-only: the hub
+/// never re-encodes anyone's audio.
+pub struct LiveCodec {
+    dec: opus::Decoder,
+}
+
+impl LiveCodec {
+    pub fn new() -> Result<Self, CodecError> {
+        let dec = opus::Decoder::new(crate::proto::SR, opus::Channels::Mono)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { dec })
+    }
+
+    /// Decode one fold frame into `out` (>= FRAME_SAMPLES usable). Returns
+    /// the sample count written (960 for a full 20 ms frame).
+    pub fn decode_frame(&mut self, in_buf: &[u8], out: &mut [f32]) -> Result<usize, CodecError> {
+        self.dec
+            .decode_float(in_buf, out, false)
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

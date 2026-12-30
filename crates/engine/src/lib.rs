@@ -11,6 +11,7 @@ pub mod names;
 pub mod proto;
 pub mod resample;
 pub mod stems;
+pub mod tape;
 pub mod wav;
 
 pub use clock::Grid;

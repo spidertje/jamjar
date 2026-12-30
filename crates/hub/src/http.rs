@@ -277,7 +277,23 @@ pub async fn route(
         "/api/mix" => load_mix(hub, query),
         p if p.starts_with("/api/session/") => tape_api(hub, &p["/api/session/".len()..]),
         "/join" => join_page(query),
-        "/jam" => (200, "text/html; charset=utf-8", JAMPAGE.as_bytes().to_vec()),
+        "/jam" => {
+            let mut page = JAMPAGE.as_bytes().to_vec();
+            if hub.live_tape {
+                // equal-length swap: a tape hub never says "nothing is
+                // recorded" - consent starts with the card
+                let mut i = 0;
+                while i + 19 <= page.len() {
+                    if &page[i..i + 19] == b"nothing is recorded" {
+                        page[i..i + 19].copy_from_slice(b"a tape will be kept");
+                        i += 19;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            (200, "text/html; charset=utf-8", page)
+        }
         "/jam.js" => (
             200,
             "text/javascript; charset=utf-8",
@@ -399,6 +415,7 @@ async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
         "now_millis": now_millis(),
         "live": live,
         "mode": if hub.jam { "jam" } else if hub.both { "both" } else { "grid" },
+        "live_tape": hub.live_tape,
         "grid": grid,
         "sessions": sessions,
         "ws_addr": ws_hint,
@@ -855,6 +872,7 @@ async fn admin(
                         name,
                         hub.jam,
                         hub.both,
+                        hub.live_tape,
                     );
                     if hub.tg.is_some() {
                         let body = links
@@ -924,8 +942,15 @@ async fn admin(
                 );
             };
             let hours = ((exp.saturating_sub(crate::now_millis())) / 3_600_000).max(1);
-            let links =
-                crate::invite_links(&hub.public_url, ws_hint, code, &name, hub.jam, hub.both);
+            let links = crate::invite_links(
+                &hub.public_url,
+                ws_hint,
+                code,
+                &name,
+                hub.jam,
+                hub.both,
+                hub.live_tape,
+            );
             let (subject, text) = crate::invite_mail(&name, &links, hours);
             // provider POST on a helper thread; the wait runs off-executor
             // so a slow mail service can never stall the jam runtime
@@ -1641,7 +1666,8 @@ function render(st){
  if(st.live){
   const p=st.live.players||[];
   live.innerHTML=`<div class="card live" style="margin-bottom:16px">
-   <div class="name">this jam is live <span class="badge">live</span></div>
+   <div class="name">this jam is live <span class="badge">live</span>${st.live_tape?' <span class="badge" style="background:#e5484d;color:#fff">REC</span>':''}</div>
+   ${st.live_tape?'<div class="meta">rehearsal tape is on \u00b7 this jam will be kept as a rough multitrack</div>':''}
    <div class="meta">${p.length} player${p.length===1?'':'s'} in the room right now \u00b7 ${st.live.intervals} loops recorded</div>
    ${p.length?`<div class="chips">${p.map(x=>`<span class="chip"><span class="dot"></span>${esc(x)}<button class="needs-host" title="remove from session" onclick="kickPlayer('${esc(x)}')">remove</button></span>`).join('')}</div>`:''}
    <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}">download recording (.zip)</a>
@@ -1864,6 +1890,7 @@ mod ui_tests {
             "https://jam.example".into(),
             false,
             false,
+            false,
         )
         .unwrap();
         let (status, _) = post(
@@ -1908,15 +1935,39 @@ mod ui_tests {
 
     #[test]
     fn invite_links_both_hubs_offer_both_rooms() {
-        let one = crate::invite_links("https://jam.test", "1.2.3.4:9", "c1", "sax", false, false);
+        let one = crate::invite_links(
+            "https://jam.test",
+            "1.2.3.4:9",
+            "c1",
+            "sax",
+            false,
+            false,
+            false,
+        );
         assert_eq!(one.len(), 1, "grid hub: one honest link");
-        let jam = crate::invite_links("https://jam.test", "1.2.3.4:9", "c1", "sax", true, false);
+        let jam = crate::invite_links(
+            "https://jam.test",
+            "1.2.3.4:9",
+            "c1",
+            "sax",
+            true,
+            false,
+            false,
+        );
         assert_eq!(jam.len(), 1, "jam hub: one honest link");
         assert!(
             !jam[0].1.contains("m="),
             "single-mode hubs need no picker param"
         );
-        let both = crate::invite_links("https://jam.test", "1.2.3.4:9", "c1", "sax", false, true);
+        let both = crate::invite_links(
+            "https://jam.test",
+            "1.2.3.4:9",
+            "c1",
+            "sax",
+            false,
+            true,
+            false,
+        );
         assert_eq!(both.len(), 2);
         assert!(
             both[0].1.contains("/jam?") && both[0].1.contains("&m=jam"),
@@ -1970,6 +2021,7 @@ mod ui_tests {
                 api: format!("http://127.0.0.1:{port}"),
             }),
             "https://jam.example".into(),
+            false,
             false,
             false,
         )

@@ -39,6 +39,12 @@ let liveKey = null, ourSalt = null, liveSeq = 0n;
 let liveSent = 0, liveHeard = 0;
 let liveFifo = new Float32Array(0);
 let liveChain = Promise.resolve();
+// rehearsal tape: our own capture, hub-stamped, JTP1 chunks (LIVE-MODE.md)
+let tapeClaim = null, tapeOn = false, tapeLog = [];
+let tapeAnchor = { u: 0, p: 0 };
+function tapeNowMs() {
+  return Math.round((tapeAnchor.u + (Date.now() - tapeAnchor.p) / 1000) * 1000);
+}
 const liveSrc = new Map();  // salt key -> fold source
 const saltKey = (u) => u.join('.');
 
@@ -87,12 +93,17 @@ async function join() {
     if (typeof ev.data === 'string') {
       const m = JSON.parse(ev.data);
       if (m.type === 'welcome') onWelcome(m);
-      else if (m.type === 'pong')
+      else if (m.type === 'pong') {
         pongs.push({ t0: m.t0, t1: m.t1, t2: m.t2, t3: Date.now() / 1000 });
+        // best guess of the hub clock: t1 plus half the round trip
+        tapeAnchor = { u: m.t1 + (Date.now() / 1000 - m.t0) / 2, p: Date.now() };
+      }
       else if (m.type === 'room_stats') drawNet(m.players);
       else if (m.type === 'error') st.textContent = 'hub says: ' + m.why;
       else if (m.type === 'kick') st.textContent = 'kicked: ' + (m.why || '');
       else if (m.type === 'live_roster') liveRoster(m.peers);
+      else if (m.type === 'tape_ready') tapeReady();
+      else if (m.type === 'tape_error') tapeRefused(m.why);
     } else if (MODE === 'jam') {
       liveIn(new Uint8Array(ev.data));
     } else if (started) {
@@ -490,8 +501,17 @@ async function startLive(m) {
     drawLive();
   });
   ws.send(JSON.stringify({ type: 'live_salt', salt: Array.from(ourSalt) }));
+  if (m.live_tape) {
+    tapeClaim = m.live_tape;
+    // provisional: our clock stands in until the first pong refines it
+    tapeAnchor = { u: Date.now() / 1000, p: Date.now() };
+    ws.send(JSON.stringify({
+      type: 'tape_open', session: tapeClaim.session, token: tapeClaim.token }));
+    setInterval(tapeFlush, 3000);
+  }
   st.textContent = 'in the fold as ' + NAME + (TONE ? ' [test tone]' : '') +
-    ' \u2014 live, nothing recorded, expect ~60 ms';
+    (tapeClaim ? ' \u2014 live, a tape is kept, expect ~60 ms'
+               : ' \u2014 live, nothing recorded, expect ~60 ms');
   setInterval(pumpNet, 5000);
   drawLive();
   try { startCapture(); } catch (e) { micDenied(e); }
@@ -510,10 +530,73 @@ function liveFifoPush(chunk) {
     let opus;
     try { jam.setBitrate(bitrate); opus = jam.liveEncode(frame); }
     catch (e) { console.warn('live encode', e); continue; }
+    if (tapeOn && tapeLog.length < 1500)
+      tapeLog.push({ h: tapeNowMs(), o: new Uint8Array(opus) });
     liveChain = liveChain.then(() => liveSend(opus));
   }
   liveFifo = liveFifo.slice(off);
 }
+
+// --- rehearsal tape: JTP1 chunks over the same socket (never relayed)
+function tapeChunk(recs) {
+  let n = 8;
+  for (const r of recs) n += 10 + r.o.length;
+  const b = new Uint8Array(n);
+  b.set([0x4a, 0x54, 0x50, 0x31], 0); // "JTP1"
+  const dv = new DataView(b.buffer);
+  dv.setUint16(4, recs.length, false);
+  let p = 6;
+  for (const r of recs) {
+    dv.setBigUint64(p, BigInt(r.h), false);
+    dv.setUint16(p + 8, r.o.length, false);
+    b.set(r.o, p + 10);
+    p += 10 + r.o.length;
+  }
+  return b.buffer;
+}
+
+function tapeFlush() {
+  if (!tapeOn || !tapeLog.length || !ws || ws.readyState !== 1) return;
+  while (tapeLog.length) ws.send(tapeChunk(tapeLog.splice(0, 480)));
+}
+
+function tapeReady() {
+  tapeOn = true;
+  if (document.getElementById('rectag')) return;
+  const b = document.createElement('span');
+  b.id = 'rectag';
+  b.textContent = 'REC';
+  b.style.cssText = 'background:#e5484d;color:#fff;font-weight:700;' +
+    'padding:1px 7px;border-radius:6px;margin-right:6px';
+  st.parentNode.insertBefore(b, st);
+}
+
+function tapeRefused(why) {
+  tapeClaim = null;
+  tapeOn = false;
+  tapeLog = [];
+  console.warn('tape:', why);
+}
+
+// tiny hook for tools/tape_e2e.py (and nothing else): report the lane,
+// or push synthetic tone frames through the real encoder + upload path
+window.jamTape = {
+  on: () => tapeOn,
+  anchor: () => JSON.stringify(tapeAnchor),
+  push: (n, step) => {
+    if (!tapeOn) return 'not-ready';
+    jam.setBitrate(bitrate);
+    for (let i = 0; i < n; i++) {
+      const f = new Float32Array(960);
+      for (let k = 0; k < 960; k++)
+        f[k] = 0.4 * Math.sin(2 * Math.PI * 440 * k / 48000);
+      const o = jam.liveEncode(f);
+      tapeLog.push({ h: tapeNowMs() + (i + 1) * step, o: new Uint8Array(o) });
+    }
+    tapeFlush();
+    return 'sent';
+  },
+};
 
 async function liveSend(payload) {
   if (!ws || ws.readyState !== 1) return;

@@ -35,6 +35,12 @@ pub enum Msg {
         /// never see the room token, so the key cannot be derived from it.
         #[serde(default)]
         live_key: String,
+        /// rehearsal tape (hub `--live-tape`, fold rooms): session dir name
+        /// plus a capability token bound to (session, this member). It lets
+        /// that one member stream its own capture chunks, nothing else.
+        /// Absent means no tape: "nothing is recorded" stays true.
+        #[serde(default)]
+        live_tape: Option<LiveTape>,
     },
     Ping {
         t0: f64, // client local clock (s)
@@ -78,6 +84,28 @@ pub enum Msg {
     LiveRoster {
         peers: Vec<LivePeer>,
     },
+    /// fold tape: claim the upload lane with the capability from
+    /// `Welcome.live_tape`; the hub answers `TapeReady` or `TapeError`.
+    TapeOpen {
+        session: String,
+        token: String,
+    },
+    TapeReady {
+        session: String,
+    },
+    /// fold tape: no more chunks; the hub finalizes this member's wav.
+    TapeClosed {},
+    /// fold tape: refusal (bad capability, wrong session, caps exceeded).
+    TapeError {
+        why: String,
+    },
+}
+
+/// Rehearsal-tape announcement carried in `Welcome` for fold members.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTape {
+    pub session: String,
+    pub token: String,
 }
 
 /// One live sender's identity for the fold roster.

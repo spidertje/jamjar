@@ -21,6 +21,7 @@ const GREEN: Color32 = Color32::from_rgb(63, 185, 80);
 const PINK: Color32 = Color32::from_rgb(247, 120, 186);
 const YELLOW: Color32 = Color32::from_rgb(210, 153, 34);
 const RED: Color32 = Color32::from_rgb(248, 81, 73);
+const RED: Color32 = Color32::from_rgb(248, 81, 73);
 
 fn rtt_color(ms: f64) -> Color32 {
     if !ms.is_finite() {
@@ -302,11 +303,16 @@ impl App {
         let bloom = sess.snap.bloom.load(Ordering::Relaxed);
         ui.add_space(10.0);
         ui.separator();
+        let taped = *sess.snap.tape.lock().unwrap();
         ui.label(
-            egui::RichText::new("LIVE FOLD - nothing is recorded")
-                .strong()
-                .color(YELLOW)
-                .size(12.0),
+            egui::RichText::new(if taped {
+                "LIVE FOLD - REC: a rehearsal tape is kept"
+            } else {
+                "LIVE FOLD - nothing is recorded"
+            })
+            .strong()
+            .color(if taped { RED } else { YELLOW })
+            .size(12.0),
         );
         if rows.is_empty() {
             ui.label(

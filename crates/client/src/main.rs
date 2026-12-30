@@ -25,8 +25,8 @@ use jamjar_engine::{
     clocksync::{estimate, Sample as PingSample},
     codec::Codec,
     frame,
-    proto::{valid_grid, Msg},
-    Grid,
+    proto::{valid_grid, LiveTape, Msg},
+    tape, Grid,
 };
 use jamjar_live::{Opener, Seal, FRAME_SAMPLES, HDR, TAG, V};
 use jamjar_play::{
@@ -202,8 +202,8 @@ fn main() -> Result<(), String> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
 
     // ---------- connect + join + clock-sync ----------
-    let (bpm, bpi, t0_millis, bitrate, mode, live_key, sync, mut sink, mut src) =
-        rt.block_on(async {
+    let (bpm, bpi, t0_millis, bitrate, mode, live_key, live_tape, sync, mut sink, mut src) = rt
+        .block_on(async {
             use tokio_tungstenite::connect_async;
             use tokio_tungstenite::tungstenite::Message;
             let (ws, _) = match &args.ca {
@@ -232,7 +232,7 @@ fn main() -> Result<(), String> {
             sink.send(Message::text(serde_json::to_string(&join).unwrap()))
                 .await
                 .map_err(|e| e.to_string())?;
-            let (bpm, bpi, t0_millis, bitrate, mode, live_key) = match src.next().await {
+            let (bpm, bpi, t0_millis, bitrate, mode, live_key, live_tape) = match src.next().await {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<Msg>(&t) {
                     Ok(Msg::Welcome {
                         bpm,
@@ -241,8 +241,9 @@ fn main() -> Result<(), String> {
                         bitrate,
                         mode,
                         live_key,
+                        live_tape,
                         ..
-                    }) => (bpm, bpi, t0_millis, bitrate, mode, live_key),
+                    }) => (bpm, bpi, t0_millis, bitrate, mode, live_key, live_tape),
                     Ok(Msg::Error { why }) => return Err(why),
                     _ => return Err("unexpected welcome".into()),
                 },
@@ -273,7 +274,7 @@ fn main() -> Result<(), String> {
             }
             let sync = estimate(&samples).ok_or("no pong samples")?;
             Ok::<_, String>((
-                bpm, bpi, t0_millis, bitrate, mode, live_key, sync, sink, src,
+                bpm, bpi, t0_millis, bitrate, mode, live_key, live_tape, sync, sink, src,
             ))
         })?;
 
@@ -281,7 +282,8 @@ fn main() -> Result<(), String> {
     if mode == "jam" {
         let key = parse_hex_key(&live_key)?;
         return rt.block_on(run_live(
-            &args, key, bitrate, sink, src, in_dev, in_cfg, in_fmt, out_dev, out_cfg, out_fmt,
+            &args, key, bitrate, live_tape, sink, src, in_dev, in_cfg, in_fmt, out_dev, out_cfg,
+            out_fmt,
         ));
     }
 
@@ -568,6 +570,7 @@ async fn run_live<S, R>(
     args: &Args,
     key: [u8; 32],
     bitrate: u32,
+    tape: Option<LiveTape>,
     mut sink: S,
     mut src: R,
     in_dev: cpal::Device,
@@ -709,6 +712,26 @@ where
         if args.live_ws { "websockets" } else { "udp" }
     );
 
+    // rehearsal tape: our own capture rides this same socket as JTP1
+    // chunks, stamped on the hub clock (re-anchored on every Pong, so the
+    // stamp error is bounded by RTT, not by drift)
+    let mut tape_open = false; // we asked
+    let mut tape_ready = false; // the hub granted the lane
+    let mut tape_log: Vec<tape::Rec> = Vec::new();
+    let mut tape_anchor = (Instant::now(), unix_secs());
+    if let Some(tp) = &tape {
+        sink.send(Message::text(
+            serde_json::to_string(&Msg::TapeOpen {
+                session: tp.session.clone(),
+                token: tp.token.clone(),
+            })
+            .unwrap(),
+        ))
+        .await
+        .ok();
+        tape_open = true;
+    }
+
     let mut openers: std::collections::HashMap<[u8; 4], Opener> = std::collections::HashMap::new();
     let started = Instant::now();
     let mut sent_total = 0u64;
@@ -734,6 +757,13 @@ where
                 let frames = la.lock().unwrap().take_capture();
                 for f in frames {
                     let Ok(n) = enc.encode_float(&f, &mut encbuf) else { continue };
+                    if tape_open && tape_ready && tape_log.len() < 1500 {
+                        tape_log.push(tape::Rec {
+                            hub_ms: ((tape_anchor.1 + tape_anchor.0.elapsed().as_secs_f64())
+                                * 1000.0) as u64,
+                            opus: encbuf[..n].to_vec(),
+                        });
+                    }
                     let pkt = seal.seal(&encbuf[..n]);
                     let ok = if args.live_ws {
                         sink.send(Message::binary(pkt)).await.is_ok()
@@ -782,11 +812,25 @@ where
                                     let who: Vec<&str> = named.iter().map(|(n, _)| n.as_str()).collect();
                                     eprintln!("fold: {} source(s): [{}]", named.len(), who.join(", "));
                                 }
-                                Msg::Pong { t0, .. } => {
+                                Msg::Pong { t0, t1, .. } => {
                                     let r = (unix_secs() - t0) * 1000.0;
                                     if (0.0..30_000.0).contains(&r) {
                                         rtt_ms = r;
                                     }
+                                    // best local guess of the hub clock now
+                                    tape_anchor = (Instant::now(), t1 + r / 2000.0);
+                                }
+                                Msg::TapeReady { .. } => {
+                                    tape_ready = true;
+                                    eprintln!(
+                                        "REC: this hub keeps a rehearsal tape of the fold"
+                                    );
+                                }
+                                Msg::TapeError { why } => {
+                                    tape_open = false;
+                                    tape_ready = false;
+                                    tape_log.clear();
+                                    eprintln!("tape refused: {why}");
                                 }
                                 Msg::RoomStats { players } => {
                                     let bad: Vec<String> = players
@@ -826,6 +870,12 @@ where
                 ))
                 .await
                 .ok();
+                if tape_open && tape_ready && !tape_log.is_empty() {
+                    let recs = std::mem::take(&mut tape_log);
+                    sink.send(Message::binary(tape::write_chunk(&recs)))
+                        .await
+                        .ok();
+                }
             }
             _ = report.tick() => {
                 let (fill, jit, bloomed, sources, target) = la.lock().unwrap().peek();

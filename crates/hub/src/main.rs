@@ -7,12 +7,12 @@
 
 use futures_util::{SinkExt, StreamExt};
 use jamjar_engine::{
-    codec::Codec,
+    codec::{Codec, LiveCodec},
     frame::{self, KIND_UP},
     names::valid_name,
-    proto::{valid_grid, LivePeer, Msg, PlayerNet},
+    proto::{valid_grid, LivePeer, LiveTape, Msg, PlayerNet},
     stems::StemWriter,
-    Grid,
+    tape, Grid,
 };
 use std::io;
 use std::pin::Pin;
@@ -168,6 +168,13 @@ struct Hub {
     udp: std::sync::OnceLock<Arc<tokio::net::UdpSocket>>,
     /// fold room key: random per boot, handed to members in Welcome
     live_key: [u8; 32],
+    /// `--live-tape`: fold rooms keep a rehearsal tape (docs/LIVE-MODE.md)
+    live_tape: bool,
+    /// active tape session (born with the first fold join, rotated when
+    /// the room empties)
+    tape: Mutex<Option<TapeState>>,
+    /// writer lane (None when no tape is kept)
+    tape_tx: Option<Arc<std::sync::mpsc::Sender<TapeCmd>>>,
 }
 
 #[derive(Default)]
@@ -198,6 +205,294 @@ impl Hub {
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         let msg = serde_json::to_string(&Msg::LiveRoster { peers }).unwrap();
         self.room.lock().await.tx.send(Message::text(msg)).ok();
+    }
+}
+
+/// The rehearsal tape in progress (hub `--live-tape`, fold rooms only).
+/// One session at a time: born when a fold member joins, rotated when the
+/// room goes empty, so every jam gets its own folder like the grid does.
+pub(crate) struct TapeState {
+    session: String,
+    started_ms: u64,
+}
+
+/// Commands for the tape writer thread: decoding, placement and file I/O
+/// live there, off the async runtime (same law as the grid stems).
+pub(crate) enum TapeCmd {
+    Open {
+        session: String,
+        started_ms: u64,
+        name: String,
+    },
+    Chunk {
+        session: String,
+        name: String,
+        recs: Vec<tape::Rec>,
+    },
+    /// one member is done: patch its wav header sizes
+    Close { session: String, name: String },
+    /// the room went empty: finalize every file, forget the session
+    CloseSession { session: String },
+}
+
+/// per-member tape ceiling: 2 hours of slots
+const TAPE_MAX_SLOTS: i64 = 2 * 3600 * 50;
+
+/// PCM16 mono 48 kHz WAV header.
+fn wav_header(data_len: u32) -> [u8; 44] {
+    let mut h = [0u8; 44];
+    h[..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&(data_len + 36).to_le_bytes());
+    h[8..12].copy_from_slice(b"WAVE");
+    h[12..16].copy_from_slice(b"fmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    h[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+    h[24..28].copy_from_slice(&48000u32.to_le_bytes());
+    h[28..32].copy_from_slice(&96000u32.to_le_bytes()); // byte rate
+    h[32..34].copy_from_slice(&2u16.to_le_bytes());
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&data_len.to_le_bytes());
+    h
+}
+
+struct TapeFile {
+    f: std::fs::File,
+    max_slot: i64,
+}
+
+impl TapeFile {
+    /// place one decoded 20 ms frame at its absolute slot. Gaps stay
+    /// silence, half-slot collisions resolve last-write: never a
+    /// left-shift, the same law the grid stems obey.
+    fn put(&mut self, slot: i64, pcm: &[f32]) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        if !(0..=TAPE_MAX_SLOTS).contains(&slot) {
+            return Ok(());
+        }
+        if slot > self.max_slot + 1 {
+            // pad the hole with silence, in bounded chunks
+            let mut gap = (slot - self.max_slot - 1) as u64 * 1920;
+            let zeros = [0u8; 8192];
+            while gap > 0 {
+                let n = std::cmp::min(gap as usize, zeros.len());
+                self.f.write_all(&zeros[..n])?;
+                gap -= n as u64;
+            }
+        }
+        let mut bytes = [0u8; 960 * 2];
+        for (i, s) in pcm.iter().take(960).enumerate() {
+            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        self.f.seek(SeekFrom::Start(44 + slot as u64 * 1920))?;
+        self.f.write_all(&bytes)?;
+        self.max_slot = std::cmp::max(self.max_slot, slot);
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let data_len = ((self.max_slot + 1).max(0) as u64 * 1920).min(u32::MAX as u64) as u32;
+        self.f.seek(SeekFrom::Start(4))?;
+        self.f.write_all(&(data_len + 36).to_le_bytes())?;
+        self.f.seek(SeekFrom::Start(40))?;
+        self.f.write_all(&data_len.to_le_bytes())?;
+        self.f.flush()
+    }
+}
+
+/// Capability binding a member to ITS OWN tape lane: SHA-256 over the
+/// secret fold key and terminated, unambiguous fields; 128 bits travel
+/// as hex in `Welcome.live_tape` and back in `TapeOpen`.
+fn tape_cap(key: &[u8; 32], session: &str, name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(key);
+    h.update([0u8]);
+    h.update(session.as_bytes());
+    h.update([0u8]);
+    h.update(name.as_bytes());
+    h.finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Writer thread: owns the file handles and one Opus decoder per member.
+fn tape_writer(rx: std::sync::mpsc::Receiver<TapeCmd>, dir: String) {
+    use std::collections::HashMap;
+    let mut files: HashMap<(String, String), TapeFile> = HashMap::new();
+    let mut started: HashMap<String, u64> = HashMap::new();
+    let mut codecs: HashMap<String, LiveCodec> = HashMap::new();
+    let mut pcm = [0f32; 1920];
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            TapeCmd::Open {
+                session,
+                started_ms,
+                name,
+            } => {
+                started.insert(session.clone(), started_ms);
+                if files.contains_key(&(session.clone(), name.clone())) {
+                    continue; // resume: keep the handle and its slots
+                }
+                let path = std::path::Path::new(&dir)
+                    .join(&session)
+                    .join(&name)
+                    .join("tape.wav");
+                if let Some(p) = path.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let open = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path);
+                match open {
+                    Ok(mut f) => {
+                        use std::io::Write;
+                        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                        if len < 44 {
+                            let _ = f.write_all(&wav_header(0));
+                        }
+                        let max_slot = if len > 44 {
+                            ((len - 44) / 1920) as i64 - 1
+                        } else {
+                            -1
+                        };
+                        files.insert((session, name), TapeFile { f, max_slot });
+                    }
+                    Err(e) => eprintln!("tape open {}: {e}", path.display()),
+                }
+            }
+            TapeCmd::Chunk {
+                session,
+                name,
+                recs,
+            } => {
+                let t0 = match started.get(&session) {
+                    Some(t) => *t,
+                    None => continue, // a rotated session: drop late chunks
+                };
+                for r in recs {
+                    let slot = match tape::slot_of(r.hub_ms, t0) {
+                        Some(s) => s,
+                        None => continue,
+                    };
+                    let codec = match codecs.entry(name.clone()) {
+                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(v) => match LiveCodec::new() {
+                            Ok(c) => v.insert(c),
+                            Err(_) => continue,
+                        },
+                    };
+                    let n = match codec.decode_frame(&r.opus, &mut pcm) {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    if let Some(tf) = files.get_mut(&(session.clone(), name.clone())) {
+                        if let Err(e) = tf.put(slot, &pcm[..n]) {
+                            eprintln!("tape write {name}: {e}");
+                        }
+                    }
+                }
+            }
+            TapeCmd::Close { session, name } => {
+                if let Some(mut tf) = files.remove(&(session, name)) {
+                    let _ = tf.finalize();
+                }
+            }
+            TapeCmd::CloseSession { session } => {
+                let keys: Vec<_> = files
+                    .keys()
+                    .filter(|(s, _)| s == &session)
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    if let Some(mut tf) = files.remove(&k) {
+                        let _ = tf.finalize();
+                        println!("tape kept: {}/{}.wav", k.0, k.1);
+                    }
+                }
+                started.remove(&session);
+            }
+        }
+    }
+}
+
+impl Hub {
+    /// Announce the tape session to a fold member (creating it when the
+    /// first one joins). The token binds (session, this name): a member
+    /// may stream its own capture and nothing else.
+    async fn tape_begin(&self, name: &str) -> Option<LiveTape> {
+        if !self.live_tape {
+            return None;
+        }
+        let mut t = self.tape.lock().await;
+        let (session, started_ms) = match t.as_ref() {
+            Some(st) => (st.session.clone(), st.started_ms),
+            None => {
+                let st = TapeState {
+                    // millis: two jams inside the same second still get
+                    // distinct folders
+                    session: format!("live-{}", now_millis()),
+                    started_ms: now_millis(),
+                };
+                let out = (st.session.clone(), st.started_ms);
+                *t = Some(st);
+                out
+            }
+        };
+        let sdir = std::path::Path::new(&self.dir).join(&session);
+        if let Err(e) = std::fs::create_dir_all(&sdir) {
+            eprintln!("tape dir: {e}");
+            return None;
+        }
+        // session.json: the tape page reads mode "live" from here. The
+        // players list is informational; tape truth is the dirs with wavs.
+        let mut players: Vec<String> = std::fs::read_to_string(sdir.join("session.json"))
+            .ok()
+            .and_then(|s| {
+                serde_json::from_str::<serde_json::Value>(&s)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("players").and_then(|p| p.as_array()).map(|a| {
+                            a.iter()
+                                .filter_map(|p| p.as_str().map(String::from))
+                                .collect()
+                        })
+                    })
+            })
+            .unwrap_or_default();
+        if !players.iter().any(|p| p == name) {
+            players.push(name.to_string());
+        }
+        let manifest = serde_json::json!({
+            "app": "jamjar", "version": 2, "mode": "live", "tape": true,
+            "started_millis": started_ms, "sample_rate": 48000,
+            "players": players,
+        });
+        std::fs::write(
+            sdir.join("session.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .ok();
+        if let Some(tx) = &self.tape_tx {
+            tx.send(TapeCmd::Open {
+                session: session.clone(),
+                started_ms,
+                name: name.to_string(),
+            })
+            .ok();
+        }
+        Some(LiveTape {
+            token: tape_cap(&self.live_key, &session, name),
+            session,
+        })
     }
 }
 
@@ -452,6 +747,7 @@ pub async fn run_with_modes(
         String::new(),
         jam,
         both,
+        false,
     )?;
     if jam || both {
         if let Ok(u) = tokio::net::UdpSocket::bind(local).await {
@@ -538,6 +834,7 @@ fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<
         String::new(),
         false,
         false,
+        false,
     )
 }
 
@@ -556,6 +853,7 @@ fn build_hub_tg(
     public_url: String,
     jam: bool,
     both: bool,
+    live_tape: bool,
 ) -> std::io::Result<Arc<Hub>> {
     std::fs::create_dir_all(dir)?;
     // grid starts at the next whole second after hub start
@@ -594,6 +892,16 @@ fn build_hub_tg(
             let mut k = [0u8; 32];
             getrandom::getrandom(&mut k).expect("getrandom");
             k
+        },
+        live_tape,
+        tape: Mutex::new(None),
+        tape_tx: if live_tape {
+            let (tx, rx) = std::sync::mpsc::channel::<TapeCmd>();
+            let wdir = dir.to_string();
+            std::thread::spawn(move || tape_writer(rx, wdir));
+            Some(Arc::new(tx))
+        } else {
+            None
         },
     }))
 }
@@ -673,6 +981,12 @@ where
     }
     hub.guard.ok(&ip);
 
+    // rehearsal tape: fold members learn (and claim) their tape lane here
+    let live_tape = if hub.fold_for(live) {
+        hub.tape_begin(&name).await
+    } else {
+        None
+    };
     let welcome = {
         let mut r = hub.room.lock().await;
         if r.players.len() >= MAX_PLAYERS {
@@ -710,6 +1024,7 @@ where
             } else {
                 String::new()
             },
+            live_tape,
         })
         .unwrap()
     };
@@ -722,6 +1037,9 @@ where
     println!("player joined: {name}");
 
     let mut codec = Codec::new().expect("opus");
+    // rehearsal-tape lane state for this connection
+    let mut tape_ok: Option<String> = None;
+    let mut tape_chunks = 0u64;
 
     loop {
         tokio::select! {
@@ -747,6 +1065,50 @@ where
                                         .or_default()
                                         .salt = Some(salt);
                                     hub.broadcast_roster().await;
+                                }
+                            }
+                            Ok(Msg::TapeOpen { session, token }) => {
+                                let ok = hub.live_tape
+                                    && hub.fold_for(live)
+                                    && hub.tape.lock().await.as_ref().is_some_and(|st| {
+                                        st.session == session
+                                    })
+                                    && ct_eq(&token, &tape_cap(&hub.live_key, &session, &name));
+                                let reply = if ok {
+                                    tape_ok = Some(session.clone());
+                                    tape_chunks = 0;
+                                    if let Some(tx) = &hub.tape_tx {
+                                        if let Some(st) = hub.tape.lock().await.as_ref() {
+                                            tx.send(TapeCmd::Open {
+                                                session: session.clone(),
+                                                started_ms: st.started_ms,
+                                                name: name.clone(),
+                                            })
+                                            .ok();
+                                        }
+                                    }
+                                    println!("tape lane open: {name} ({session})");
+                                    Msg::TapeReady { session }
+                                } else {
+                                    Msg::TapeError {
+                                        why: "this hub keeps no tape for you".into(),
+                                    }
+                                };
+                                send(
+                                    &mut sink,
+                                    Message::text(serde_json::to_string(&reply).unwrap()),
+                                )
+                                .await;
+                            }
+                            Ok(Msg::TapeClosed {}) => {
+                                if let Some(s) = tape_ok.take() {
+                                    if let Some(tx) = &hub.tape_tx {
+                                        tx.send(TapeCmd::Close {
+                                            session: s,
+                                            name: name.clone(),
+                                        })
+                                        .ok();
+                                    }
                                 }
                             }
                             Ok(Msg::Stats {
@@ -781,7 +1143,43 @@ where
                         }
                     }
                     Some(Ok(Message::Binary(b))) => {
-                        if hub.jam {
+                        if hub.fold_for(live) {
+                            if b.starts_with(tape::MAGIC) {
+                                // rehearsal-tape upload: never relayed; the
+                                // writer decodes and places it on disk
+                                let Some(session) = tape_ok.clone() else {
+                                    continue;
+                                };
+                                match tape::parse_chunk(&b) {
+                                    Ok(recs) => {
+                                        tape_chunks += 1;
+                                        if tape_chunks > 5000 {
+                                            tape_ok = None;
+                                            let why = Msg::TapeError {
+                                                why: "tape quota reached".into(),
+                                            };
+                                            send(&mut sink, Message::text(serde_json::to_string(&why).unwrap())).await;
+                                            continue;
+                                        }
+                                        if let Some(tx) = &hub.tape_tx {
+                                            tx.send(TapeCmd::Chunk {
+                                                session,
+                                                name: name.clone(),
+                                                recs,
+                                            })
+                                            .ok();
+                                        }
+                                    }
+                                    Err(why) => {
+                                        tape_ok = None;
+                                        let m = Msg::TapeError {
+                                            why: why.to_string(),
+                                        };
+                                        send(&mut sink, Message::text(serde_json::to_string(&m).unwrap())).await;
+                                    }
+                                }
+                                continue;
+                            }
                             // live fold packet (any carrier): blind relay.
                             // salt identifies the sender; clients skip their
                             // own salt, the hub never decrypts anything.
@@ -865,9 +1263,32 @@ where
         .unwrap();
         r.tx.send(Message::text(n)).ok();
     }
-    if hub.jam {
+    if let Some(s) = tape_ok.take() {
+        if let Some(tx) = &hub.tape_tx {
+            tx.send(TapeCmd::Close {
+                session: s,
+                name: name.clone(),
+            })
+            .ok();
+        }
+    }
+    if hub.jam || hub.both {
         hub.live.lock().await.remove(&name);
         hub.broadcast_roster().await;
+        // an empty room ends the tape session: the next jam gets a fresh
+        // folder, the way a new grid session does
+        let empty = hub.room.lock().await.players.is_empty();
+        if empty {
+            let mut t = hub.tape.lock().await;
+            if let Some(st) = t.take() {
+                if let Some(tx) = &hub.tape_tx {
+                    tx.send(TapeCmd::CloseSession {
+                        session: st.session,
+                    })
+                    .ok();
+                }
+            }
+        }
     }
     write_manifest(&hub);
     println!("player left: {name}");
@@ -1192,27 +1613,28 @@ pub fn invite_links(
     name: &str,
     jam: bool,
     both: bool,
+    live_tape: bool,
 ) -> Vec<(String, String)> {
     let base = format!("u={}&t={}&n={}", pct(ws_hint), code, pct(name));
     let abs = |path: &str, extra: &str| {
         format!("{}{}?{}{}", public.trim_end_matches('/'), path, base, extra)
     };
+    // a tape hub must never promise "nothing is recorded": consent first
+    let jam_label = if live_tape {
+        "\u{1F3B8} Jam live \u{2014} a tape will be kept"
+    } else {
+        "\u{1F3B8} Jam live \u{2014} nothing is recorded"
+    };
     if both {
         vec![
-            (
-                "\u{1F3B8} Jam live \u{2014} nothing is recorded".to_string(),
-                abs("/jam", "&m=jam"),
-            ),
+            (jam_label.to_string(), abs("/jam", "&m=jam")),
             (
                 "\u{1F399} Record a song \u{2014} your song is saved".to_string(),
                 abs("/join", "&m=record"),
             ),
         ]
     } else if jam {
-        vec![(
-            "\u{1F3B8} Jam live \u{2014} nothing is recorded".to_string(),
-            abs("/join", ""),
-        )]
+        vec![(jam_label.to_string(), abs("/join", ""))]
     } else {
         vec![("\u{1F399} Record a song".to_string(), abs("/join", ""))]
     }
@@ -1273,7 +1695,12 @@ fn main() -> std::io::Result<()> {
     let mut tls_opt: Option<bool> = None; // --self-signed / --insecure, last wins
     let mut jam_mode = false; // --mode jam: live fold room (docs/LIVE-WIRE.md)
     let mut both_mode = false; // --mode both: the web page picks fold or grid per join
-                               // container default knob: JAMJAR_MODE=grid|jam|both (--mode still wins)
+    let mut live_tape = false; // --live-tape: fold rooms keep a rehearsal tape
+                               // container knob: JAMJAR_LIVE_TAPE=1 (--live-tape still wins)
+    if let Ok(v) = std::env::var("JAMJAR_LIVE_TAPE") {
+        live_tape = v == "1" || v == "true" || v == "yes";
+    }
+    // container default knob: JAMJAR_MODE=grid|jam|both (--mode still wins)
     if let Ok(m) = std::env::var("JAMJAR_MODE") {
         match m.trim().to_ascii_lowercase().as_str() {
             "grid" | "" => {}
@@ -1391,6 +1818,7 @@ fn main() -> std::io::Result<()> {
                 }
             }
             "--self-signed" => tls_opt = Some(true),
+            "--live-tape" => live_tape = true,
             "--insecure" => tls_opt = Some(false),
             "--mail-api" => {
                 mail_api = args
@@ -1533,6 +1961,7 @@ fn main() -> std::io::Result<()> {
             public.clone(),
             jam_mode,
             both_mode,
+            live_tape,
         )?;
         if jam_mode || both_mode {
             // fold relay rides the same port over UDP; failure is not fatal,
@@ -1545,6 +1974,19 @@ fn main() -> std::io::Result<()> {
                     tokio::spawn(udp_relay(hub.clone(), u));
                 }
                 Err(e) => eprintln!("live fold: UDP bind failed ({e}); WS-carrier only"),
+            }
+        }
+        if live_tape {
+            if jam_mode || both_mode {
+                println!(
+                    "rehearsal tape: ON - fold jams are kept as rough stems \
+                     (cards and invites say 'a tape will be kept')"
+                );
+            } else {
+                eprintln!(
+                    "WARNING: --live-tape/JAMJAR_LIVE_TAPE set on a grid-only hub; \
+                     the rehearsal tape applies to fold rooms (--mode jam|both)"
+                );
             }
         }
         if let Some(h) = &http_addr {
@@ -1699,6 +2141,231 @@ mod tests {
             }
         }
         panic!("roster never reached {n} peers");
+    }
+
+    /// Rehearsal tape end-to-end: capability from Welcome, refusal on a
+    /// wrong one, chunk upload over the member's own WS, placed PCM16 wav
+    /// (holes stay silence), header finalized on close, session rotation.
+    #[tokio::test]
+    async fn live_tape_records_fold_captures() {
+        let dir = std::env::temp_dir().join(format!(
+            "jamjar-tape-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ds = dir.to_string_lossy().to_string();
+        let hub = build_hub_tg(
+            &ds,
+            "testtok",
+            120.0,
+            4,
+            96_000,
+            None,
+            None,
+            String::new(),
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        tokio::spawn(async move { serve_ws(listener, hub, None).await.unwrap() });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let host = addr.to_string();
+
+        // join fold: the welcome must carry the tape announcement
+        let (mut ws, _) = connect_async(format!("ws://{host}")).await.unwrap();
+        ws.send(Message::text(
+            serde_json::to_string(&Msg::Join {
+                room: "session".into(),
+                token: "testtok".into(),
+                name: "taper".into(),
+                live: true,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        let tape = loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(Msg::Welcome {
+                        live_tape: Some(tp),
+                        ..
+                    }) = serde_json::from_str::<Msg>(&t)
+                    {
+                        break tp;
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("closed before tape welcome"),
+            }
+        };
+        assert!(tape.session.starts_with("live-"));
+        let sdir = dir.join(&tape.session);
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(sdir.join("session.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["mode"], "live");
+        let started = manifest["started_millis"].as_u64().unwrap();
+
+        // a forged capability is refused
+        ws.send(Message::text(
+            serde_json::to_string(&Msg::TapeOpen {
+                session: tape.session.clone(),
+                token: "00".repeat(16),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        let got_error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(Ok(Message::Text(t))) = ws.next().await {
+                    if let Ok(m) = serde_json::from_str::<Msg>(&t) {
+                        if matches!(m, Msg::TapeError { .. }) {
+                            return true;
+                        }
+                        if matches!(m, Msg::TapeReady { .. }) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(got_error, "forged tape capability must be refused");
+
+        // the real one opens the lane
+        ws.send(Message::text(
+            serde_json::to_string(&Msg::TapeOpen {
+                session: tape.session.clone(),
+                token: tape.token.clone(),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                if let Ok(m) = serde_json::from_str::<Msg>(&t) {
+                    if matches!(m, Msg::TapeReady { .. }) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // three 20 ms frames at slots 0, 1 and 4: the hole must stay silence
+        let mut enc =
+            opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::LowDelay).unwrap();
+        enc.set_vbr(false).unwrap();
+        let mut ebuf = vec![0u8; 1275];
+        let mut frames = Vec::new();
+        for f in 0..3 {
+            let mut tone = vec![0f32; 960];
+            for (i, s) in tone.iter_mut().enumerate() {
+                *s = 0.4
+                    * ((i + f * 960) as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48000.0).sin();
+            }
+            let n = enc.encode_float(&tone, &mut ebuf).unwrap();
+            frames.push(ebuf[..n].to_vec());
+        }
+        let recs = vec![
+            tape::Rec {
+                hub_ms: started,
+                opus: frames[0].clone(),
+            },
+            tape::Rec {
+                hub_ms: started + 20,
+                opus: frames[1].clone(),
+            },
+            tape::Rec {
+                hub_ms: started + 80,
+                opus: frames[2].clone(),
+            },
+        ];
+        ws.send(Message::binary(tape::write_chunk(&recs)))
+            .await
+            .unwrap();
+
+        let wavp = sdir.join("taper").join("tape.wav");
+        let wav = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(m) = std::fs::metadata(&wavp) {
+                    if m.len() >= 44 + 5 * 1920 {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        wav.await.expect("tape.wav never filled to slot 4");
+
+        // close: the header gets its real sizes
+        ws.send(Message::text(
+            serde_json::to_string(&Msg::TapeClosed {}).unwrap(),
+        ))
+        .await
+        .unwrap();
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let b = std::fs::read(&wavp).unwrap_or_default();
+                if b.len() == 44 + 5 * 1920 && b[40..44] == (5 * 1920u32).to_le_bytes() {
+                    break b;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("tape header never finalized");
+        assert_eq!(&bytes[..4], b"RIFF");
+        let sample =
+            |i: usize| i16::from_le_bytes([bytes[44 + i * 2], bytes[44 + i * 2 + 1]]) as f32;
+        let loud = |slot: usize| (slot * 960..(slot + 1) * 960).any(|i| sample(i).abs() > 3000.0);
+        assert!(loud(0), "slot 0 must carry the uploaded tone");
+        assert!(loud(1), "slot 1 must carry the uploaded tone");
+        assert!(loud(4), "slot 4 must carry the uploaded tone");
+        let quiet = (2 * 960..4 * 960).all(|i| sample(i) == 0.0); // slots 2+3
+        assert!(quiet, "skipped slots must stay exact silence");
+
+        // leaving the room rotates the session: the next jam gets a new dir
+        drop(ws);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (mut ws2, _) = connect_async(format!("ws://{host}")).await.unwrap();
+        ws2.send(Message::text(
+            serde_json::to_string(&Msg::Join {
+                room: "session".into(),
+                token: "testtok".into(),
+                name: "taper2".into(),
+                live: true,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            match ws2.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(Msg::Welcome {
+                        live_tape: Some(tp),
+                        ..
+                    }) = serde_json::from_str::<Msg>(&t)
+                    {
+                        assert_ne!(tp.session, tape.session, "room-empty must rotate the tape");
+                        break;
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("closed before second welcome"),
+            }
+        }
     }
 
     /// LIVE fold end-to-end: WS signalling + UDP relay with learned

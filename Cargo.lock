@@ -858,6 +858,7 @@ dependencies = [
  "hound",
  "jamjar-engine",
  "jamjar-live",
+ "opus",
  "rcgen",
  "rustls",
  "rustls-pemfile",
