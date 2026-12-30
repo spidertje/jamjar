@@ -216,6 +216,15 @@ pub(crate) struct TapeState {
     started_ms: u64,
 }
 
+/// Where tape sessions live: siblings of the hub dir — exactly where the
+/// session browser, /preview and /bundle already look for recordings.
+fn tape_root(hub_dir: &str) -> std::path::PathBuf {
+    std::path::Path::new(hub_dir)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::Path::new(hub_dir).to_path_buf())
+}
+
 /// Commands for the tape writer thread: decoding, placement and file I/O
 /// live there, off the async runtime (same law as the grid stems).
 pub(crate) enum TapeCmd {
@@ -323,6 +332,7 @@ fn tape_cap(key: &[u8; 32], session: &str, name: &str) -> String {
 
 /// Writer thread: owns the file handles and one Opus decoder per member.
 fn tape_writer(rx: std::sync::mpsc::Receiver<TapeCmd>, dir: String) {
+    let dir = tape_root(&dir).to_string_lossy().to_string();
     use std::collections::HashMap;
     let mut files: HashMap<(String, String), TapeFile> = HashMap::new();
     let mut started: HashMap<String, u64> = HashMap::new();
@@ -447,7 +457,7 @@ impl Hub {
                 out
             }
         };
-        let sdir = std::path::Path::new(&self.dir).join(&session);
+        let sdir = tape_root(&self.dir).join(&session);
         if let Err(e) = std::fs::create_dir_all(&sdir) {
             eprintln!("tape dir: {e}");
             return None;
@@ -2156,10 +2166,10 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("room")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let ds = dir.to_string_lossy().to_string();
+        let ds = dir.join("room").to_string_lossy().to_string();
         let hub = build_hub_tg(
             &ds,
             "testtok",

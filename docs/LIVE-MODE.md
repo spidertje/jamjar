@@ -38,7 +38,9 @@ invites, and a hub that can't open or keep your audio.
   audio, running over **UDP beside the WS port** *and* the **WebSocket as
   a binary carrier** for browsers. `LiveSalt`/`LiveRoster` signalling
   binds learned UDP addresses to the salt, so a NAT rebind doesn't deafen
-  the room. `jam`-only hubs don't even create session directories.
+  the room. `jam`-only hubs don't even create session directories. With
+  `--live-tape` (or `JAMJAR_LIVE_TAPE=1`) it also keeps a rehearsal
+  tape — see below.
 * **Clients** — the TUI (`--live`, or `--live-ws` to force the carrier),
   the egui desktop app (UDP with WS fallback; fold panel with per-source
   buf/jitter and bloom reset; `--probe` verifies a jam room headless),
@@ -46,7 +48,9 @@ invites, and a hub that can't open or keep your audio.
   no install. All share `crates/live` (pure, wasm-safe).
 * **The selector (for humans, not admins)** — run the hub with
   `--mode both` and the join page is two big cards: *"Jam live — nothing
-  is recorded"* and *"Record a song — perfectly aligned, saved"*. One tap
+  is recorded"* and *"Record a song — perfectly aligned, saved"* —
+  unless the hub runs with `--live-tape`, when the first card honestly
+  says *"a tape will be kept"*. One tap
   each, plain words, nothing to configure. The choice rides `Join.live`;
   the hub still has the last word (`Welcome.mode`), so single-mode hubs
   keep working with one honest Join button. `/api/state` publishes the
@@ -77,6 +81,31 @@ defaults to `JJ_MODE=both`. Native clients *ask* for the fold (TUI
 a jam-only room folds everyone regardless, and the desktop's fold panel
 lights up there unchanged.
 
+## Keep the rehearsal tape (`--live-tape`)
+
+A fold jam is ephemeral by design — but rooms asked to hear yesterday's
+riff. `--live-tape` adds the smallest honest thing: **each member
+uploads its own capture** (the Opus frames it was already sending),
+stamped with a pong-anchored hub clock, and the hub lays them onto
+absolute 20 ms slots, one `tape.wav` per member. Wire contract:
+[LIVE-WIRE.md](LIVE-WIRE.md#the-tape-lane-live-tape-optional-off-by-default).
+
+* **Consent stays visible** — every join surface (cards, invites,
+  dashboard) swaps to "a tape will be kept", and a red **REC** badge
+  shows in the room while the lane is open.
+* **Privacy is unchanged in kind** — the hub stays blind to the fold;
+  it only ever receives what each member deliberately uploads, and the
+  per-lane capability token (SHA-256 over the session key) means one
+  member cannot write into another's tape.
+* **Alignment is rehearsal-grade** — stamps come from NTP-style pong
+  estimates, so expect tens of milliseconds of slop between members.
+  Gaps are silence, never a left-shift. For sample-accurate multitrack,
+  that is what grid mode is for — the bundle README says so too.
+* **Review and export** — the dashboard lists the session with a
+  *rehearsal tape* badge; `/tape/<session>` plays takes side by side;
+  `/bundle/<session>` zips stems + a summed `mixdown.wav` + README.
+* Sessions rotate when the room empties, so each jam is its own folder.
+
 ## Why this shape (and not WebTransport)
 
 The original spike proposed WebTransport (HTTP/3 datagrams) as the fold
@@ -106,6 +135,13 @@ arrival jitter); the desktop fold headless in both directions via
 `--probe` (two members over the loopback relay saw each other's rows,
 jit ~9–18 ms, bloom engaging under a starved silent device, exactly as
 designed).
+
+Verified for the tape: `tools/tape_e2e.py` — two real headless-Chrome
+members on a `both --live-tape` hub: consent copy, REC handshake, JTP1
+upload over the browser socket, hub placement of exactly 150 tone
+slots per member (holes stay exact silence), wav finalize, session
+rotation, and the serve side (`/api/session`, wav download, zip bundle
+with stems + mixdown).
 
 Remaining honest edges: the **speaker-side drain** (browser
 ScriptProcessor-era pull, desktop output) needs a live audio device —

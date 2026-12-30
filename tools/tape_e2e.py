@@ -56,7 +56,7 @@ def main():
     os.makedirs(DIR)
     hub = subprocess.Popen(
         ["/opt/data/jamjar/target/release/jamjar-hub", "--addr", WSA,
-         "--http", f"{HUB}:9794", "--dir", DIR, "--token", TOKEN,
+         "--http", f"{HUB}:9794", "--dir", DIR + "/room", "--token", TOKEN,
          "--mode", "both", "--live-tape", "--bpm", "120", "--bpi", "4",
          "--public-url", HTTP],
         stdout=open("/tmp/jjtape-hub.log", "wb"), stderr=subprocess.STDOUT)
@@ -143,6 +143,38 @@ def main():
         assert peak > 8000 and loud >= 145, f"{name}: tone missing ({peak}/{loud})"
         ok += 1
     assert ok == 2, "both members must have a tape.wav"
+
+    # 7) serve phase: the hub replays and bundles the live session
+    hub2 = subprocess.Popen(
+        ["/opt/data/jamjar/target/release/jamjar-hub", "--addr", WSA,
+         "--http", f"{HUB}:9794", "--dir", DIR + "/room", "--token", TOKEN,
+         "--mode", "both", "--bpm", "120", "--bpi", "4",
+         "--public-url", HTTP],
+        stdout=open("/tmp/jjtape-hub2.log", "wb"), stderr=subprocess.STDOUT)
+    try:
+        time.sleep(1.2)
+        sess = os.path.basename(sessions[0])
+        tj = json.loads(get(f"/api/session/{sess}").decode())
+        assert tj["mode"] == "live" and len(tj["players"]) == 2, tj
+        assert all(p["seconds"] > 5 for p in tj["players"]), tj
+        print("api/session live:", [f'{p["name"]}:{p["seconds"]:.1f}s' for p in tj["players"]])
+        wav = get(f"/api/session/{sess}/wav/taperA/tape")
+        assert len(wav) > 150 * 960 * 2 and wav[:4] == b"RIFF", len(wav)
+        print("wav fetch:", len(wav), "bytes")
+        zp = get(f"/bundle/{sess}")
+        assert zp[:2] == b"PK", "bundle is not a zip"
+        import io, zipfile
+        zf = zipfile.ZipFile(io.BytesIO(zp))
+        names = sorted(zf.namelist())
+        assert "session.json" in names and "README.txt" in names, names
+        assert "mixdown.wav" in names and "stems/taperA.wav" in names, names
+        with wave.open(io.BytesIO(zf.read("mixdown.wav"))) as mw:
+            assert mw.getnframes() >= 150 * 960, mw.getnframes()
+        print("bundle:", names, f"({len(zp)} bytes)")
+        page = get(f"/tape/{sess}").decode()
+        assert "tape.js" in page, "tape page missing"
+    finally:
+        hub2.kill()
     print("LIVE TAPE E2E: ALL OK")
 
 if __name__ == "__main__":

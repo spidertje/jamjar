@@ -257,6 +257,7 @@ async function boot() {
   if (!r.ok) { document.body.innerHTML = `<div class="wrap"><h1>no such session</h1>
     <p class="hint">${esc((await r.json().catch(() => ({}))).error || r.status)}</p></div>`; return; }
   S.sess = await r.json();
+  if (S.sess.mode === 'live') { renderLive(); return; }
   S.iv = S.sess.interval_seconds || 2.4;
   for (const p of S.sess.players) mix[p.name] = { gain: 0.9, mute: false, solo: false, runs: p.runs };
   notes = S.sess.notes || [];
@@ -318,8 +319,43 @@ async function boot() {
   });
 addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || !S.sess) return;
+  if (S.sess.mode === 'live') return; // live view owns its own audio elements
   if (e.code === 'Space') { e.preventDefault(); S.playing ? stop() : play(); }
   if (e.key === 'ArrowRight') seek(S.take + 1);
   if (e.key === 'ArrowLeft') seek(S.take - 1);
 });
+/* ---------- live rehearsal tape: one continuous take per member ---------- */
+function renderLive() {
+  const s = S.sess;
+  const when = s.started_millis ? new Date(s.started_millis).toLocaleString() : '';
+  const row = (p) => `
+    <div style="display:flex;align-items:center;gap:12px;margin:12px 0">
+      <span style="width:34px;height:34px;border-radius:50%;flex:none;
+        background:hsl(${hueOf(p.name)} 62% 58%);display:inline-flex;align-items:center;
+        justify-content:center;font-weight:700;color:#10131a">${esc(p.name[0].toUpperCase())}</span>
+      <div style="min-width:130px"><b>${esc(p.name)}</b>
+        <div style="color:var(--mu,#8b949e);font-size:12px">${fmtDur(p.seconds)} \u00b7 ${fmtSize(p.bytes)}</div></div>
+      <audio controls preload="none" style="flex:1"
+        src="/api/session/${encodeURIComponent(s.name)}/wav/${encodeURIComponent(p.name)}/tape"></audio>
+      <a href="/api/session/${encodeURIComponent(s.name)}/wav/${encodeURIComponent(p.name)}/tape"
+         download="${esc(p.name)}-tape.wav" style="white-space:nowrap">save</a>
+    </div>`;
+  document.body.innerHTML = `
+    <div style="max-width:780px;margin:0 auto;padding:26px 16px;color:var(--fg,#e6edf3)">
+      <h1 style="display:flex;align-items:center;gap:10px;font-size:22px">jamjar rehearsal tape
+        <span style="background:#e5484d;color:#fff;font-size:11px;font-weight:700;
+          padding:3px 9px;border-radius:7px">REC \u00b7 LIVE</span></h1>
+      <p style="color:var(--mu,#8b949e)">one continuous recording per member, laid onto the hub's
+      clock at 20&nbsp;ms resolution. Alignment is rehearsal-grade \u2014 gaps are silence, never
+      shifted. Row by row is great for review; for mixing, download the bundle (stems + mixdown).</p>
+      ${s.players.map(row).join('')}
+      <p style="margin-top:24px;display:flex;gap:14px;align-items:center">
+        <a href="/bundle/${encodeURIComponent(s.name)}"
+           style="background:#5b8def;color:#fff;padding:9px 16px;border-radius:9px;text-decoration:none">download bundle (.zip)</a>
+        <span style="color:var(--mu,#8b949e)">${when ? esc(when) + ' \u00b7 ' : ''}${s.players.length} track${s.players.length === 1 ? '' : 's'} \u00b7 ${fmtDur(s.seconds || 0)} \u00b7 ${fmtSize(s.bytes || 0)}</span>
+      </p>
+      <p><a href="/" style="color:var(--mu,#8b949e)">back to the hub</a></p>
+    </div>`;
+}
+
 boot();

@@ -128,6 +128,9 @@ nothing changes without the **host key**, stored only in your browser:
   backing track**: upload a WAV and it joins as the virtual band member
   `backing`, heard by everyone at the same bars and landing in the bundle
   as a stem — no more clicking along to a phone speaker.
+- **The rehearsal tape** — a hub with `--live-tape` also records live
+  fold jams: each member's own take, laid on the hub clock, playable
+  side by side and bundleable — consent and a REC badge everywhere.
 - **The tape** — every session opens at `/tape/<session>`: the real stems
   play back on the original grid in your browser, a timeline shows who was
   in the room take by take, you can solo/mute/**spotlight** while

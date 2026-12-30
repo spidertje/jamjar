@@ -74,6 +74,31 @@ unknown or whose tag fails is dropped silently and counted as
   buffer depth is a purely local display value.
 * Browser live frames ride WS as `Message::Binary(<packet>)`.
 
+## The tape lane (`--live-tape`, optional, off by default)
+
+When the hub keeps a rehearsal tape, each member also uploads **its own
+capture** so the room can review it afterwards. This does not touch the
+fold's cryptography — the hub still never sees anyone else's audio:
+
+* `Welcome.live_tape: {session, token}` — the hub announces the tape
+  session. `token = SHA-256(live_key, "tape" | session | name)`: a
+  capability derived from the session key that binds one member to its
+  own lane; the hub checks it per chunk and cannot read any audio.
+* `tape_open {session, token}` → hub: `tape_ready` (REC badge lights) or
+  `tape_error {why}` (lane full, forged cap, disk).
+* Upload frames ride the same WS as `Message::Binary(JTP1 chunk)`:
+  `JTP1 | u8 name_len | name | u64le started_ms | u16 n | (u64 hub_ms,
+  u16 len, opus frame) * n`. `hub_ms` is the sender's best guess of the
+  hub clock (re-anchored on every `Pong`); the writer places each frame
+  on absolute 20 ms slots, so a dropout stays **silence**, never a
+  left-shift. `tape_closed` flushes and finalizes the wav header.
+* On disk, beside the hub dir like any other session:
+  `live-<millis>/<member>/tape.wav` (PCM16 mono 48 kHz) + `session.json`
+  with `"mode": "live"`. `/tape/<session>` plays the takes side by side;
+  `/bundle/<session>` zips `stems/ + mixdown.wav + README.txt`.
+* The room-empty rule: when the last fold member leaves, the session
+  rotates — the next jam gets a fresh `live-<millis>` directory.
+
 ## Timing / delay lines
 
 Per remote source: a ring buffer fed by the net/decode thread, drained

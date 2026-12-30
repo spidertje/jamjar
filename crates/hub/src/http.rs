@@ -430,14 +430,28 @@ fn session_info(dir: &std::path::Path, name: &str, live: bool) -> Option<serde_j
         .ok()?
         .parse()
         .ok()?;
-    // players with at least one interval file on disk
+    // players with at least one interval file on disk (a live tape
+    // session instead holds one tape.wav per member)
+    let is_tape = manifest.get("mode").and_then(|m| m.as_str()) == Some("live");
     let mut players: Vec<String> = Vec::new();
     let mut intervals = 0u64;
     let mut bytes = 0u64;
+    let mut seconds = 0f64;
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
             if !p.is_dir() {
+                continue;
+            }
+            if is_tape {
+                let wav = p.join("tape.wav");
+                if wav.exists() {
+                    players.push(e.file_name().to_string_lossy().to_string());
+                    if let Ok(m) = wav.metadata() {
+                        bytes += m.len();
+                        seconds = seconds.max((m.len().saturating_sub(44) / 2) as f64 / 48000.0);
+                    }
+                }
                 continue;
             }
             let mut own = 0;
@@ -474,6 +488,8 @@ fn session_info(dir: &std::path::Path, name: &str, live: bool) -> Option<serde_j
         "bytes": bytes,
         "packaged": packaged,
         "live": live,
+        "tape_mode": is_tape,
+        "seconds": seconds,
     }))
 }
 
@@ -485,13 +501,23 @@ async fn bundle(hub: &Hub, name: &str) -> (u16, &'static str, Vec<u8>) {
         .parent()
         .map(|p| p.join(format!("{name}.zip")))
         .unwrap_or_else(|| dir.join(format!("{name}.zip")));
+    // a live tape grows until the room empties; its zip is cheap, rebuild
+    let is_tape = std::fs::read_to_string(dir.join("session.json"))
+        .ok()
+        .and_then(|s| s.parse::<serde_json::Value>().ok())
+        .map(|m| m.get("mode").and_then(|v| v.as_str()) == Some("live"))
+        .unwrap_or(false);
     // reuse the zip if it is newer than the newest interval file
-    let fresh = zip_path.metadata().ok().map(|zm| {
-        let newest = newest_interval(&dir);
-        zm.modified()
-            .map(|zt| newest.map(|nt| zt >= nt).unwrap_or(true))
-            .unwrap_or(false)
-    });
+    let fresh = if is_tape {
+        None
+    } else {
+        zip_path.metadata().ok().map(|zm| {
+            let newest = newest_interval(&dir);
+            zm.modified()
+                .map(|zt| newest.map(|nt| zt >= nt).unwrap_or(true))
+                .unwrap_or(false)
+        })
+    };
     if !matches!(fresh, Some(true)) {
         // packaging is CPU-bound but sub-second for typical jams; the UI
         // is host-facing, so a blocking rebuild on request is acceptable.
@@ -501,11 +527,15 @@ async fn bundle(hub: &Hub, name: &str) -> (u16, &'static str, Vec<u8>) {
             .unwrap_or_else(|| std::path::PathBuf::from(&hub.dir));
         let sess = dir.clone();
         let done = tokio::task::spawn_blocking(move || {
-            jamjar_hub::package::package(
-                &sess,
-                std::path::Path::new(&out),
-                &jamjar_hub::package::BundleOpts::default(),
-            )
+            if is_tape {
+                jamjar_hub::package::package_live(&sess, std::path::Path::new(&out))
+            } else {
+                jamjar_hub::package::package(
+                    &sess,
+                    std::path::Path::new(&out),
+                    &jamjar_hub::package::BundleOpts::default(),
+                )
+            }
         })
         .await;
         if done.map(|r| r.is_err()).unwrap_or(true) {
@@ -525,6 +555,7 @@ fn tape_api(hub: &Hub, tail: &str) -> (u16, &'static str, Vec<u8>) {
     let parts: Vec<&str> = tail.split('/').collect();
     match parts.as_slice() {
         [name] => tape_json(hub, name),
+        [name, "wav", player, "tape"] => tape_file(hub, name, player, "tape.wav"),
         [name, "wav", player, take] => tape_wav(hub, name, player, take),
         _ => (
             404,
@@ -549,6 +580,9 @@ fn tape_json(hub: &Hub, name: &str) -> (u16, &'static str, Vec<u8>) {
         return notfound("no manifest");
     };
     let m: serde_json::Value = raw.parse().unwrap_or(serde_json::Value::Null);
+    if m.get("mode").and_then(|s| s.as_str()) == Some("live") {
+        return tape_json_live(name, &dir, &m);
+    }
     let mut players: Vec<serde_json::Value> = Vec::new();
     let mut intervals = 0u64;
     let mut bytes = 0u64;
@@ -627,6 +661,67 @@ fn tape_json(hub: &Hub, name: &str) -> (u16, &'static str, Vec<u8>) {
             "interval_seconds": interval_seconds, "t0_millis": m.get("t0_millis"),
             "intervals": intervals, "bytes": bytes,
             "players": players, "notes": notes,
+        })
+        .to_string()
+        .into_bytes(),
+    )
+}
+
+/// one named file from a member dir (live tape sessions).
+fn tape_file(hub: &Hub, name: &str, player: &str, file: &str) -> (u16, &'static str, Vec<u8>) {
+    if !valid_name(player) {
+        return (400, "text/plain", b"bad player".to_vec());
+    }
+    let Some(dir) = session_file(hub, name) else {
+        return (404, "text/plain", b"no such session".to_vec());
+    };
+    match std::fs::read(dir.join(player).join(file)) {
+        Ok(b) => (200, "audio/wav", b),
+        Err(_) => (404, "text/plain", b"no such tape".to_vec()),
+    }
+}
+
+/// tape data for a live rehearsal session: one continuous take per member,
+/// seconds straight from the wav sizes - no grid, no intervals.
+fn tape_json_live(
+    name: &str,
+    dir: &std::path::Path,
+    m: &serde_json::Value,
+) -> (u16, &'static str, Vec<u8>) {
+    let mut players: Vec<serde_json::Value> = Vec::new();
+    let mut bytes = 0u64;
+    let mut seconds = 0f64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let wav = e.path().join("tape.wav");
+            let Ok(md) = wav.metadata() else { continue };
+            if !e.path().is_dir() || md.len() < 44 {
+                continue;
+            }
+            let sec = (md.len() - 44) as f64 / 2.0 / 48000.0;
+            bytes += md.len();
+            seconds = seconds.max(sec);
+            players.push(serde_json::json!({
+                "name": e.file_name().to_string_lossy(),
+                "seconds": sec,
+                "bytes": md.len(),
+            }));
+        }
+    }
+    players.sort_by_key(|p| p["name"].as_str().unwrap_or("").to_string());
+    let packaged = dir
+        .parent()
+        .map(|p| p.join(format!("{name}.zip")).exists())
+        .unwrap_or(false);
+    (
+        200,
+        "application/json",
+        serde_json::json!({
+            "name": name, "mode": "live", "live": false, "packaged": packaged,
+            "sample_rate": m.get("sample_rate"),
+            "started_millis": m.get("started_millis"),
+            "seconds": seconds, "bytes": bytes,
+            "players": players,
         })
         .to_string()
         .into_bytes(),
@@ -1686,12 +1781,13 @@ function render(st){
  const list=st.sessions||[];
  document.getElementById('empty').hidden=!!(list.length||st.live);
  for(const s of list){
-  const dur=s.intervals*fpi;
+  const tape=!!s.tape_mode;
+  const dur=tape?(s.seconds||0):s.intervals*fpi;
   const el=document.createElement('div');el.className='card';
-  el.innerHTML=`<div class="name">${esc(s.name)}</div>
-   <div class="meta">${s.intervals} loops \u00b7 ${fmtDur(dur)} \u00b7 ${fmtSize(s.bytes)}${s.bpm?' \u00b7 '+s.bpm+' bpm':''}</div>
+  el.innerHTML=`<div class="name">${esc(s.name)}${tape?' <span class="badge" style="background:#e5484d">rehearsal tape</span>':''}</div>
+   <div class="meta">${tape?`${(s.players||[]).length} tape${(s.players||[]).length===1?'':'s'}`:`${s.intervals} loops`} \u00b7 ${fmtDur(dur)} \u00b7 ${fmtSize(s.bytes)}${s.bpm?' \u00b7 '+s.bpm+' bpm':''}</div>
    <div class="chips">${(s.players||[]).map(p=>`<span class="chip">${esc(p)}</span>`).join('')}</div>
-   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(s.name)}">download recording</a>
+   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(s.name)}">${tape?'download tapes (.zip)':'download recording'}</a>
    <a class="btn sec" href="/tape/${encodeURIComponent(s.name)}">open the tape</a>
    <a class="btn sec" href="/preview/${encodeURIComponent(s.name)}" target="_blank">preview \u25b6</a></div>
    <audio controls preload="none" src="/preview/${encodeURIComponent(s.name)}"></audio>`;

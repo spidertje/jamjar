@@ -318,3 +318,148 @@ pub fn package(session: &Path, out: &Path, opts: &BundleOpts) -> std::io::Result
         sample_rate: grid.sample_rate,
     })
 }
+
+/// Rehearsal tape of a live fold session (`--live-tape`). Member wavs are
+/// already placed on the hub clock, so packaging is copy + mixdown + zip:
+/// no grid math, no click, nothing to re-align.
+pub fn package_live(session: &Path, out: &Path) -> std::io::Result<Bundle> {
+    let manifest_raw = std::fs::read_to_string(session.join("session.json"))
+        .map_err(|e| eio(format!("{}: {e}", session.join("session.json").display())))?;
+    let m: serde_json::Value = manifest_raw
+        .parse()
+        .map_err(|e| eio(format!("session.json: {e}")))?;
+    if m.get("mode").and_then(|s| s.as_str()) != Some("live") {
+        return Err(eio("not a live tape session"));
+    }
+    let sr = m
+        .get("sample_rate")
+        .and_then(|s| s.as_f64())
+        .unwrap_or(48000.0) as u32;
+
+    // players = member dirs holding a tape.wav
+    let mut players: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(session) {
+        for e in rd.flatten() {
+            if e.path().is_dir() && e.path().join("tape.wav").exists() {
+                players.push(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    players.sort();
+    if players.is_empty() {
+        return Err(eio("no tapes recorded yet"));
+    }
+
+    let bundle = out.join(
+        session
+            .file_name()
+            .ok_or_else(|| eio("session path has no name"))?,
+    );
+    let stems_dir = bundle.join("stems");
+    std::fs::create_dir_all(&stems_dir)?;
+
+    // member tapes, read as PCM16; the stem IS the member's own file
+    let mut tracks: Vec<Vec<i16>> = Vec::new();
+    for p in &players {
+        let src = session.join(p).join("tape.wav");
+        let mut r = WavReader::open(&src).map_err(eio)?;
+        let v: Vec<i16> = r
+            .samples::<i16>()
+            .map(|s| s.map_err(eio))
+            .collect::<Result<_, _>>()?;
+        std::fs::copy(&src, stems_dir.join(format!("{p}.wav")))?;
+        tracks.push(v);
+    }
+
+    // mixdown: everyone summed at the longest tape, saturating
+    let frames = tracks.iter().map(|v| v.len()).max().unwrap_or(0);
+    let mut mix = vec![0i16; frames];
+    for v in &tracks {
+        for (i, s) in v.iter().enumerate() {
+            let x = mix[i] as i32 + *s as i32;
+            mix[i] = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+    }
+    {
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut w = WavWriter::create(bundle.join("mixdown.wav"), spec).map_err(eio)?;
+        for s in &mix {
+            w.write_sample(*s).map_err(eio)?;
+        }
+        w.finalize().map_err(eio)?;
+    }
+
+    let readme = format!(
+        "jamjar rehearsal tape - {name}\n\
+         ================================\n\
+         mode:        live fold (real-time jam over the internet)\n\
+         members:     {members}\n\
+         audio:       {sr} Hz, mono, PCM16\n\
+         started:     {started} (unix ms, hub clock)\n\n\
+         Every stem is one member's own recording, laid onto the hub's\n\
+         clock at 20 ms resolution. Alignment is rehearsal-grade: expect\n\
+         tens of milliseconds of slop between members, not a sample-\n\
+         accurate grid. Gaps are places that member was not sending\n\
+         (silence, never shifted left). mixdown.wav is everyone summed -\n\
+         it plays anywhere; stems/ line up with it and with each other.\n",
+        name = bundle
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default(),
+        members = players.join(", "),
+        sr = sr,
+        started = m
+            .get("started_millis")
+            .and_then(|s| s.as_u64())
+            .unwrap_or(0),
+    );
+    std::fs::write(bundle.join("README.txt"), readme)?;
+    std::fs::copy(session.join("session.json"), bundle.join("session.json"))?;
+
+    let zip_path = out.join(format!(
+        "{}.zip",
+        bundle
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "jamjar-tape".into())
+    ));
+    {
+        use zip::write::{SimpleFileOptions, ZipWriter};
+        let zf = std::fs::File::create(&zip_path)?;
+        let mut zw = ZipWriter::new(zf);
+        let zopt =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut add = |name: &str, data: &[u8]| -> std::io::Result<()> {
+            zw.start_file(name, zopt)
+                .map_err(|e| eio(format!("zip {name}: {e}")))?;
+            zw.write_all(data)
+                .map_err(|e| eio(format!("zip {name}: {e}")))
+        };
+        add("session.json", manifest_raw.as_bytes())?;
+        add(
+            "README.txt",
+            std::fs::read(bundle.join("README.txt"))?.as_slice(),
+        )?;
+        add("mixdown.wav", &std::fs::read(bundle.join("mixdown.wav"))?)?;
+        for p in &players {
+            add(
+                &format!("stems/{p}.wav"),
+                &std::fs::read(stems_dir.join(format!("{p}.wav")))?,
+            )?;
+        }
+        zw.finish().map_err(|e| eio(format!("zip finish: {e}")))?;
+    }
+
+    Ok(Bundle {
+        zip: zip_path,
+        players,
+        intervals: 0,
+        frames: frames as u64,
+        sample_rate: sr,
+    })
+}

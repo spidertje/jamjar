@@ -169,7 +169,10 @@ JAMJAR_TOKEN=*** ./target/release/jamjar-client --name alice --url wss://jam.exa
 Player names are unique per session (they name the stems). After the jam,
 `jamjar-pkg <session dir>` (or the dashboard button) produces the zip:
 aligned stems + click + mixdown + REAPER project; the tape
-(`/tape/<session>`) plays it back in the browser meanwhile.
+(`/tape/<session>`) plays it back in the browser meanwhile. On a hub
+with `--live-tape` (or `JAMJAR_LIVE_TAPE=1`) live fold rooms are kept
+the same way — one `tape.wav` per member under `live-<millis>/`,
+rehearsal-grade alignment.
 
 ## Abuse defences (built in)
 
