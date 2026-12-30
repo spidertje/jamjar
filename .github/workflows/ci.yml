@@ -91,7 +91,13 @@ jobs:
           REG=$(find /System/Library/Frameworks/AudioToolbox.framework \
               -name AudioComponentRegistrar -type f 2>/dev/null | head -1)
           echo "registrar binary: ${REG:-NOT FOUND}"
-          if [ -n "$REG" ]; then "$REG" || true; fi
+          # NB: the newer registrar sits at the framework root and BLOCKS
+          # forever when invoked by hand (it waits for its XPC launchd
+          # context) - run it timeboxed in the background at most 10 s,
+          # then let killall+respawn do the actual scan.
+          if [ -n "$REG" ]; then
+            ( "$REG" >/dev/null 2>&1 & rpid=$!; sleep 10; kill -9 $rpid 2>/dev/null ) || true
+          fi
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           # give launchd a beat to respawn it (headless sessions can be slow)
           for i in $(seq 1 15); do
