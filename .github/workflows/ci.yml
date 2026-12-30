@@ -72,28 +72,33 @@ jobs:
         # Carbon name strings and fails -50 on ANY component here. Stronger,
         # honest test instead: register the bundle and actually load it,
         # initialize it and pull 512 frames through the audio unit.
-        timeout-minutes: 5
+        timeout-minutes: 12
         run: |
           SUB=$(plutil -extract AudioComponents.0.subtype raw dist/JamJar.component/Contents/Info.plist)
           MAN=$(plutil -extract AudioComponents.0.manufacturer raw dist/JamJar.component/Contents/Info.plist)
           mkdir -p "$HOME/Library/Audio/Components"
           cp -R dist/JamJar.component "$HOME/Library/Audio/Components/"
           # the registrar's own scan only walks the standard locations, and
-          # that respawn path is the fallback when the binary moved — so
+          # that respawn path is the fallback when the binary moved - so
           # install there too
           mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
           cp -R dist/JamJar.component "$HOME/Library/Audio/Plug-Ins/Components/"
-          # CoreAudio does not rescan mid-session on its own — make it:
+          # CoreAudio does not rescan mid-session on its own - make it:
           # delete the AU cache, run the registrar binary wherever this OS
           # keeps it (the XPC path moved in a 2026 update), and kill the
           # running one so launchd respawns it with a fresh scan.
           rm -rf "$HOME/Library/Caches/AudioUnitCache"
           REG=$(find /System/Library/Frameworks/AudioToolbox.framework \
               -name AudioComponentRegistrar -type f 2>/dev/null | head -1)
-          if [ -n "$REG" ]; then "$REG" || true; else
-            echo "note: registrar binary not found, relying on respawn"; fi
+          echo "registrar binary: ${REG:-NOT FOUND}"
+          if [ -n "$REG" ]; then "$REG" || true; fi
           killall -9 AudioComponentRegistrar 2>/dev/null || true
-          sleep 2
+          # give launchd a beat to respawn it (headless sessions can be slow)
+          for i in $(seq 1 15); do
+            pgrep -x AudioComponentRegistrar >/dev/null && break
+            sleep 2
+          done
+          echo "registrar after respawn: $(pgrep -x AudioComponentRegistrar | tr '\n' ' ' || echo none)"
           cat > /tmp/ausmoke.swift <<EOF
           import AVFoundation
           func four(_ s: String) -> UInt32 { s.utf8.reduce(0) { (\$0 << 8) | UInt32(\$1) } }
