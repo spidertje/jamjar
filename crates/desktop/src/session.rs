@@ -9,9 +9,8 @@ use jamjar_engine::{
     clocksync::{estimate, Sample as PingSample},
     codec::Codec,
     frame,
-    tape,
     proto::{valid_grid, LiveTape, Msg, PlayerNet},
-    Grid,
+    tape, Grid,
 };
 use jamjar_live::{Opener, Seal, HDR, TAG, V};
 use jamjar_play::{ca_config, live::LiveAudio, open_device, pick_config, unix_secs, AudioState};
@@ -210,8 +209,7 @@ async fn run_session(
     sink.send(Message::text(serde_json::to_string(&join).unwrap()))
         .await
         .map_err(|e| e.to_string())?;
-    let (bpm, bpi, t0_millis, bitrate, mode, live_key, live_tape) =
-        match src.next().await {
+    let (bpm, bpi, t0_millis, bitrate, mode, live_key, live_tape) = match src.next().await {
         Some(Ok(Message::Text(t))) => match serde_json::from_str::<Msg>(&t) {
             Ok(Msg::Welcome {
                 bpm,
@@ -222,15 +220,7 @@ async fn run_session(
                 live_key,
                 live_tape,
                 ..
-            }) => (
-                bpm,
-                bpi,
-                t0_millis,
-                bitrate,
-                mode,
-                live_key,
-                live_tape,
-            ),
+            }) => (bpm, bpi, t0_millis, bitrate, mode, live_key, live_tape),
             Ok(Msg::Error { why }) => return Err(why),
             _ => return Err("unexpected welcome".into()),
         },
@@ -238,8 +228,10 @@ async fn run_session(
     };
     if mode == "jam" {
         let key = parse_hex_key(&live_key)?;
-        return run_live_session(opts, sink, src, snap, live_slot, stop, key, bitrate, live_tape)
-            .await;
+        return run_live_session(
+            opts, sink, src, snap, live_slot, stop, key, bitrate, live_tape,
+        )
+        .await;
     }
     if !valid_grid(bpm, bpi) {
         return Err(format!("hub sent invalid grid: bpm={bpm} bpi={bpi}"));

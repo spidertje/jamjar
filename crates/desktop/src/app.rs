@@ -21,7 +21,6 @@ const GREEN: Color32 = Color32::from_rgb(63, 185, 80);
 const PINK: Color32 = Color32::from_rgb(247, 120, 186);
 const YELLOW: Color32 = Color32::from_rgb(210, 153, 34);
 const RED: Color32 = Color32::from_rgb(248, 81, 73);
-const RED: Color32 = Color32::from_rgb(248, 81, 73);
 
 fn rtt_color(ms: f64) -> Color32 {
     if !ms.is_finite() {
