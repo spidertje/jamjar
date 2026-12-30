@@ -133,8 +133,11 @@ jobs:
                       memset(p, 0, Int(d.pointee.mBuffers.mDataByteSize)) }
                   return noErr },
               inputProcRefCon: nil)
+          # real-hardware debug (.179, macOS 15.7): this unit's input
+          # element is 0 - installing on 1 silently fails and the render
+          # then dies with -10877 (no connection)
           AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback,
-              kAudioUnitScope_Input, 1, &silence, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+              kAudioUnitScope_Input, 0, &silence, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
           guard AudioUnitInitialize(au) == noErr else {
               fputs("FAIL: initialize\n", stderr); exit(1) }
           let frames: UInt32 = 512
