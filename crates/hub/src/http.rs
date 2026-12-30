@@ -404,16 +404,46 @@ async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
             }
         }
     }
-    // current session (live): read its own manifest
-    let (live_players, mut live) = (
-        hub.room.lock().await.players.clone(),
-        session_info(cur, &cur_name, true),
-    );
+    // current session (live): read its own manifest. Presence is the
+    // UNION of the grid room and the live-fold room: fold members ride
+    // their own map, so a jam-only room had no card at all and members
+    // left no trace on the dashboard.
+    let mut live_players = hub.room.lock().await.players.clone();
+    let fold_players: Vec<String> = {
+        let mut f: Vec<String> = hub.live.lock().await.keys().cloned().collect();
+        f.sort();
+        f
+    };
+    for n in fold_players.iter() {
+        if !live_players.contains(n) {
+            live_players.push(n.clone());
+        }
+    }
+    let mut live = session_info(cur, &cur_name, true);
+    // a jam-only room records nothing, so there is no manifest to read;
+    // synthesize a presence card while the fold room holds members.
+    if live.is_none() && !fold_players.is_empty() {
+        live = Some(serde_json::json!({
+            "name": cur_name,
+            "live": true,
+            "fold": true,
+            "players": fold_players,
+        }));
+    }
     if let Some(l) = live.as_mut() {
         // live players list wins over the last-written manifest
         if let Some(obj) = l.as_object_mut() {
             obj.insert("players".into(), serde_json::json!(live_players));
             let r = hub.room.lock().await;
+            // the whole room is live-fold: nothing is being recorded, the
+            // card is presence only (a manifest may exist from earlier grid
+            // sessions in this same dir, so ask the room, not the disk)
+            obj.insert(
+                "fold".into(),
+                serde_json::json!(
+                    !fold_players.is_empty() && r.players.iter().all(|p| fold_players.contains(p))
+                ),
+            );
             let mut net: Vec<&jamjar_engine::proto::PlayerNet> = r
                 .stats
                 .values()
@@ -1785,11 +1815,14 @@ function render(st){
  const live=document.getElementById('live');
  if(st.live){
   const p=st.live.players||[];
+  const fold=!!st.live.fold;
   live.innerHTML=`<div class="card live" style="margin-bottom:16px">
    <div class="name">this jam is live <span class="badge">live</span>${st.live_tape?' <span class="badge" style="background:#e5484d;color:#fff">REC</span>':''}</div>
    ${st.live_tape?'<div class="meta">rehearsal tape is on \u00b7 this jam will be kept as a rough multitrack</div>':''}
-   <div class="meta">${p.length} player${p.length===1?'':'s'} in the room right now \u00b7 ${st.live.intervals} loops recorded</div>
+   ${fold?`<div class="meta">${p.length} musician${p.length===1?'':'s'} playing live \u00b7 nothing is recorded</div>`
+        :`<div class="meta">${p.length} player${p.length===1?'':'s'} in the room right now \u00b7 ${st.live.intervals} loops recorded</div>`}
    ${p.length?`<div class="chips">${p.map(x=>`<span class="chip"><span class="dot"></span>${esc(x)}<button class="needs-host" title="remove from session" onclick="kickPlayer('${esc(x)}')">remove</button></span>`).join('')}</div>`:''}
+   ${fold?'':`
    <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}">download recording (.zip)</a>
    <a class="btn sec" href="/tape/${encodeURIComponent(st.live.name)}" style="margin-left:8px">open the tape</a></div>
    <div class="hint2">all tracks + the click, aligned &mdash; drop them into any DAW. folder: ${esc(st.live.name)}</div>
@@ -1798,7 +1831,7 @@ function render(st){
     <button class="btn sec needs-host" onclick="bUpload()">upload backing track</button>
     ${(st.live.backing&&st.live.backing.loaded)?`<button class="btn needs-host" onclick="bToggle(${st.live.backing.playing})">${st.live.backing.playing?'stop':'start'} backing (${st.live.backing.seconds}s)</button>`:''}
    </div>
-   <div class="hint2">shared click-track streamed on the grid as &lsquo;backing&rsquo; &mdash; everyone hears it, and it lands in the multitrack</div>
+   <div class="hint2">shared click-track streamed on the grid as &lsquo;backing&rsquo; &mdash; everyone hears it, and it lands in the multitrack</div>`}
   </div>`;
  } else live.innerHTML='';
  const box=document.getElementById('sessions');

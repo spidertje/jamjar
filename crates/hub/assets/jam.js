@@ -24,6 +24,7 @@ registerProcessor('jamcap', Cap);`;
 let jam, ws, ctx, master, revSend, rev;
 let offset = 0, t0 = 0, bpm = 120, bpi = 4, iv = 2, frames = 9600;
 let started = false, closed = false, pongs = [];
+let capStream = null; // the getUserMedia stream, so Leave can free the mic
 let nextBeat = 0, bucketN = -1, micPos = 0, micBucket = null;
 let bitrate = 96000;
 // listener-side mixer: per remote player {vol, pan, mute}, my own card
@@ -413,6 +414,10 @@ function startCapture() {
     audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
   })
     .then((stream) => {
+      // Leave must stop the tracks: closing the AudioContext does NOT
+      // release the microphone, and the browser keeps its recording
+      // indicator lit until the tracks themselves end.
+      capStream = stream;
       const node = ctx.createMediaStreamSource(stream);
       return ctx.audioWorklet
         .addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })))
@@ -771,7 +776,23 @@ $('mRec').addEventListener('click', () => pickMode('record'));
 $('go').addEventListener('click', join);
 $('stop').addEventListener('click', () => {
   closed = true;
+  started = false; // parks tick() and pumpNet() until a rejoin
   try { ws.close(); } catch (e) {}
+  // the browser shows the tab's mic indicator while the TRACKS live, and
+  // closing the AudioContext does not stop them - end them explicitly
+  if (capStream) { capStream.getTracks().forEach((t) => t.stop()); capStream = null; }
   try { ctx.close(); } catch (e) {}
+  $('stop').hidden = true;
+  $('ctl').hidden = true;
+  $('livepanel').hidden = true;
+  $('go').disabled = false; // rejoin is a click away
   st.textContent = 'left the session';
+});
+
+// QA hook (tools/ lanes): the mic release is otherwise invisible to the
+// console, because this file runs as a module.
+window.jamDiag = () => ({
+  started,
+  closed,
+  tracks: capStream ? capStream.getTracks().map((t) => t.readyState) : [],
 });

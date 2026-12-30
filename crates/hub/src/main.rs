@@ -1308,8 +1308,13 @@ where
         hub.live.lock().await.remove(&name);
         hub.broadcast_roster().await;
         // an empty room ends the tape session: the next jam gets a fresh
-        // folder, the way a new grid session does
-        let empty = hub.room.lock().await.players.is_empty();
+        // folder, the way a new grid session does. Both rooms count — a
+        // fold member leaving must not close the tape while the rest of
+        // the band is still playing.
+        let empty = {
+            let r = hub.room.lock().await;
+            r.players.is_empty()
+        } && hub.live.lock().await.is_empty();
         if empty {
             let mut t = hub.tape.lock().await;
             if let Some(st) = t.take() {
