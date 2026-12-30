@@ -61,8 +61,10 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
     sz = UInt32(MemoryLayout<UInt32>.size)
     AudioUnitGetProperty(au, kAudioUnitProperty_ElementCount, kAudioUnitScope_Output, 0, &cnt, &sz)
     print(label, "outputCount", cnt)
-    dump_fmt(label, au, kAudioUnitScope_Input, 0)
-    dump_fmt(label, au, kAudioUnitScope_Output, 0)
+    // AUv2 host convention (and the vendored fork's): buses live at
+    // element 1; element 0 is reserved. Formats are get/set on element 1.
+    dump_fmt(label, au, kAudioUnitScope_Input, 1)
+    dump_fmt(label, au, kAudioUnitScope_Output, 1)
     if let cbEl = cbEl {
         var cb = AURenderCallbackStruct(inputProc: silenceCb, inputProcRefCon: nil)
         st = AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, cbEl, &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
@@ -70,9 +72,9 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
     }
     if setFmt {
         var a = asbd()
-        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &a, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &a, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
         print(label, "setOutFmt st", st)
-        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &a, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &a, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
         print(label, "setInFmt st", st)
     }
     st = AudioUnitInitialize(au)
@@ -106,7 +108,7 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
 attempt("A-nocb-el0-1b", nil, 0, 1, false)
 attempt("B-cb0-el0-1b", 0, 0, 1, false)
 attempt("C-cb0-el0-2b", 0, 0, 2, false)
-attempt("D-cb0-el0-2b-fmt", 0, 0, 2, true)
+attempt("D-cb1-el1-1b-fmt", 1, 1, 1, true)  // mono ioData variant
 attempt("E-cb1-el1-2b-fmt", 1, 1, 2, true)
 attempt("F-cb1-el0-2b-fmt", 1, 0, 2, true)
 print("PROBE-DONE")
