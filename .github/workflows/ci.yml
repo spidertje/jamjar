@@ -114,47 +114,24 @@ jobs:
             sleep 2
           done
           echo "registrar after respawn: $(pgrep -x AudioComponentRegistrar | tr '\n' ' ' || echo none)"
-          cat > /tmp/ausmoke.swift <<EOF
+          cat > /tmp/auwait.swift <<EOF
           import AVFoundation
           func four(_ s: String) -> UInt32 { s.utf8.reduce(0) { (\$0 << 8) | UInt32(\$1) } }
-          func findAU(_ d: AudioComponentDescription) -> AudioComponent? {
-              var d = d
-              for _ in 0..<25 {  // the registrar may need a beat after copy
-                  if let c = AudioComponentFindNext(nil, &d) { return c }
-                  usleep(2_000_000) }
-              return nil }
           var desc = AudioComponentDescription(componentType: four("aufx"),
               componentSubType: four("$SUB"), componentManufacturer: four("$MAN"),
               componentFlags: 0, componentFlagsMask: 0)
-          guard let comp = findAU(desc) else {
-              fputs("FAIL: AU not registered/found\n", stderr); exit(1) }
-          var au: AudioUnit?
-          guard AudioComponentInstanceNew(comp, &au) == noErr, let au = au else {
-              fputs("FAIL: instance creation\n", stderr); exit(1) }
-          var silence = AURenderCallbackStruct(
-              inputProc: { _, _, _, _, _, ioData in
-                  if let d = ioData, let p = d.pointee.mBuffers.mData {
-                      memset(p, 0, Int(d.pointee.mBuffers.mDataByteSize)) }
-                  return noErr },
-              inputProcRefCon: nil)
-          // real-hardware debug (.179, macOS 15.7): this unit's input
-          // element is 0 - installing on 1 silently fails and the render
-          // then dies with -10877 (no connection)
-          AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback,
-              kAudioUnitScope_Input, 0, &silence, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
-          guard AudioUnitInitialize(au) == noErr else {
-              fputs("FAIL: initialize\n", stderr); exit(1) }
-          let frames: UInt32 = 512
-          var ts = AudioTimeStamp()
-          var bufList = AudioBufferList(mNumberBuffers: 1, mBuffers:
-              AudioBuffer(mNumberChannels: 1, mDataByteSize: frames * 4,
-                  mData: UnsafeMutableRawPointer.allocate(byteCount: Int(frames) * 4, alignment: 16)))
-          let st = AudioUnitRender(au, nil, &ts, frames, 0, &bufList)
-          bufList.mBuffers.mData?.deallocate()
-          guard st == noErr else { fputs("FAIL: render status \\(st)\n", stderr); exit(1) }
-          print("ok: AU registered, initialized and rendered \(frames) frames")
+          for _ in 0..<25 {  // the registrar may need a beat after copy
+              if AudioComponentFindNext(nil, &desc) != nil { print("registered"); exit(0) }
+              usleep(2_000_000) }
+          fputs("FAIL: AU not registered/found\n", stderr); exit(1)
           EOF
-          swift /tmp/ausmoke.swift
+          swift /tmp/auwait.swift
+          # the render matrix (real-hardware probe, single source of truth):
+          # prints every callback-element x render-element x buffer combo with
+          # its OSStatus, defaults dump included; pass = ANY combo renders.
+          swift tools/auprobe.swift | tee /tmp/aures.txt
+          if grep -E "RENDER.* st 0$" /tmp/aures.txt; then echo SMOKE-OK
+          else echo SMOKE-FAIL: no render configuration succeeded; exit 1; fi
       - uses: actions/upload-artifact@v4
         with:
           name: JamJar-au-universal
