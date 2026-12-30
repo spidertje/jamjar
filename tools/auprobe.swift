@@ -43,8 +43,6 @@ func makeList(_ nbuf: Int, _ frames: Int) -> (UnsafeMutableRawPointer, [UnsafeMu
 func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, _ setFmt: Bool) {
     var desc = AudioComponentDescription(componentType: four("aufx"), componentSubType: four("pui2"), componentManufacturer: four("Hmkl"), componentFlags: 0, componentFlagsMask: 0)
     guard let comp = AudioComponentFindNext(nil, &desc) else { print(label, "comp not found"); return }
-    var cd = AudioComponentDescription()
-    if AudioComponentGetDescription(comp, &cd) == noErr { print(label, "ver", cd.componentVersion) }
     var au: AudioUnit?
     var st = AudioComponentInstanceNew(comp, &au)
     guard st == noErr, let au = au else { print(label, "instance", st); return }
