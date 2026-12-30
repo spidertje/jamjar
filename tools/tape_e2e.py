@@ -170,7 +170,9 @@ def main():
         assert "mixdown.wav" in names and "stems/taperA.wav" in names, names
         with wave.open(io.BytesIO(zf.read("mixdown.wav"))) as mw:
             assert mw.getnframes() >= 150 * 960, mw.getnframes()
-        print("bundle:", names, f"({len(zp)} bytes)")
+        man2 = json.load(open(os.path.join(sessions[0], "session.json")))
+        assert man2.get("mode") == "live", "bundle must not clobber the manifest"
+        print("bundle:", names, f"({len(zp)} bytes); manifest intact")
         page = get(f"/tape/{sess}").decode()
         assert "tape.js" in page, "tape page missing"
     finally:

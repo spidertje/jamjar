@@ -419,7 +419,9 @@ pub fn package_live(session: &Path, out: &Path) -> std::io::Result<Bundle> {
             .unwrap_or(0),
     );
     std::fs::write(bundle.join("README.txt"), readme)?;
-    std::fs::copy(session.join("session.json"), bundle.join("session.json"))?;
+    // NB: the bundle dir IS the session dir (root/<session>) - never
+    // "copy" session.json onto itself, that truncates the manifest.
+    // The zip gets the raw manifest we already parsed above.
 
     let zip_path = out.join(format!(
         "{}.zip",
