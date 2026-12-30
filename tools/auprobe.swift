@@ -51,7 +51,6 @@ func dump_fmt(_ label: String, _ au: AudioUnit, _ scope: AudioUnitScope, _ el: U
 func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, _ setFmt: Bool) {
     var desc = AudioComponentDescription(componentType: four("aufx"), componentSubType: four("pui2"), componentManufacturer: four("Hmkl"), componentFlags: 0, componentFlagsMask: 0)
     guard let comp = AudioComponentFindNext(nil, &desc) else { print(label, "comp not found"); return }
-    print(label, "compversion", comp.pointee.version, "bundle", String(describing: comp.pointee.componentBundlePath))
     var au: AudioUnit?
     var st = AudioComponentInstanceNew(comp, &au)
     guard st == noErr, let au = au else { print(label, "instance", st); return }
@@ -91,8 +90,6 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
         var flags2: AudioUnitRenderActionFlags = []
         let stn = AudioUnitRender(au, &flags2, &ts2, UInt32(frames), renderEl, raw.assumingMemoryBound(to: AudioBufferList.self))
         print(label, "RENDER-with-ts", stn)
-        let stnil = AudioUnitRender(au, nil, nil, UInt32(frames), renderEl, raw.assumingMemoryBound(to: AudioBufferList.self))
-        print(label, "RENDER-nil-ts", stnil)
     }
     if st != noErr {
         var last: OSStatus = 0
