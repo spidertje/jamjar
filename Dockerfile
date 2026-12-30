@@ -20,8 +20,6 @@ WORKDIR /src
 # dependency cache: compile the full dependency tree against stub sources,
 # so day-to-day code changes only rebuild jamjar's own crates.
 COPY Cargo.toml Cargo.lock ./
-# the [patch.crates-io] vendored fork must exist for the manifest to resolve
-COPY vendor vendor
 COPY crates/engine/Cargo.toml crates/engine/
 COPY crates/hub/Cargo.toml crates/hub/
 COPY crates/sim/Cargo.toml crates/sim/

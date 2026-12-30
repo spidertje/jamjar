@@ -1,3 +1,8 @@
+// Hosts the installed JamJar AU exactly like a DAW does. THE ARGUMENT
+// ORDER IS THE HOST ABI: AudioUnitRender(unit, flags, timestamp, BUS,
+// FRAMES, ioData) — bus before frames. (An earlier copy of this probe
+// swapped them; the glue then asked the unit for bus 512 and every
+// configuration "failed" with -10877 that was never the plug-in.)
 import AVFoundation
 
 func four(_ s: String) -> UInt32 { s.utf8.reduce(0) { ($0 << 8) | UInt32($1) } }
@@ -48,7 +53,7 @@ func dump_fmt(_ label: String, _ au: AudioUnit, _ scope: AudioUnitScope, _ el: U
           "flags", a.mFormatFlags, "ch", a.mChannelsPerFrame, "bpf", a.mBytesPerFrame)
 }
 
-func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, _ setFmt: Bool) {
+func attempt(_ label: String, _ cbEl: UInt32?, _ renderBus: UInt32, _ nbuf: Int, _ setFmt: Bool) {
     var desc = AudioComponentDescription(componentType: four("aufx"), componentSubType: four("pui2"), componentManufacturer: four("Hmkl"), componentFlags: 0, componentFlagsMask: 0)
     guard let comp = AudioComponentFindNext(nil, &desc) else { print(label, "comp not found"); return }
     var au: AudioUnit?
@@ -61,10 +66,9 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
     sz = UInt32(MemoryLayout<UInt32>.size)
     AudioUnitGetProperty(au, kAudioUnitProperty_ElementCount, kAudioUnitScope_Output, 0, &cnt, &sz)
     print(label, "outputCount", cnt)
-    // AUv2 host convention (and the vendored fork's): buses live at
-    // element 1; element 0 is reserved. Formats are get/set on element 1.
-    dump_fmt(label, au, kAudioUnitScope_Input, 1)
-    dump_fmt(label, au, kAudioUnitScope_Output, 1)
+    // A simple effect (aufx) keeps its main input and output at element 0.
+    dump_fmt(label, au, kAudioUnitScope_Input, 0)
+    dump_fmt(label, au, kAudioUnitScope_Output, 0)
     if let cbEl = cbEl {
         var cb = AURenderCallbackStruct(inputProc: silenceCb, inputProcRefCon: nil)
         st = AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, cbEl, &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
@@ -72,9 +76,9 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
     }
     if setFmt {
         var a = asbd()
-        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &a, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &a, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
         print(label, "setOutFmt st", st)
-        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &a, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &a, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
         print(label, "setInFmt st", st)
     }
     st = AudioUnitInitialize(au)
@@ -82,15 +86,15 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
     let frames = 512
     let (raw, ptrs) = makeList(nbuf, frames)
     var ts = AudioTimeStamp()
-    st = AudioUnitRender(au, nil, &ts, UInt32(frames), renderEl, raw.assumingMemoryBound(to: AudioBufferList.self))
-    print(label, "RENDER element", renderEl, "buffers", nbuf, "st", st)
-    if label.hasPrefix("D") {
+    st = AudioUnitRender(au, nil, &ts, renderBus, UInt32(frames), raw.assumingMemoryBound(to: AudioBufferList.self))
+    print(label, "RENDER bus", renderBus, "buffers", nbuf, "st", st)
+    if label.hasPrefix("B") {
         var ts2 = AudioTimeStamp()
         ts2.mSampleTime = 0
         ts2.mHostTime = mach_absolute_time()
         ts2.mFlags = AudioTimeStampFlags(rawValue: 0x01 | 0x04)  // mSampleTimeValid | mHostTimeValid
         var flags2: AudioUnitRenderActionFlags = []
-        let stn = AudioUnitRender(au, &flags2, &ts2, UInt32(frames), renderEl, raw.assumingMemoryBound(to: AudioBufferList.self))
+        let stn = AudioUnitRender(au, &flags2, &ts2, renderBus, UInt32(frames), raw.assumingMemoryBound(to: AudioBufferList.self))
         print(label, "RENDER-with-ts", stn)
     }
     if st != noErr {
@@ -105,10 +109,11 @@ func attempt(_ label: String, _ cbEl: UInt32?, _ renderEl: UInt32, _ nbuf: Int, 
     AudioComponentInstanceDispose(au)
 }
 
-attempt("A-nocb-el0-1b", nil, 0, 1, false)
-attempt("B-cb0-el0-1b", 0, 0, 1, false)
-attempt("C-cb0-el0-2b", 0, 0, 2, false)
-attempt("D-cb1-el1-1b-fmt", 1, 1, 1, true)  // mono ioData variant
-attempt("E-cb1-el1-2b-fmt", 1, 1, 2, true)
-attempt("F-cb1-el0-2b-fmt", 1, 0, 2, true)
+// A: the unit's main bus with no input callback — expected -10876 (no
+// connection), proves the bus itself dispatches. B: the canonical host
+// wiring — must render 0. C: a bus the unit does not have — expected
+// -10877, proves the probe would report a real rejection.
+attempt("A-nocb-bus0-fmt", nil, 0, 2, true)
+attempt("B-cb0-bus0-fmt", 0, 0, 2, true)
+attempt("C-cb0-bus1-fmt", 0, 1, 2, true)
 print("PROBE-DONE")
