@@ -64,12 +64,22 @@ umask 077
   printf 'JAMJAR_%s=%s\n' TOKEN "$CODE"
   printf 'JAMJAR_%s=%s\n' NAME "$N"; } > "$CFG"
 
+APP=""
+for c in "$HOME/jamjar-app/jamjar-desktop.app" /Applications/jamjar-desktop.app \
+         "$HOME/Applications/jamjar-desktop.app"; do
+  [ -d "$c" ] && APP="$c" && break
+done
+if [ -n "$APP" ]; then
+  open -g "$APP" --args --url "$U" --token "$CODE" --name "$N"
+  notify "welcome $N! the jamjar window is opening"
+  exit 0
+fi
 REAPER=""
 for c in "$HOME/Applications/REAPER.app" "/Applications/REAPER.app"; do
   [ -d "$c" ] && REAPER="$c" && break
 done
 if [ -z "$REAPER" ]; then
-  notify "session saved to ~/.jamjar/config.env, but REAPER was not found"
+  notify "session saved to ~/.jamjar/config.env - no jamjar window app or REAPER found; install the app with 'jamjar install' (or 'tools/macos/jamjar join-app')"
   exit 0
 fi
 if pgrep -x REAPER >/dev/null 2>&1; then
@@ -86,4 +96,5 @@ LSR=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Laun
 [ -x "$LSR" ] && "$LSR" -f "$APP" || true
 
 echo "installed: $APP (scheme: jamjar://)"
-echo "bandmate flow: join link on the hub -> 'Open in REAPER' -> done."
+echo "bandmate flow: join link on the hub -> 'Open in jamjar' -> the window app joins."
+echo "(with the jamjar window app installed it opens directly; otherwise REAPER is used.)"

@@ -29,7 +29,7 @@ fn parse_args() -> Args {
         token: std::env::var("JJ_TOKEN")
             .or_else(|_| std::env::var("JAMJAR_TOKEN"))
             .unwrap_or_else(|_| "letmein".into()),
-        name: "gui".into(),
+        name: std::env::var("JAMJAR_NAME").unwrap_or_else(|_| "gui".into()),
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {

@@ -1369,9 +1369,10 @@ const JOINPAGE: &str = r##"<!doctype html>
  <a class="btn" href="#sStandalone" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Standalone app</a>
  <a class="btn" href="#sPhone" style="background:#21262d;border:1px solid var(--bd);color:var(--tx)">Phone / tablet</a>
 </div>
-<a id="openbtn" class="big" href="#">Already set up? Open in REAPER &rarr;</a>
-<div class="hint" id="openhint" style="margin:-8px 0 18px">needs REAPER plus the free jamjar app installed once
- &mdash; first time on this Mac? Use the setup line in the <b>DAW plugin</b> section below.</div>
+<a id="openbtn" class="big" href="#">Already set up? Open in jamjar &rarr;</a>
+<div class="hint" id="openhint" style="margin:-8px 0 18px">needs the free jamjar app installed once
+ &mdash; it opens jamjar&rsquo;s own window; if you host REAPER it opens that instead. First
+ time on this Mac? Use the setup line in the <b>DAW plugin</b> section below.</div>
 
 <h2 class="sec" id="sPlugin"><b>1</b> &middot; DAW plugin &mdash; best sound, what the band uses</h2>
 <div class="hint" style="margin:-4px 0 12px">pick the one card below that matches your DAW.
@@ -1447,15 +1448,17 @@ const JOINPAGE: &str = r##"<!doctype html>
 <h2 class="sec" id="sStandalone"><b>2</b> &middot; Standalone app &mdash; no DAW needed</h2>
 <div class="card" id="cMac">
  <div class="name">macOS</div>
- <div class="hint">One-time, one Terminal line (same as above &mdash; installs the jamjar app;
-  after that every invite link just works, including the green button):</div>
+ <div class="hint">One-time, one Terminal line (same as above &mdash; builds the window app,
+  registers invite links, puts <code>jamjar</code> on your PATH; after that every invite link
+  just works, including the green button):</div>
  <pre id="cmdA"></pre>
  <button onclick="copy('cmdA',this)">copy join command</button>
- <div class="hint" style="margin-top:6px">the join command opens REAPER; without REAPER the
-  jamjar app plays the jam on its own.</div></div>
+ <div class="hint" style="margin-top:6px">opens jamjar&rsquo;s own window &mdash; mic in,
+  jam out, no DAW. to play inside REAPER instead, swap the verb:
+  <code>jamjar reaper &hellip;</code></div></div>
 <div class="card" id="cWin">
  <div class="name">Windows 10/11</div>
- <div class="hint"><b>1.</b> download the jamjar app (free &mdash; nothing to install):
+ <div class="hint"><b>1.</b> download the jamjar player (free &mdash; nothing to install):
   <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-windows-x86_64.zip">jamjar-windows.zip</a><br>
  <b>2.</b> unzip it anywhere. Windows may warn it&rsquo;s from an &ldquo;unknown publisher&rdquo;
   &mdash; that just means nobody paid Microsoft for a signature: <b>More info &rarr; Keep</b>.<br>
@@ -1496,7 +1499,7 @@ function render(){
  const n=document.getElementById('pname').value.trim()||NAME||'me';
  document.getElementById('openbtn').href='jamjar://join?u='+encodeURIComponent(wsurl())+'&t='+CODE+'&n='+encodeURIComponent(n);
  document.getElementById('cmdA').textContent=
-  'jamjar reaper --url '+wsurl()+' --token *** --name '+n;
+   'jamjar app --url '+wsurl()+' --token *** --name '+n;
  document.getElementById('cmdB').textContent=
   'cd Downloads\\jamjar-windows\n.\\jamjar-client.exe --url '
   +wsurl()+' --token *** --name '+n

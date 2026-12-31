@@ -7,6 +7,7 @@
 #   tools/macos/jamjar hub-bg     run the hub in the background
 #   tools/macos/jamjar hub-stop   stop a background hub
 #   tools/macos/jamjar gate       headless end-to-end test (no DAW needed)
+#   tools/macos/jamjar app        open the jamjar window app (no DAW needed)
 #   tools/macos/jamjar reaper     launch REAPER wired up to the session
 #   tools/macos/jamjar host       wizard: hub + web dashboard + invite links
 #   tools/macos/jamjar join-app   install the jamjar:// click-to-join handler
@@ -33,21 +34,6 @@ SKEY="${JAMJAR_TOKEN:-$(printf %s%s let mein)}"
 : "${JJ_HUB_BPI:=4}"
 : "${JJ_MODE:=both}"   # grid | jam | both (both = join page picks)
 JJ_HUB_DIR=$(eval echo "${JJ_HUB_DIR:-$HOME/jj-hub}")
-
-HOST=${JAMJAR_URL#*//}; HOST=${HOST%%:*}
-PORT=${JAMJAR_URL##*:}
-PORT=${PORT%%/*}
-HTTPP=$((PORT+1))
-case "$HOST" in 127.0.0.1|localhost) BIND=127.0.0.1 ;; *) BIND=0.0.0.0 ;; esac
-
-# The hub encrypts by default on LAN binds (browsers only hand out the mic
-# on https): if its private CA exists locally, speak wss and trust that CA.
-if [ "$BIND" != "127.0.0.1" ] && [ -f "$JJ_HUB_DIR/tls/ca.pem" ]; then
-  case "$JAMJAR_URL" in
-    ws://*) JAMJAR_URL="wss://${JAMJAR_URL#ws://}" ;;
-  esac
-  export JAMJAR_CA="$JJ_HUB_DIR/tls/ca.pem"
-fi
 
 BIN="$ROOT/target/release"
 export PATH="$HOME/.cargo/bin:$HOME/bin:$HOME/.local/bin:/opt/local/bin:$PATH"
@@ -113,6 +99,33 @@ PY
 cmd=${1:-help}
 shift || true
 
+# the page emits copy-ready lines ending in --url/--token/--name: those
+# override the env file for this run (before they did nothing, and the
+# verbs silently used whatever jamjar.env said)
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --url)   JAMJAR_URL="${2:-}"; shift 2 ;;
+    --token) SKEY="${2:-}"; shift 2 ;;
+    --name)  JAMJAR_NAME="${2:-}"; shift 2 ;;
+    *) break ;;
+  esac
+done
+# the derived bits ride on the final JAMJAR_URL (flags included)
+HOST=${JAMJAR_URL#*//}; HOST=${HOST%%:*}
+PORT=${JAMJAR_URL##*:}
+PORT=${PORT%%/*}
+HTTPP=$((PORT+1))
+case "$HOST" in 127.0.0.1|localhost) BIND=127.0.0.1 ;; *) BIND=0.0.0.0 ;; esac
+
+# The hub encrypts by default on LAN binds (browsers only hand out the mic
+# on https): if its private CA exists locally, speak wss and trust that CA.
+if [ "$BIND" != "127.0.0.1" ] && [ -f "$JJ_HUB_DIR/tls/ca.pem" ]; then
+  case "$JAMJAR_URL" in
+    ws://*) JAMJAR_URL="wss://${JAMJAR_URL#ws://}" ;;
+  esac
+  export JAMJAR_CA="$JJ_HUB_DIR/tls/ca.pem"
+fi
+
 case "$cmd" in
 install)
   if ! command -v pkg-config >/dev/null 2>&1 && [ ! -x "$HOME/bin/pkg-config" ]; then
@@ -155,13 +168,26 @@ PLIST
   ln -sfn "$RB" "$HOME/Library/Audio/Plug-Ins/CLAP/jamjar.clap"
   ln -sfn "$RB" "$HOME/Library/CLAP/jamjar.clap"
   ok "CLAP bundle: $RB"
+  # the standalone player is jamjar's own window app - build and bundle it,
+  # register invite links, and put `jamjar` on the PATH, so that after this
+  # one line the whole GUI flow works (window app + green button)
+  echo "building the jamjar window app..."
+  ( cd "$ROOT/crates/desktop" && { . "$ROOT/tools/env-macos.sh" 2>/dev/null || true; } && cargo build --release )
+  bash "$SELF/bundle-app.sh" "$HOME/jamjar-app" >/dev/null
+  ok "window app: $HOME/jamjar-app/jamjar-desktop.app"
+  bash "$SELF/install-join.sh"
+  mkdir -p "$HOME/.local/bin"
+  ln -sf "$SELF" "$HOME/.local/bin/jamjar"
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) echo "note: add ~/.local/bin to your PATH (jamjar lives there now)" ;;
+  esac
   echo
   echo "next steps:"
   echo "  1. terminal A:  tools/macos/jamjar hub     (leave running)"
-  echo "  2. tools/macos/jamjar gate                 (headless proof it works)"
-  echo "  3. tools/macos/jamjar reaper"
-  echo "  4. in REAPER: new track -> FX button -> type 'jamjar' -> Add"
-  echo "  5. any terminal:  tools/macos/jamjar status"
+  echo "  2. jamjar app                              (the window app — no DAW needed)"
+  echo "  3. or inside REAPER:  jamjar reaper"
+  echo "  4. any terminal:  jamjar status"
   ;;
 hub)
   need_bins
@@ -177,7 +203,7 @@ host)
   echo
   echo "  dashboard: $DASH  (open it, hit 'save' with your session key,"
   echo "  then 'create invite' per bandmate — they just click a link.)"
-  echo "  your own join: tools/macos/jamjar reaper"
+  echo "  your own join: tools/macos/jamjar app  (window) — or jamjar reaper"
   command -v open >/dev/null && open "$DASH" || true
   ;;
 hub-bg)
@@ -249,6 +275,19 @@ gate)
   ;;
 join-app)
   bash "$SELF/install-join.sh"
+  ;;
+app)
+  # the standalone player: jamjar's own window (no DAW). built on first use
+  DBIN="$ROOT/crates/desktop/target/release/jamjar-desktop"
+  if [ ! -x "$DBIN" ]; then
+    echo "building the jamjar window app (first time only)..."
+    ( cd "$ROOT/crates/desktop" && { . "$ROOT/tools/env-macos.sh" 2>/dev/null || true; } && cargo build --release ) || exit 1
+  fi
+  APPDIR="${JJ_APP_DIR:-$HOME/jamjar-app}"
+  [ -d "$APPDIR/jamjar-desktop.app" ] || bash "$SELF/bundle-app.sh" "$APPDIR"
+  echo "opening the jamjar window as '$JAMJAR_NAME' -> $JAMJAR_URL"
+  exec open -g "$APPDIR/jamjar-desktop.app" --args \
+      --url "$JAMJAR_URL" --token "$SKEY" --name "$JAMJAR_NAME"
   ;;
 reaper)
   need_bins
