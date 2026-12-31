@@ -22,6 +22,28 @@ jobs:
       - run: cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path crates/desktop/Cargo.toml
 
+  # audit M2: the checked-in browser asset must match crates/wasm byte for
+  # byte. Rebuild in a clean checkout; any drift fails until
+  # tools/wasm_build.sh is re-run and committed. Pinned toolchain + pinned
+  # wasm-bindgen-cli make the build reproducible (verified 2026-12-31:
+  # sha256 b4c511a6... reproduced exactly).
+  wasm-asset:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo install wasm-bindgen-cli --version 0.2.100 --locked
+      - run: bash tools/wasm_build.sh
+      - name: asset must not drift
+        run: |
+          if ! git diff --exit-code crates/hub/assets/jamjam; then
+            echo "::error::crates/hub/assets/jamjam* are stale - run tools/wasm_build.sh and commit the rebuilt assets"
+            git diff --stat crates/hub/assets/
+            exit 1
+          fi
+
   windows:
     # Native MSVC build of the standalone player — this is what the join
     # page's Windows download links to (mingw ring-core link bug makes
