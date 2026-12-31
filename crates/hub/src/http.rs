@@ -416,7 +416,7 @@ fn session_file(hub: &Hub, name: &str) -> Option<std::path::PathBuf> {
 
 /// Every directory that may hold a session: the parent library plus the
 /// hub dir itself (tape sessions in the Docker/legacy layouts).
-fn session_roots(hub: &Hub) -> Vec<std::path::PathBuf> {
+pub(crate) fn session_roots(hub: &Hub) -> Vec<std::path::PathBuf> {
     let cur = std::path::Path::new(&hub.dir);
     // same rule as tape_root: a parent that IS the filesystem root is not a
     // library - scanning / on every dashboard refresh (and finding nothing)
@@ -969,11 +969,13 @@ fn qparam(query: &str, key: &str) -> Option<String> {
 }
 
 fn esc_html(v: &str) -> String {
+    // same charset as the JS esc() helpers (audit L7), incl. backtick
     v.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+        .replace('`', "&#96;")
 }
 
 /// Join landing page: what a bandmate sees when they click an invite link.

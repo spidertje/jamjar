@@ -215,6 +215,14 @@ key page — never the library. Override with `JAMJAR_PRIVATE=0` (env) or
 `--private` / `--public` (flags) only when you want an open jukebox. The live
 fold/join path is unaffected: players prove the key in their join message.
 
+## Tape retention
+
+Finished recordings accumulate until you say otherwise. Set
+`JAMJAR_KEEP_SESSIONS=N` to keep only the newest N finished session folders
+per library root: the hub prunes the rest when a room empties and once at
+startup, and never touches the live session. Unset (default) keeps
+everything.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |

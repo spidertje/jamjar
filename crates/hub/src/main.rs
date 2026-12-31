@@ -163,6 +163,9 @@ struct Hub {
     /// privacy gate (audit M7/M8): recordings, tape pages and the session
     /// index ride the session key (?t=), not just knowledge of the name
     private: bool,
+    /// retention (audit M6): finished session dirs kept per root after a
+    /// rotation; 0 = keep everything (the default until configured)
+    keep_sessions: usize,
     /// jam-room membership: name -> (salt announced over WS, UDP addr learned
     /// from the first valid packet — NAT rebinds update it)
     live: Mutex<std::collections::HashMap<String, LiveMember>>,
@@ -933,6 +936,10 @@ fn build_hub_tg(
         },
         live_tape,
         private,
+        keep_sessions: std::env::var("JAMJAR_KEEP_SESSIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0),
         tape: Mutex::new(None),
         tape_tx: if live_tape {
             let (tx, rx) = std::sync::mpsc::channel::<TapeCmd>();
@@ -1332,10 +1339,54 @@ where
                     .ok();
                 }
             }
+            // retention rides the rotation: a forgotten hub dir cannot fill
+            // the disk months after the last jam (audit M6)
+            prune_old_sessions(&hub);
         }
     }
     write_manifest(&hub);
     println!("player left: {name}");
+}
+
+/// Retention (audit M6): when `JAMJAR_KEEP_SESSIONS=N`, prune all but the
+/// newest N *finished* session dirs per library root. Runs when a room
+/// empties (right after the tape closed) and once at startup. The live
+/// session dir is never touched; pruning only ever deletes dirs older than
+/// the kept window, so finalized-ness is not a concern.
+pub(crate) fn prune_old_sessions(hub: &Hub) {
+    let keep = hub.keep_sessions;
+    if keep == 0 {
+        return;
+    }
+    let cur = std::path::Path::new(&hub.dir);
+    let cur_name = cur
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for root in crate::http::session_roots(hub) {
+        let mut done: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for e in entries.filter_map(|e| e.ok()) {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == cur_name || !p.is_dir() || !p.join("session.json").exists() {
+                continue;
+            }
+            let m = std::fs::metadata(p.join("session.json"))
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            done.push((m, p));
+        }
+        done.sort_by_key(|x| std::cmp::Reverse(x.0));
+        for (_, p) in done.iter().skip(keep) {
+            match std::fs::remove_dir_all(p) {
+                Ok(()) => println!("retention: pruned {}", p.display()),
+                Err(e) => eprintln!("retention: {} skipped: {e}", p.display()),
+            }
+        }
+    }
 }
 
 /// Create a single-use invite for `player`, valid for `hours`. Returns the
@@ -2032,6 +2083,9 @@ fn main() -> std::io::Result<()> {
             live_tape,
             private,
         )?;
+        // retention at boot too: a hub that sat off for months prunes the
+        // backlog the moment it wakes (audit M6)
+        prune_old_sessions(&hub);
         if jam_mode || both_mode {
             // fold relay rides the same port over UDP; failure is not fatal,
             // the WS binary carrier still serves everyone (browser first)
@@ -2097,6 +2151,54 @@ fn main() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn retention_keeps_newest_finished_sessions() {
+        use std::sync::Arc;
+        let base = std::env::temp_dir().join(format!("jjkeep{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let library = base.join("library");
+        let cur = library.join("live-cur");
+        let mut h = Arc::try_unwrap(build_hub(&cur.to_string_lossy(), "k", 120.0, 4).unwrap())
+            .unwrap_or_else(|_| panic!("fresh hub has one owner"));
+        h.keep_sessions = 1;
+        let hub = Arc::new(h);
+        let mk = |name: &str, days: u64| {
+            let d = library.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let f = d.join("session.json");
+            std::fs::write(&f, "{}").unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(86400 * days);
+            let times = std::fs::FileTimes::new().set_modified(t);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        };
+        mk("fin-old", 10);
+        mk("fin-mid", 5);
+        mk("fin-new", 1);
+        // a dir that is not a session must survive regardless of age
+        std::fs::create_dir_all(library.join("notasession")).unwrap();
+        prune_old_sessions(&hub);
+        assert!(!library.join("fin-old").exists());
+        assert!(!library.join("fin-mid").exists());
+        assert!(library.join("fin-new").exists(), "newest finished kept");
+        assert!(library.join("notasession").exists());
+        assert!(cur.exists(), "live session never touched");
+        // keep = 0 (default) never prunes
+        let h2 = Arc::try_unwrap(build_hub(&cur.to_string_lossy(), "k", 120.0, 4).unwrap())
+            .unwrap_or_else(|_| panic!("fresh hub has one owner"));
+        mk("fin-older", 20);
+        prune_old_sessions(&h2);
+        assert!(
+            library.join("fin-older").exists(),
+            "retention off by default"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
 
     #[test]
     fn san_host_extracts_hosts() {
