@@ -1462,8 +1462,9 @@ const JOINPAGE: &str = r##"<!doctype html>
   <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-windows-x86_64.zip">jamjar-windows.zip</a><br>
  <b>2.</b> unzip it anywhere. Windows may warn it&rsquo;s from an &ldquo;unknown publisher&rdquo;
   &mdash; that just means nobody paid Microsoft for a signature: <b>More info &rarr; Keep</b>.<br>
- <b>3.</b> open <b>PowerShell</b> (press the Start key, type &ldquo;powershell&rdquo;), paste
-  these two lines and press Enter:</div>
+ <b>3.</b> double-click <b>jamjar-desktop.exe</b> for the window app &mdash; or open
+  <b>PowerShell</b> (press the Start key, type &ldquo;powershell&rdquo;), paste these two
+  lines and press Enter to join <u>this</u> session directly:</div>
  <pre id="cmdB"></pre>
  <button onclick="copy('cmdB',this)">copy</button>
  <div class="hint" style="margin-top:6px">headphones on before the second line. the command
@@ -1472,7 +1473,8 @@ const JOINPAGE: &str = r##"<!doctype html>
  <div class="name">Linux</div>
  <div class="hint"><b>1.</b> download
   <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-linux-x86_64.tar.gz">jamjar-linux.tar.gz</a>
-  and unpack it.<br>
+  and unpack it. The folder holds <b>jamjar-desktop</b> (the window app),
+  <b>jamjar-client</b> (headless player) and <b>jamjar-hub</b> (to host).<br>
  <b>2.</b> in a terminal, inside the unpacked folder:</div>
  <pre id="cmdL"></pre>
  <button onclick="copy('cmdL',this)">copy</button></div>
@@ -1501,12 +1503,12 @@ function render(){
  document.getElementById('cmdA').textContent=
    'jamjar app --url '+wsurl()+' --token *** --name '+n;
  document.getElementById('cmdB').textContent=
-  'cd Downloads\\jamjar-windows\n.\\jamjar-client.exe --url '
+  'cd Downloads\\jamjar-windows\n.\\jamjar-desktop.exe --url '
   +wsurl()+' --token *** --name '+n
  document.getElementById('jamlink').href=
   '/jam?u='+ADDR+'&t='+CODE+'&n='+encodeURIComponent(n||'web')+MINV;
  document.getElementById('cmdL').textContent=
-  './jamjar-client --url '+wsurl()+' --token *** --name '+n
+  './jamjar-desktop --url '+wsurl()+' --token *** --name '+n
  const pw=/Win/.test(navigator.platform+ua());
  const cfg=pw
   ? 'ni $env:USERPROFILE\\.jamjar -Force; Set-Content "$env:USERPROFILE\\.jamjar\\config.env" "JAMJAR_URL='+wsurl()+'","JAMJAR_TOKEN='+CODE+'","JAMJAR_NAME='+n+'"'
@@ -2019,7 +2021,9 @@ mod ui_tests {
         assert!(JOINPAGE.contains("releases/latest/download/jamjar-windows-x86_64.zip"));
         assert!(JOINPAGE.contains("releases/latest/download/jamjar-linux-x86_64.tar.gz"));
         assert!(JOINPAGE.contains("id=\"cLinux\""));
-        assert!(JOINPAGE.contains("jamjar-client.exe"));
+        // the standalone path is the window app on every desktop platform
+        assert!(JOINPAGE.contains("jamjar-desktop.exe"));
+        assert!(JOINPAGE.contains("./jamjar-desktop --url"));
         assert!(JOINPAGE.contains("id=\"jamlink\""));
         assert!(JAMPAGE.contains("/jam.js") && JAMPAGE.contains("id=\"go\""));
         // insecure origins get a visible heads-up BEFORE joining

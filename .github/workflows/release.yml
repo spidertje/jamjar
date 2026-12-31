@@ -1,0 +1,93 @@
+name: release
+# Tag push (v*) builds the download bundles the connect page links to:
+# the window app (jamjar-desktop) included on every desktop platform.
+# (no ${{ }} interpolation in any run: block by policy - static content only)
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libopus-dev pkg-config libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p jamjar-hub -p jamjar-client
+      - run: cargo build --release --manifest-path crates/desktop/Cargo.toml
+      - name: package
+        run: |
+          mkdir -p out
+          cp target/release/jamjar-hub target/release/jamjar-client out/
+          cp crates/desktop/target/release/jamjar-desktop out/
+          cat > out/HOWTO.txt <<'EOF'
+          jamjar - internet jam room (aligned interval loop jamming)
+
+          window app:
+            ./jamjar-desktop --url wss://HOST:9443 --token SESSIONKEY --name yourname
+          headless player (same flags, no window):
+            ./jamjar-client --url wss://HOST:9443 --token SESSIONKEY --name yourname
+          host a session on this machine:
+            ./jamjar-hub --addr 0.0.0.0:9443 --http 0.0.0.0:9444 --dir ./jj-hub --token CHOOSE
+
+          Easiest: open the invite link your host sent - it fills all of
+          this in. Headphones are a hard requirement; mic needs https/wss.
+          EOF
+          tar czf jamjar-linux-x86_64.tar.gz -C out jamjar-hub jamjar-client jamjar-desktop HOWTO.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux
+          path: jamjar-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # bundled libopus ships cmake_minimum_required(<3.5); CMake 4 on the
+      # runner needs the policy floor (same escape hatch as the CI job)
+      - run: cargo build --release -p jamjar-client
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      - run: cargo build --release --manifest-path crates/desktop/Cargo.toml
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      - name: package
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/jamjar-client.exe, crates/desktop/target/release/jamjar-desktop.exe out/
+          @(
+            'jamjar - internet jam room (aligned interval loop jamming)',
+            '',
+            'window app (double-click it, or use the invite link):',
+            '  .\jamjar-desktop.exe --url wss://HOST:9443 --token SESSIONKEY --name yourname',
+            'headless player (same flags, no window):',
+            '  .\jamjar-client.exe --url wss://HOST:9443 --token SESSIONKEY --name yourname',
+            '',
+            'Easiest: open the invite link your host sent - it fills all of',
+            'this in. Headphones are a hard requirement; mic needs https/wss.'
+          ) | Set-Content out/HOWTO.txt
+          Compress-Archive -Path out/* -DestinationPath jamjar-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows
+          path: jamjar-windows-x86_64.zip
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "pkg-*"
+          path: rel
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: rel/*
+          generate_release_notes: true
