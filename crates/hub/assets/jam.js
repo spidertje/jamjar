@@ -24,6 +24,8 @@ registerProcessor('jamcap', Cap);`;
 let jam, ws, ctx, master, revSend, rev;
 let offset = 0, t0 = 0, bpm = 120, bpi = 4, iv = 2, frames = 9600;
 let started = false, closed = false, pongs = [];
+// interval handles (audit M4): exactly one of each, cleared on Leave
+let tickTimer = null, netTimer = null, tapeTimer = null;
 let capStream = null; // the getUserMedia stream, so Leave can free the mic
 let nextBeat = 0, bucketN = -1, micPos = 0, micBucket = null;
 let bitrate = 96000;
@@ -129,8 +131,8 @@ async function onWelcome(m) {
   bucketN = bucketIndex();
   micBucket = new Float32Array(frames);
   micPos = 0;
-  setInterval(tick, 250);
-  setInterval(pumpNet, 5000);
+  tickTimer ??= setInterval(tick, 250);
+  netTimer ??= setInterval(pumpNet, 5000);
   buildMixer(m.players || []);
   try { fetchMix(); } catch (e) {}
   st.textContent = 'in session as ' + NAME + (TONE ? ' [test tone]' : '') +
@@ -512,12 +514,12 @@ async function startLive(m) {
     tapeAnchor = { u: Date.now() / 1000, p: Date.now() };
     ws.send(JSON.stringify({
       type: 'tape_open', session: tapeClaim.session, token: tapeClaim.token }));
-    setInterval(tapeFlush, 3000);
+    tapeTimer ??= setInterval(tapeFlush, 3000);
   }
   st.textContent = 'in the fold as ' + NAME + (TONE ? ' [test tone]' : '') +
     (tapeClaim ? ' \u2014 live, a tape is kept, expect ~60 ms'
                : ' \u2014 live, nothing recorded, expect ~60 ms');
-  setInterval(pumpNet, 5000);
+  netTimer ??= setInterval(pumpNet, 5000);
   drawLive();
   try { startCapture(); } catch (e) { micDenied(e); }
 }
@@ -777,6 +779,10 @@ $('go').addEventListener('click', join);
 $('stop').addEventListener('click', () => {
   closed = true;
   started = false; // parks tick() and pumpNet() until a rejoin
+  // retire the tickers too (audit M4): a rejoin re-arms exactly one of each
+  clearInterval(tickTimer); tickTimer = null;
+  clearInterval(netTimer); netTimer = null;
+  clearInterval(tapeTimer); tapeTimer = null;
   try { ws.close(); } catch (e) {}
   // the browser shows the tab's mic indicator while the TRACKS live, and
   // closing the AudioContext does not stop them - end them explicitly

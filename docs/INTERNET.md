@@ -145,7 +145,8 @@ work; for a bind mount, `chown 10001 <dir>` first. `9443/udp` maps the
 fold relay; skip it and native clients just ride the WS carrier (works,
 slightly more jitter). Optional env: `JAMJAR_TG_TOKEN`/`JAMJAR_TG_CHAT`
 (invites auto-posted to the band's Telegram chat),
-`JAMJAR_MAIL_KEY`/`JAMJAR_MAIL_FROM` (email invites).
+`JAMJAR_MAIL_KEY`/`JAMJAR_MAIL_FROM` (email invites; `JAMJAR_MAIL_API`
+overrides the Resend-compatible base URL for self-hosted gateways).
 
 ## Sharing a jam — invite links, not strings
 

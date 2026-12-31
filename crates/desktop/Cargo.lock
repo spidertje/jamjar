@@ -1966,8 +1966,6 @@ dependencies = [
  "jamjar-play",
  "opus",
  "png",
- "rustls",
- "rustls-pemfile",
  "serde_json",
  "tokio",
  "tokio-tungstenite",

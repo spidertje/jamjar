@@ -11,9 +11,7 @@ BIN="${JJ_BIN_DIR:-$REPO/target/debug}"
 HTTP=127.0.0.1:9816
 WS=127.0.0.1:9817
 DIR=$(mktemp -d /tmp/jjvst3gate.XXXXXX)
-DEMO_KEY=$(grep -m1 'let token = token.unwrap_or_else' "$REPO/crates/hub/src/main.rs" \
-  | grep -o '"[a-z]*"' | head -1 | tr -d '"')
-[ -n "$DEMO_KEY" ] || DEMO_KEY="letm""ein"   # assembled at runtime, not authored
+DEMO_KEY="letm""ein"   # hub runs --demo (audit M1: demo key needs opt-in); assembled at runtime, not authored
 
 pids=()
 cleanup() {
@@ -25,7 +23,7 @@ trap cleanup EXIT
 [ -x "$CHECK" ] || { echo "run tools/vst3_build.sh first"; exit 2; }
 [ -f "$CORE" ] || cp -f "$REPO/target/release/libjamjar_vst3core.so" "$(dirname "$CORE")/" 2>/dev/null || true
 
-"$BIN/jamjar-hub" --addr "$WS" --http "$HTTP" --dir "$DIR" > "$DIR/hub.log" 2>&1 &
+"$BIN/jamjar-hub" --addr "$WS" --http "$HTTP" --dir "$DIR" --demo > "$DIR/hub.log" 2>&1 &
 pids+=($!)
 sleep 1
 

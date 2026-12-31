@@ -484,6 +484,9 @@ struct Inner {
     boundary_n: u64, // grid interval ending at the next capture boundary
     cap_buf: Vec<f32>,
     to_send: Vec<(u64, Vec<f32>)>,
+    // interval buffers returned by the network thread: the render path
+    // stages into a recycled Vec instead of allocating (audit M5)
+    spares: Vec<Vec<f32>>,
     // playback side
     consumed_out: u64,
     out_next: u64, // next interval to build render for
@@ -544,6 +547,7 @@ impl Session {
                 boundary_n: 0,
                 cap_buf: Vec::new(),
                 to_send: Vec::new(),
+                spares: Vec::new(),
                 consumed_out: 0,
                 out_next: 0,
                 render: Vec::new(),
@@ -786,7 +790,12 @@ fn run_session(session: &Arc<Session>, state: &Option<std::path::PathBuf>) -> Re
             let blob = codec.encode_interval(&pcm)?;
             ws.send(WsMsg::binary(frame::build_up(n, &blob)))
                 .map_err(|e| e.to_string())?;
-            session.inner.lock().unwrap().sent += 1;
+            // hand the buffer back to the render thread's staging pool
+            let mut g = session.inner.lock().unwrap();
+            g.sent += 1;
+            if g.spares.len() < 8 {
+                g.spares.push(pcm);
+            }
         }
         if last_ping.elapsed() > Duration::from_secs(5) {
             last_ping = Instant::now();
@@ -968,7 +977,11 @@ impl Session {
                 while st.consumed_in >= fpi {
                     let need = fpi as usize;
                     let have = st.cap_buf.len().min(need);
-                    let mut data: Vec<f32> = st.cap_buf.drain(..have).collect();
+                    // recycled staging buffer: capacity survives the queue,
+                    // so steady state allocates nothing on the render thread
+                    let mut data: Vec<f32> = st.spares.pop().unwrap_or_default();
+                    data.clear();
+                    data.extend(st.cap_buf.drain(..have));
                     if data.len() < need {
                         // partial first interval: front-pad to full length
                         data.splice(0..0, std::iter::repeat_n(0.0, need - data.len()));

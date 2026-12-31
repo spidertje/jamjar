@@ -40,6 +40,19 @@ fn parse_args() -> Args {
             other => eprintln!("unknown arg: {other}"),
         }
     }
+    // fail loud, not open (audit M1): the built-in demo key only ever rides
+    // a loopback target or an explicit JJ_DEMO=1 opt-in
+    if a.token == "letmein"
+        && std::env::var("JJ_DEMO").is_err()
+        && !(a.url.contains("127.0.0.1") || a.url.contains("localhost") || a.url.contains("[::1]"))
+    {
+        eprintln!(
+            "jamjar-desktop: refusing the built-in demo key against {} — set \
+             JJ_TOKEN/JAMJAR_TOKEN to the session key, or JJ_DEMO=1 to opt in",
+            a.url
+        );
+        std::process::exit(2);
+    }
     a
 }
 

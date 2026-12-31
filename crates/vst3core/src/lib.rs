@@ -20,6 +20,8 @@ fn trace(tag: &str) {
 }
 
 /// Parameter ids the shell registers (mirrors the CLAP plugin).
+/// Published ABI constants — `OTHERS` and the click level ride the C header
+/// for external shells even where our own wrapper does not read them (L3).
 pub const JJ_PID_CLICK: u32 = 1;
 pub const JJ_PID_OTHERS: u32 = 2;
 
@@ -141,6 +143,10 @@ pub unsafe extern "C" fn jamjar_level(h: *mut Session, pid: u32) -> f64 {
 
 /// Debug aid: copy the heartbeat JSON into buf (NUL-terminated).
 /// Returns bytes written excluding the NUL, or -1 if the buffer is too small.
+///
+/// Part of the published C ABI surface: our own VST3 wrapper does not use
+/// it, external hosts get status introspection for free (in-repo coverage
+/// is the smoke test below). (audit L3: intentional, do not prune)
 ///
 /// # Safety
 /// `h` live handle; `buf` writable region of `cap` bytes.

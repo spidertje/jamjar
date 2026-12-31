@@ -9,6 +9,7 @@ hound = "3.5"
 opus = "0.3"
 # force the bundled static libopus into opus 0.3's backend (feature
 # unification): release binaries must run on boxes without libopus0
+# (audit L4: deliberate backend pin, the `opus` wrapper builds on this crate)
 audiopus_sys = { version = "0.2", features = ["static"] }
 rubato = "5.1.1"
 

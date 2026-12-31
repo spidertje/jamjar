@@ -1,6 +1,7 @@
 target/
 jamjar.env
 core.[0-9]*
+*.log
 dist/jamjar-linux/jamjar-hub
 dist/*.zip
 dist/*.tar.gz

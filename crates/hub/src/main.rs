@@ -1684,16 +1684,6 @@ pub fn invite_links(
     }
 }
 
-pub fn invite_link(public: &str, ws_hint: &str, code: &str, name: &str) -> String {
-    format!(
-        "{}/join?u={}&t={}&n={}",
-        public.trim_end_matches('/'),
-        pct(ws_hint),
-        code,
-        pct(name)
-    )
-}
-
 fn die(msg: String) -> ! {
     eprintln!("jamjar-hub: {msg}");
     std::process::exit(2);
@@ -1703,7 +1693,7 @@ fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let mut addr = "127.0.0.1:9443".to_string();
     let mut dir = "/tmp/jamjar-session".to_string();
-    // session key: --token «redacted-secret» JAMJAR_TOKEN env > built-in demo value
+    // session key: --token «redacted-secret» JAMJAR_TOKEN env > demo key (opt-in only)
     let mut token = std::env::var("JAMJAR_TOKEN");
     let mut bpm = 120.0f64;
     let mut bpi = 4u32;
@@ -1744,6 +1734,7 @@ fn main() -> std::io::Result<()> {
         .filter(|s| !s.is_empty())
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     let mut priv_opt: Option<bool> = None;
+    let mut demo_flag = false; // --demo: opt in to the shared demo session key (M1)
     let mut tls_opt: Option<bool> = None; // --self-signed / --insecure, last wins
     let mut jam_mode = false; // --mode jam: live fold room (docs/LIVE-WIRE.md)
     let mut both_mode = false; // --mode both: the web page picks fold or grid per join
@@ -1832,6 +1823,7 @@ fn main() -> std::io::Result<()> {
             }
             "--private" => priv_opt = Some(true),
             "--public" => priv_opt = Some(false),
+            "--demo" => demo_flag = true,
             "--tg-token" => {
                 tg_token = Some(
                     args.next()
@@ -1899,11 +1891,26 @@ fn main() -> std::io::Result<()> {
             "invalid grid: bpm={bpm} bpi={bpi} (need 20..=300 bpm, 1..=64 bpi)"
         ));
     }
-    let token = token.unwrap_or_else(|_| "letmein".to_string());
+    // fail loud, not open (audit M1): the shared demo key needs an explicit
+    // opt-in; without a key the hub refuses to start rather than wave in
+    // everyone who ever reads this repo
+    let demo = std::env::var("JAMJAR_DEMO")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+        || demo_flag;
+    let token = token.unwrap_or_else(|_| {
+        if demo {
+            "letmein".to_string()
+        } else {
+            die("no session key: pass --token or set JAMJAR_TOKEN \
+                 (--demo opts in to the shared demo key, for trusted-LAN demos only)"
+                .to_string())
+        }
+    });
     if token == "letmein" {
         println!(
-            "WARNING: using the built-in demo session key — set --token or JAMJAR_TOKEN \
-             for anything beyond a trusted-LAN demo"
+            "WARNING: built-in demo session key (explicit --demo opt-in) — anyone \
+             with this repo knows it; set --token or JAMJAR_TOKEN for real sessions"
         );
     }
     let tg = match (tg_token, tg_chat) {

@@ -44,7 +44,7 @@ impl StemWriter {
             fpi,
             "stem must be exactly one interval long (grid alignment)"
         );
-        // 9-digit zero pad: merge_player sorts lexicographically and must
+        // 9-digit zero pad: stem readers sort lexicographically and must
         // stay correct past 99_999 intervals
         let path = pdir.join(format!("interval_{n:09}.wav"));
         let mut w = hound::WavWriter::create(&path, self.spec()).map_err(eio)?;
@@ -54,26 +54,6 @@ impl StemWriter {
         w.finalize().map_err(eio)?;
         Ok(path)
     }
-
-    /// Concatenate a player's intervals into one stem WAV (session export).
-    pub fn merge_player(&self, player: &str) -> std::io::Result<PathBuf> {
-        let pdir = self.dir.join(player);
-        let mut intervals: Vec<_> = std::fs::read_dir(&pdir)?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("interval_"))
-            .collect();
-        intervals.sort_by_key(|e| e.file_name());
-        let out = pdir.join("stem.wav");
-        let mut w = hound::WavWriter::create(&out, self.spec()).map_err(eio)?;
-        for entry in intervals {
-            let mut reader = hound::WavReader::open(entry.path()).map_err(eio)?;
-            for s in reader.samples::<f32>() {
-                w.write_sample(s.map_err(eio)?).map_err(eio)?;
-            }
-        }
-        w.finalize().map_err(eio)?;
-        Ok(out)
-    }
 }
 
 #[cfg(test)]
@@ -81,7 +61,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_and_merge_roundtrip() {
+    fn write_roundtrip() {
         let grid = Grid {
             bpm: 120.0,
             bpi: 4,
@@ -93,11 +73,10 @@ mod tests {
             let s: Vec<f32> = (0..grid.frames_per_interval())
                 .map(|i| (i as f32 * 0.01).sin())
                 .collect();
-            sw.write_interval("alice", &grid, n, &s).unwrap();
+            let path = sw.write_interval("alice", &grid, n, &s).unwrap();
+            let r = hound::WavReader::open(path).unwrap();
+            assert_eq!(r.len() as u64, grid.frames_per_interval());
         }
-        let merged = sw.merge_player("alice").unwrap();
-        let r = hound::WavReader::open(merged).unwrap();
-        assert_eq!(r.len() as u64, 3 * grid.frames_per_interval());
         std::fs::remove_dir_all(&tmp).ok();
     }
 }
