@@ -37,13 +37,18 @@ jobs:
       - name: Smoke test the image
         run: |
           set -euo pipefail
-          docker run -d --name jj -p 127.0.0.1:9443:9443 -p 127.0.0.1:9444:9444 jamjar-hub:smoke
+          # M1: the hub refuses to start without a key - and M7: a non-loopback
+          # bind (0.0.0.0, which the image always uses) lands PRIVATE, so
+          # smoke carries the key and asserts the gate is on
+          docker run -d --name jj -e JAMJAR_TOKEN=smokekey -p 127.0.0.1:9443:9443 -p 127.0.0.1:9444:9444 jamjar-hub:smoke
           trap 'docker logs jj; docker rm -f jj' EXIT
           for i in $(seq 1 30); do
             curl -fsSk -o /dev/null https://127.0.0.1:9444/api/state && break
             sleep 1
           done
-          curl -fsSk https://127.0.0.1:9444/ | grep -qi jamjar
+          curl -fsSk https://127.0.0.1:9444/api/state | grep -q '"private":true'
+          curl -fsSk 'https://127.0.0.1:9444/api/state?t=smokekey' | grep -q '"auth":true'
+          curl -fsSk 'https://127.0.0.1:9444/?t=smokekey' | grep -qi jamjar
           curl -fsSk 'https://127.0.0.1:9444/join?t=aaaaaaaaaa&u=jam.test:9443&n=dockertest' \
             | grep -qi dockertest
           curl -fsSk https://127.0.0.1:9444/qr.js | grep -qi 'QR Code Generator'
