@@ -830,8 +830,6 @@ dependencies = [
  "jamjar-live",
  "jamjar-play",
  "opus",
- "rustls",
- "rustls-pemfile",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
