@@ -17,6 +17,13 @@ use jamjar_play::{ca_config, live::LiveAudio, open_device, pick_config, unix_sec
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+/// Poison-tolerant lock (audit M3): the TUI must degrade, not crash. A
+/// panic on another thread leaves that slot's data as-is; showing stale
+/// state beats killing the app — and the panic still reaches stderr via
+/// the default hook.
+pub(crate) fn lk<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 pub const ST_IDLE: u8 = 0;
 pub const ST_CONNECTING: u8 = 1;
@@ -122,14 +129,14 @@ impl Handle {
                     Ok(()) => "session closed".to_string(),
                     Err(e) => e,
                 };
-                *s2.err.lock().unwrap() = Some(msg);
+                *lk(&s2.err) = Some(msg);
             }
-            s2.players.lock().unwrap().clear();
-            *s2.clock.lock().unwrap() = None;
-            *s2.joined_at.lock().unwrap() = None;
-            *a2.lock().unwrap() = None;
-            *l2.lock().unwrap() = None;
-            s2.fold.lock().unwrap().clear();
+            lk(&s2.players).clear();
+            *lk(&s2.clock) = None;
+            *lk(&s2.joined_at) = None;
+            *lk(&a2) = None;
+            *lk(&l2) = None;
+            lk(&s2.fold).clear();
             s2.bloom.store(false, Ordering::SeqCst);
         });
         Arc::new(Handle {
@@ -147,12 +154,12 @@ impl Handle {
 
     /// Live fold state (None unless we are in a jam room).
     pub fn live(&self) -> Option<LiveCell> {
-        self.live.lock().unwrap().clone()
+        lk(&self.live).clone()
     }
 
     /// Live audio state (None until devices opened).
     pub fn audio(&self) -> Option<Arc<Mutex<AudioState>>> {
-        self.audio.lock().unwrap().clone()
+        lk(&self.audio).clone()
     }
 
     /// Ask the session to stop; the net loop notices within ~200 ms and
@@ -265,7 +272,7 @@ async fn run_session(
                                 break;
                             }
                             Msg::RoomStats { players } => {
-                                *snap.players.lock().unwrap() =
+                                *lk(&snap.players) =
                                     build_cards(&opts.name, 0.0, (0, 0, 0), players);
                             }
                             _ => {}
@@ -285,13 +292,13 @@ async fn run_session(
         sample_rate: 48000,
     };
     // monotonic anchor for the UI pulse
-    *snap.clock.lock().unwrap() = Some(Clock {
+    *lk(&snap.clock) = Some(Clock {
         anchor: Instant::now(),
         hub_secs: unix_secs() + sync.offset,
         t0_millis,
         grid,
     });
-    *snap.joined_at.lock().unwrap() = Some(Instant::now());
+    *lk(&snap.joined_at) = Some(Instant::now());
     snap.own_rtt
         .store(sync.delay.max(0.0).to_bits(), Ordering::Relaxed);
     snap.status.store(ST_CONNECTED, Ordering::SeqCst);
@@ -315,7 +322,7 @@ async fn run_session(
     );
     st.cap_n = grid.interval_at(st.in_anchor);
     let audio = Arc::new(Mutex::new(st));
-    *audio_slot.lock().unwrap() = Some(audio.clone());
+    *lk(audio_slot) = Some(audio.clone());
 
     let err_fn = |e| eprintln!("audio stream error: {e}");
     use cpal::traits::{DeviceTrait, StreamTrait};
@@ -336,7 +343,7 @@ async fn run_session(
                                 .map(|f| f.iter().sum::<f32>() / in_ch as f32)
                                 .collect()
                         };
-                        s_in.lock().unwrap().capture(&mono);
+                        lk(&s_in).capture(&mono);
                     },
                     err_fn,
                     None,
@@ -347,7 +354,7 @@ async fn run_session(
                     &in_cfg.config(),
                     move |data: &[i16], _| {
                         let mono = jamjar_play::downmix(data, in_ch);
-                        s_in.lock().unwrap().capture(&mono);
+                        lk(&s_in).capture(&mono);
                     },
                     err_fn,
                     None,
@@ -368,7 +375,7 @@ async fn run_session(
                 .build_output_stream(
                     &out_cfg.config(),
                     move |data: &mut [f32], _| {
-                        let mut st = s_out.lock().unwrap();
+                        let mut st = lk(&s_out);
                         let n = data.len() / out_ch;
                         let mut mono = vec![0.0f32; n];
                         st.play(&mut mono);
@@ -386,7 +393,7 @@ async fn run_session(
                 .build_output_stream(
                     &out_cfg.config(),
                     move |data: &mut [i16], _| {
-                        let mut st = s_out.lock().unwrap();
+                        let mut st = lk(&s_out);
                         let n = data.len() / out_ch;
                         let mut mono = vec![0.0f32; n];
                         st.play(&mut mono);
@@ -418,7 +425,7 @@ async fn run_session(
         eprintln!("jamjar: no output ({e}); you will not hear the room");
     }
     if input_stream.is_err() {
-        audio.lock().unwrap().muted.store(true, Ordering::Relaxed);
+        lk(&audio).muted.store(true, Ordering::Relaxed);
     }
     let mut streams: Vec<cpal::Stream> = Vec::new();
     if let Ok(s) = output_stream {
@@ -463,7 +470,7 @@ async fn run_session(
                                         let fpi = grid.frames_per_interval() as usize;
                                         match codec.decode_interval(&f.payload, fpi) {
                                             Ok(pcm) => {
-                                                audio.lock().unwrap().received.insert((other.to_string(), f.n), pcm);
+                                                lk(&audio).received.insert((other.to_string(), f.n), pcm);
                                             }
                                             Err(e) => eprintln!("decode: {e}"),
                                         }
@@ -477,8 +484,8 @@ async fn run_session(
                             match m {
                                 Msg::RoomStats { players } => {
                                     let (sent, heard, dropouts) =
-                                        audio.lock().unwrap().counters();
-                                    *snap.players.lock().unwrap() =
+                                        lk(&audio).counters();
+                                    *lk(&snap.players) =
                                         build_cards(&name, rtt_ms, (sent, heard, dropouts), players);
                                 }
                                 Msg::Pong { t0, .. } => {
@@ -499,7 +506,7 @@ async fn run_session(
                 }
             }
             _ = net_ticker.tick() => {
-                let (sent, heard, dropouts) = audio.lock().unwrap().counters();
+                let (sent, heard, dropouts) = lk(&audio).counters();
                 let stats = serde_json::to_string(&Msg::Stats {
                     sent,
                     heard,
@@ -619,9 +626,7 @@ fn ingest_live(
         return; // keepalive hello
     }
     if let Ok(n) = dec.decode_float(&payload, decode_buf, false) {
-        la.lock()
-            .unwrap()
-            .push_pcm(salt, &decode_buf[..n], mono_ms());
+        lk(la).push_pcm(salt, &decode_buf[..n], mono_ms());
     }
 }
 
@@ -656,8 +661,8 @@ where
     use tokio_tungstenite::tungstenite::Message;
 
     let la: LiveCell = Arc::new(Mutex::new(LiveAudio::new(60, 200)));
-    *live_slot.lock().unwrap() = Some(la.clone());
-    let handles = la.lock().unwrap().handles();
+    *lk(live_slot) = Some(la.clone());
+    let handles = lk(&la).handles();
     let err_fn = |e| eprintln!("audio stream error: {e}");
 
     let input_stream = (|| -> Result<cpal::Stream, String> {
@@ -677,7 +682,7 @@ where
                                 .map(|f| f.iter().sum::<f32>() / in_ch as f32)
                                 .collect()
                         };
-                        s_in.lock().unwrap().capture(&mono);
+                        lk(&s_in).capture(&mono);
                     },
                     err_fn,
                     None,
@@ -688,7 +693,7 @@ where
                     &in_cfg.config(),
                     move |data: &[i16], _| {
                         let mono = jamjar_play::downmix(data, in_ch);
-                        s_in.lock().unwrap().capture(&mono);
+                        lk(&s_in).capture(&mono);
                     },
                     err_fn,
                     None,
@@ -711,7 +716,7 @@ where
                     move |data: &mut [f32], _| {
                         let n = data.len() / out_ch;
                         let mut mono = vec![0.0f32; n];
-                        s_out.lock().unwrap().play(&mut mono);
+                        lk(&s_out).play(&mut mono);
                         for (i, m) in mono.iter().enumerate() {
                             for c in 0..out_ch {
                                 data[i * out_ch + c] = *m;
@@ -728,7 +733,7 @@ where
                     move |data: &mut [i16], _| {
                         let n = data.len() / out_ch;
                         let mut mono = vec![0.0f32; n];
-                        s_out.lock().unwrap().play(&mut mono);
+                        lk(&s_out).play(&mut mono);
                         let mut pos = 0usize;
                         for m in mono.iter() {
                             let v = <i16 as cpal::FromSample<f32>>::from_sample_(*m);
@@ -789,7 +794,7 @@ where
     ))
     .await
     .map_err(|e| e.to_string())?;
-    *snap.joined_at.lock().unwrap() = Some(Instant::now());
+    *lk(&snap.joined_at) = Some(Instant::now());
     snap.status.store(ST_CONNECTED, Ordering::SeqCst);
 
     // rehearsal tape: our own capture rides this same socket as JTP1
@@ -837,7 +842,7 @@ where
                 if stop.load(Ordering::SeqCst) { break Ok(()); }
             }
             _ = feed.tick() => {
-                let frames = la.lock().unwrap().take_capture();
+                let frames = lk(&la).take_capture();
                 for f in frames {
                     let Ok(n) = enc.encode_float(&f, &mut encbuf) else { continue };
                     if tape_open && tape_ready && tape_log.len() < 1500 {
@@ -888,10 +893,10 @@ where
                                     for p in &peers {
                                         openers.entry(p.salt).or_insert_with(|| Opener::new(&key, p.salt));
                                     }
-                                    la.lock().unwrap().apply_roster(&named);
+                                    lk(&la).apply_roster(&named);
                                 }
                                 Msg::RoomStats { players } => {
-                                    *snap.players.lock().unwrap() = build_cards(
+                                    *lk(&snap.players) = build_cards(
                                         &name,
                                         if rtt_ms.is_finite() { rtt_ms } else { 0.0 },
                                         (sent_total, heard_total, drop_total),
@@ -908,7 +913,7 @@ where
                                 }
                                 Msg::TapeReady { .. } => {
                                     tape_ready = true;
-                                    *snap.tape.lock().unwrap() = true;
+                                    *lk(&snap.tape) = true;
                                     eprintln!("REC: this hub keeps a rehearsal tape");
                                 }
                                 Msg::TapeError { why } => {
@@ -928,7 +933,7 @@ where
                 }
             }
             _ = net_ticker.tick() => {
-                let st = la.lock().unwrap().stats();
+                let st = lk(&la).stats();
                 heard_total += st.heard;
                 drop_total += st.dropouts;
                 let stats = serde_json::to_string(&Msg::Stats {
@@ -952,7 +957,7 @@ where
             }
             _ = fold_ticker.tick() => {
                 let (rows, st) = {
-                    let g = la.lock().unwrap();
+                    let g = lk(&la);
                     let rows: Vec<FoldRow> = g
                         .fold_rows()
                         .into_iter()
@@ -969,7 +974,7 @@ where
                 drop_total += st.dropouts;
                 let bloom = rows.iter().any(|r| r.bloomed);
                 snap.bloom.store(bloom, Ordering::Relaxed);
-                *snap.fold.lock().unwrap() = rows;
+                *lk(&snap.fold) = rows;
             }
         }
     };

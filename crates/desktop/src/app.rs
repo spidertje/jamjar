@@ -5,6 +5,7 @@
 //! Text is ASCII-only and every icon is a painter shape: egui's bundled
 //! fonts never tofu, whatever the OS ships (the U+23F8 lesson).
 
+use crate::session::lk;
 use crate::session::{Card, FoldRow, Handle, JoinOpts, ST_CONNECTED, ST_CONNECTING, ST_ERROR};
 use eframe::egui::{self, Color32, FontId, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 use std::sync::atomic::Ordering;
@@ -180,8 +181,8 @@ impl App {
         let Some(sess) = &self.sess else { return };
         // grid rooms mute AudioState, fold rooms mute LiveAudio — same bolt
         let muted_flag = match (sess.live(), sess.audio()) {
-            (Some(la), _) => la.lock().unwrap().handles().muted.clone(),
-            (None, Some(a)) => a.lock().unwrap().muted.clone(),
+            (Some(la), _) => lk(&la).handles().muted.clone(),
+            (None, Some(a)) => lk(&a).muted.clone(),
             (None, None) => {
                 ui.spinner();
                 return;
@@ -241,7 +242,7 @@ impl App {
             FontId::proportional(42.0),
             TEXT,
         );
-        let elapsed = sess.snap.joined_at.lock().unwrap().map(|t| t.elapsed());
+        let elapsed = lk(&sess.snap.joined_at).map(|t| t.elapsed());
         if let Some(e) = elapsed {
             let mm = e.as_secs() / 60;
             let ss = e.as_secs() % 60;
@@ -260,10 +261,8 @@ impl App {
             self.sess.as_ref().and_then(|s| s.live()),
             self.sess.as_ref().and_then(|s| s.audio()),
         ) {
-            (Some(la), _) => {
-                f32::from_bits(la.lock().unwrap().handles().peak.swap(0, Ordering::Relaxed))
-            }
-            (None, Some(a)) => a.lock().unwrap().drain_peak(),
+            (Some(la), _) => f32::from_bits(lk(&la).handles().peak.swap(0, Ordering::Relaxed)),
+            (None, Some(a)) => lk(&a).drain_peak(),
             (None, None) => return,
         };
         let frac = ((dbfs(peak) + 60.0) / 60.0).clamp(0.0, 1.0);
@@ -298,11 +297,11 @@ impl App {
     fn fold_panel(&self, ui: &mut egui::Ui) {
         let Some(sess) = &self.sess else { return };
         let Some(la) = sess.live() else { return };
-        let rows: Vec<FoldRow> = sess.snap.fold.lock().unwrap().clone();
+        let rows: Vec<FoldRow> = lk(&sess.snap.fold).clone();
         let bloom = sess.snap.bloom.load(Ordering::Relaxed);
         ui.add_space(10.0);
         ui.separator();
-        let taped = *sess.snap.tape.lock().unwrap();
+        let taped = *lk(&sess.snap.tape);
         ui.label(
             egui::RichText::new(if taped {
                 "LIVE FOLD - REC: a rehearsal tape is kept"
@@ -351,14 +350,14 @@ impl App {
                     .size(12.0),
             );
             if ui.button("reset buffer").clicked() {
-                la.lock().unwrap().reset_bloom();
+                lk(&la).reset_bloom();
             }
         }
     }
 
     fn room_rows(&self, ui: &mut egui::Ui) {
         let Some(sess) = &self.sess else { return };
-        let cards: Vec<Card> = sess.snap.players.lock().unwrap().clone();
+        let cards: Vec<Card> = lk(&sess.snap.players).clone();
         if cards.is_empty() {
             ui.label(
                 egui::RichText::new("waiting for the room list...")
@@ -605,7 +604,7 @@ impl eframe::App for App {
                     let err = self
                         .sess
                         .as_ref()
-                        .and_then(|s| s.snap.err.lock().unwrap().clone())
+                        .and_then(|s| lk(&s.snap.err).clone())
                         .unwrap_or_else(|| "connection lost".into());
                     ui.label(egui::RichText::new(format!("lost the jam: {err}")).color(RED));
                     ui.label(

@@ -10,6 +10,7 @@
 mod app;
 mod session;
 
+use crate::session::lk;
 use session::{Handle, JoinOpts, ST_CONNECTED, ST_ERROR};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -76,17 +77,17 @@ fn probe(a: &Args) -> Result<(), String> {
     while started.elapsed() < Duration::from_secs(12) {
         match h.status() {
             ST_ERROR => {
-                let err = h.snap.err.lock().unwrap().clone().unwrap_or_default();
+                let err = lk(&h.snap.err).clone().unwrap_or_default();
                 println!(r#"{{"status":"error","why":{err:?}}}"#);
                 return Err("session error".into());
             }
             ST_CONNECTED => {
-                if let Some(c) = h.snap.clock.lock().unwrap().as_ref() {
+                if let Some(c) = lk(&h.snap.clock).as_ref() {
                     let (t, _) = c.take_phase();
                     take_start.get_or_insert(t);
                     take_end = t;
                 }
-                let cards = h.snap.players.lock().unwrap().clone();
+                let cards = lk(&h.snap.players).clone();
                 if !cards.is_empty() {
                     players = cards
                         .iter()
@@ -99,7 +100,7 @@ fn probe(a: &Args) -> Result<(), String> {
                         .collect();
                 }
                 if let Some(au) = h.audio() {
-                    let p = au.lock().unwrap().drain_peak();
+                    let p = lk(&au).drain_peak();
                     peak_seen = peak_seen.max(p);
                 }
                 if h.live().is_some() {
@@ -108,7 +109,7 @@ fn probe(a: &Args) -> Result<(), String> {
                     // fold; hold a few seconds of overlap before leaving
                     let seen_peer = h
                         .live()
-                        .map(|la| !la.lock().unwrap().fold_rows().is_empty())
+                        .map(|la| !lk(&la).fold_rows().is_empty())
                         .unwrap_or(false);
                     // hold six seconds AFTER the first peer lands: members
                     // that join late must still be folding when we report,
@@ -125,10 +126,8 @@ fn probe(a: &Args) -> Result<(), String> {
                     }
                     // read the fold directly: snap.fold is a 1 s GUI
                     // snapshot and would race a roster that just landed
-                    let rows: Vec<(String, u32, f64, bool)> = h
-                        .live()
-                        .map(|la| la.lock().unwrap().fold_rows())
-                        .unwrap_or_default();
+                    let rows: Vec<(String, u32, f64, bool)> =
+                        h.live().map(|la| lk(&la).fold_rows()).unwrap_or_default();
                     let fold: Vec<String> = rows
                         .iter()
                         .map(|(name, fill_ms, jit_ms, bloomed)| {
@@ -152,13 +151,11 @@ fn probe(a: &Args) -> Result<(), String> {
                         std::thread::sleep(Duration::from_millis(250));
                         continue;
                     }
-                    let (sent, heard, dropouts) = h
-                        .audio()
-                        .map(|au| au.lock().unwrap().counters())
-                        .unwrap_or((0, 0, 0));
+                    let (sent, heard, dropouts) =
+                        h.audio().map(|au| lk(&au).counters()).unwrap_or((0, 0, 0));
                     let muted = h
                         .audio()
-                        .map(|au| au.lock().unwrap().muted.load(Ordering::Relaxed))
+                        .map(|au| lk(&au).muted.load(Ordering::Relaxed))
                         .unwrap_or(false);
                     ok = true;
                     report = format!(
