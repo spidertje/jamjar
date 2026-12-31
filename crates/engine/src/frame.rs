@@ -51,11 +51,12 @@ pub fn parse(frame: &[u8]) -> Result<IntervalFrame<'_>, &'static str> {
     if kind != KIND_UP && kind != KIND_DOWN {
         return Err("unknown kind");
     }
-    let n = u64::from_le_bytes(frame[4..12].try_into().unwrap());
+    let n = u64::from_le_bytes(frame[4..12].try_into().map_err(|_| "short frame")?);
     let mut off = 12usize;
     let mut player = None;
     if kind == KIND_DOWN {
-        let plen = u16::from_le_bytes(frame[12..14].try_into().unwrap()) as usize;
+        let plen =
+            u16::from_le_bytes(frame[12..14].try_into().map_err(|_| "short frame")?) as usize;
         if frame.len() < 14 + plen {
             return Err("truncated name");
         }
@@ -65,7 +66,8 @@ pub fn parse(frame: &[u8]) -> Result<IntervalFrame<'_>, &'static str> {
     if frame.len() < off + 4 {
         return Err("truncated payload len");
     }
-    let dlen = u32::from_le_bytes(frame[off..off + 4].try_into().unwrap()) as usize;
+    let dlen =
+        u32::from_le_bytes(frame[off..off + 4].try_into().map_err(|_| "short frame")?) as usize;
     if dlen > MAX_PAYLOAD {
         return Err("payload too large");
     }

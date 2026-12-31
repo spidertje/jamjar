@@ -64,7 +64,11 @@ pub fn parse_chunk(bytes: &[u8]) -> Result<Vec<Rec>, &'static str> {
         if p + 10 > bytes.len() {
             return Err("tape chunk truncated");
         }
-        let hub_ms = u64::from_be_bytes(bytes[p..p + 8].try_into().unwrap());
+        let hub_ms = u64::from_be_bytes(
+            bytes[p..p + 8]
+                .try_into()
+                .map_err(|_| "tape chunk truncated")?,
+        );
         let len = u16::from_be_bytes([bytes[p + 8], bytes[p + 9]]) as usize;
         p += 10;
         if len == 0 || len > MAX_FRAME_LEN || p + len > bytes.len() {

@@ -7,7 +7,8 @@ const SESSION = decodeURIComponent(location.pathname.replace(/^\/tape\//, '').re
 const T = new URLSearchParams(location.search).get('t') || '';
 const tq = (sep) => T ? sep + 't=' + encodeURIComponent(T) : '';
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// one charset on every JS surface (audit L7): attribute-safe incl. backtick
+const esc = (s) => String(s).replace(/[<>&"'`]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;','`':'&#96;'}[c]));
 const hueOf = n => { let h = 0; for (const c of n) h = (h * 31 + c.charCodeAt(0)) % 360; return h };
 const fmtSize = b => b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.round(b / 1024) + ' KB';
 const fmtDur = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;

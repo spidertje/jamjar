@@ -53,8 +53,9 @@ const saltKey = (u) => u.join('.');
 
 // hub-side valid_name restricts players to [A-Za-z0-9_-], but the page is
 // also reachable with an attacker-chosen ?n=, so never trust it raw
-const esc = (v) => String(v).replace(/[&<>"]/g, (c) =>
-  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// one charset on every JS surface (audit L7): attribute-safe incl. backtick
+const esc = (v) => String(v).replace(/[&<>"'`]/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c]));
 
 function wsUrl() { return (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + ADDR + '/'; }
 
