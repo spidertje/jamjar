@@ -3,6 +3,9 @@
    presence per take comes from /api/session/<name> (stem files on disk),
    audio is the actual interval WAVs scheduled on the session's own grid. */
 const SESSION = decodeURIComponent(location.pathname.replace(/^\/tape\//, '').replace(/\/$/, ''));
+// private hub: the page was opened with ?t=<key> — pass it to the data fetches
+const T = new URLSearchParams(location.search).get('t') || '';
+const tq = (sep) => T ? sep + 't=' + encodeURIComponent(T) : '';
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const hueOf = n => { let h = 0; for (const c of n) h = (h * 31 + c.charCodeAt(0)) % 360; return h };
@@ -33,7 +36,7 @@ function buffer(player, take) {
   const key = player + ':' + take;
   let b = bufCache.get(key);
   if (!b) {
-    b = fetch(`/api/session/${encodeURIComponent(SESSION)}/wav/${encodeURIComponent(player)}/${take}`)
+    b = fetch(`/api/session/${encodeURIComponent(SESSION)}${tq('?')}/wav/${encodeURIComponent(player)}/${take}`)
       .then(r => r.ok ? r.arrayBuffer() : null)
       .then(ab => ab ? AC.decodeAudioData(ab) : null)
       .catch(() => null);
@@ -253,7 +256,7 @@ function toast(msg) {
   $('toasts').appendChild(t); setTimeout(() => t.remove(), 2600);
 }
 async function boot() {
-  const r = await fetch(`/api/session/${encodeURIComponent(SESSION)}`);
+  const r = await fetch(`/api/session/${encodeURIComponent(SESSION)}${tq('?')}`);
   if (!r.ok) { document.body.innerHTML = `<div class="wrap"><h1>no such session</h1>
     <p class="hint">${esc((await r.json().catch(() => ({}))).error || r.status)}</p></div>`; return; }
   S.sess = await r.json();

@@ -187,13 +187,14 @@ instant and shows the player the host's reason.
 ## API surface (for tinkering)
 
 ```
-GET  /                    session browser (guest view)
+GET  /                    session browser (guest view; key page when private)
 GET  /api/state           JSON: live room, sessions, mode, ws address
+                          (session index only with ?t=<key> when private)
 GET  /join?u=..&t=..&n=.. bandmate setup page behind a record invite
 GET  /jam?u=..&t=..&n=..[&m=jam|record]   the play page (two-card picker on `both`)
-GET  /tape/<session>      tape review page
-GET  /bundle/NAME         zip bundle (packaged on demand)
-GET  /preview/NAME        mixdown.wav
+GET  /tape/<session>      tape review page (needs ?t=<key> when private)
+GET  /bundle/NAME         zip bundle (packaged on demand; key when private)
+GET  /preview/NAME        mixdown.wav (key when private)
 POST /api/invite          {key,name,hours?} -> one-use code + link(s)
 POST /api/revoke          {key,code}
 POST /api/kick            {key,name}
@@ -201,6 +202,17 @@ POST /api/email           {key,code,to}  (with mail key configured)
 POST /api/mix             {name,...}     per-name mixer memory (no key)
 POST /api/backing/*       backing lane (host key)
 ```
+
+## Who may hear the recordings
+
+An internet-exposed hub is an invitation-only club, and the **privacy gate**
+keeps it that way: on any non-loopback site bind it is ON by default (mirrors
+the TLS rule). Recordings (`/bundle`, `/tape`, `/preview`, the tape data API)
+and the session index then require the session key as `?t=`, which every
+invite link already carries; anonymous visitors get the live room view and a
+key page — never the library. Override with `JAMJAR_PRIVATE=0` (env) or
+`--private` / `--public` (flags) only when you want an open jukebox. The live
+fold/join path is unaffected: players prove the key in their join message.
 
 ## Troubleshooting
 

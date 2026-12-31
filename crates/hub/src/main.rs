@@ -160,6 +160,9 @@ struct Hub {
     jam: bool,
     /// fold or grid per join: the web page's big buttons decide (Join.live)
     both: bool,
+    /// privacy gate (audit M7/M8): recordings, tape pages and the session
+    /// index ride the session key (?t=), not just knowledge of the name
+    private: bool,
     /// jam-room membership: name -> (salt announced over WS, UDP addr learned
     /// from the first valid packet — NAT rebinds update it)
     live: Mutex<std::collections::HashMap<String, LiveMember>>,
@@ -780,6 +783,7 @@ pub async fn run_with_modes(
         jam,
         both,
         false,
+        false,
     )?;
     if jam || both {
         if let Ok(u) = tokio::net::UdpSocket::bind(local).await {
@@ -867,6 +871,7 @@ fn build_hub(dir: &str, token: &str, bpm: f64, bpi: u32) -> std::io::Result<Arc<
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -886,6 +891,7 @@ fn build_hub_tg(
     jam: bool,
     both: bool,
     live_tape: bool,
+    private: bool,
 ) -> std::io::Result<Arc<Hub>> {
     std::fs::create_dir_all(dir)?;
     // grid starts at the next whole second after hub start
@@ -926,6 +932,7 @@ fn build_hub_tg(
             k
         },
         live_tape,
+        private,
         tape: Mutex::new(None),
         tape_tx: if live_tape {
             let (tx, rx) = std::sync::mpsc::channel::<TapeCmd>();
@@ -1729,6 +1736,14 @@ fn main() -> std::io::Result<()> {
         .ok()
         .filter(|s| !s.is_empty())
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    // privacy gate (audit M7/M8): --private/--public > JAMJAR_PRIVATE >
+    // default. Default mirrors the TLS rule: if the site binds non-loopback,
+    // recordings, tape pages and the session list need the session key.
+    let env_priv: Option<bool> = std::env::var("JAMJAR_PRIVATE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let mut priv_opt: Option<bool> = None;
     let mut tls_opt: Option<bool> = None; // --self-signed / --insecure, last wins
     let mut jam_mode = false; // --mode jam: live fold room (docs/LIVE-WIRE.md)
     let mut both_mode = false; // --mode both: the web page picks fold or grid per join
@@ -1815,6 +1830,8 @@ fn main() -> std::io::Result<()> {
                         .unwrap_or_else(|| die("--http needs a value".into())),
                 )
             }
+            "--private" => priv_opt = Some(true),
+            "--public" => priv_opt = Some(false),
             "--tg-token" => {
                 tg_token = Some(
                     args.next()
@@ -1987,6 +2004,13 @@ fn main() -> std::io::Result<()> {
         if let Some(n) = hint_note {
             eprintln!("{n}");
         }
+        // who may hear the recordings: the site stays open on a trusted-LAN
+        // bind, an internet-facing one keeps the library behind the key
+        let http_loopback = match &http_addr {
+            Some(h) => h.starts_with("127.") || h.starts_with("[::1]") || h.contains("localhost"),
+            None => true,
+        };
+        let private = priv_opt.or(env_priv).unwrap_or(!http_loopback);
         let hub = build_hub_tg(
             &dir,
             &token,
@@ -1999,6 +2023,7 @@ fn main() -> std::io::Result<()> {
             jam_mode,
             both_mode,
             live_tape,
+            private,
         )?;
         if jam_mode || both_mode {
             // fold relay rides the same port over UDP; failure is not fatal,
@@ -2039,6 +2064,12 @@ fn main() -> std::io::Result<()> {
                 "jamjar session browser on {}{h}",
                 if tls.is_some() { "https://" } else { "http://" }
             );
+            if private {
+                println!(
+                    "privacy gate: ON - recordings, tape pages and the session list \
+                     need the session key (?t=, carried by invite links)"
+                );
+            }
             if let Some(m) = &mail {
                 println!("email invites: on (via {} as {})", m.api, m.from);
             }
@@ -2209,6 +2240,7 @@ mod tests {
             true,
             false,
             true,
+            false,
         )
         .unwrap();
         tokio::spawn(async move { serve_ws(listener, hub, None).await.unwrap() });

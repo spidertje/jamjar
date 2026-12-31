@@ -221,6 +221,15 @@ pub async fn route(
         Some((p, q)) => (p, q),
         None => (path, ""),
     };
+    // privacy gate (audit M7/M8): on a private hub the recordings, the tape
+    // pages and the session index ride the session key as ?t= - the same
+    // stateless capability the invite links and the backing upload already
+    // use. The live room (join, presence, ws) is untouched: players carry
+    // the key in their join message anyway.
+    let authed = !hub.private || {
+        let t = url_param(query, "t");
+        crate::ct_eq(&t, &hub.room.lock().await.token)
+    };
     if method == "POST" {
         // per-listener mixer memory is the one keyless POST: a jam player
         // has no host key but should keep their mix across devices. Size
@@ -267,15 +276,38 @@ pub async fn route(
         return (405, "text/plain", b"GET/POST only".to_vec());
     }
     match path {
-        "/" | "/index.html" => (200, "text/html; charset=utf-8", PAGE.as_bytes().to_vec()),
+        "/" | "/index.html" => (
+            200,
+            "text/html; charset=utf-8",
+            if authed {
+                PAGE.as_bytes()
+            } else {
+                LOCKPAGE.as_bytes()
+            }
+            .to_vec(),
+        ),
         "/qr.js" => (
             200,
             "text/javascript; charset=utf-8",
             include_str!("../assets/qrcode.js").as_bytes().to_vec(),
         ),
-        "/api/state" => (200, "application/json", state_json(hub, ws_hint).await),
+        "/api/state" => (
+            200,
+            "application/json",
+            state_json(hub, ws_hint, authed).await,
+        ),
         "/api/mix" => load_mix(hub, query),
-        p if p.starts_with("/api/session/") => tape_api(hub, &p["/api/session/".len()..]),
+        p if p.starts_with("/api/session/") => {
+            if authed {
+                tape_api(hub, &p["/api/session/".len()..])
+            } else {
+                (
+                    401,
+                    "application/json",
+                    b"{\"error\":\"session key required (?t=)\"}".to_vec(),
+                )
+            }
+        }
         "/join" => join_page(query),
         "/jam" => {
             let mut page = JAMPAGE.as_bytes().to_vec();
@@ -309,11 +341,26 @@ pub async fn route(
             "application/wasm",
             include_bytes!("../assets/jamjam_bg.wasm").to_vec(),
         ),
-        p if p.starts_with("/bundle/") => bundle(hub, &p["/bundle/".len()..]).await,
+        p if p.starts_with("/bundle/") => {
+            if authed {
+                bundle(hub, &p["/bundle/".len()..]).await
+            } else {
+                (
+                    401,
+                    "application/json",
+                    b"{\"error\":\"session key required: open from the dashboard or append ?t=<key>\"}".to_vec(),
+                )
+            }
+        }
         p if p.starts_with("/tape/") => (
             200,
             "text/html; charset=utf-8",
-            TAPEPAGE.as_bytes().to_vec(),
+            if authed {
+                TAPEPAGE.as_bytes()
+            } else {
+                LOCKPAGE.as_bytes()
+            }
+            .to_vec(),
         ),
         "/tape.js" => (
             200,
@@ -321,6 +368,13 @@ pub async fn route(
             include_str!("../assets/tape.js").as_bytes().to_vec(),
         ),
         p if p.starts_with("/preview/") => {
+            if !authed {
+                return (
+                    401,
+                    "application/json",
+                    b"{\"error\":\"session key required (?t=)\"}".to_vec(),
+                );
+            }
             let name = &p["/preview/".len()..];
             match session_file(hub, name) {
                 Some(dir) => {
@@ -377,7 +431,8 @@ fn session_roots(hub: &Hub) -> Vec<std::path::PathBuf> {
     v
 }
 
-async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
+async fn state_json(hub: &Hub, ws_hint: &str, authed: bool) -> Vec<u8> {
+    let show_sessions = authed || !hub.private;
     let cur = std::path::Path::new(&hub.dir);
     let cur_name = cur
         .file_name()
@@ -473,8 +528,12 @@ async fn state_json(hub: &Hub, ws_hint: &str) -> Vec<u8> {
         "live": live,
         "mode": if hub.jam { "jam" } else if hub.both { "both" } else { "grid" },
         "live_tape": hub.live_tape,
+        "private": hub.private,
+        "auth": authed,
         "grid": grid,
-        "sessions": sessions,
+        // locked visitors get the live room only: the session index is the
+        // library's table of contents (audit M8)
+        "sessions": if show_sessions { sessions } else { Vec::<serde_json::Value>::new() },
         "ws_addr": ws_hint,
     })
     .to_string()
@@ -1170,6 +1229,29 @@ async fn admin(
 
 /// Browser jam session (beta): plays and uploads entirely in the page
 /// using the jamjar-wasm module. Same invite params as /join.
+/// privacy gate front door (audit M7/M8): asks for the session key and
+/// re-opens the same path with ?t= appended - the stateless capability the
+/// download links ride. An invite link already carries the key, so players
+/// never see this page.
+const LOCKPAGE: &str = r#"<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>jamjar &middot; private session</title>
+<style>body{background:#0d1117;color:#e6edf3;font:15px/1.5 system-ui;display:grid;
+ place-items:center;min-height:90vh;margin:0}
+.card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:28px 30px;max-width:380px}
+h1{font-size:17px;margin:0 0 6px}.mut{color:#8b949e;font-size:13px;margin:0 0 18px}
+input{width:100%;box-sizing:border-box;background:#0d1117;border:1px solid #30363d;
+ border-radius:8px;color:#e6edf3;padding:10px 12px;font-size:14px}
+button{margin-top:12px;width:100%;background:#238636;border:0;border-radius:8px;
+ color:#fff;padding:10px;font-size:14px;cursor:pointer}</style>
+<div class="card"><h1>this jam is private</h1>
+<p class="mut">enter the session key to see the room and its recordings &mdash;
+or just use the invite link, it carries the key for you.</p>
+<form onsubmit="location=location.pathname+'?t='+encodeURIComponent(document.getElementById('k').value);return false">
+<input id="k" type="password" placeholder="session key" autocomplete="off">
+<button>unlock</button></form></div>
+"#;
+
 const JAMPAGE: &str = r##"<!doctype html>
 <html>
 <head>
@@ -1809,6 +1891,8 @@ async function refresh(){
  try{render(st)}catch(e){/* keep the last good view */}
 }
 function render(st){
+ // private hub: every recording link must carry the key the page itself was opened with
+ let TQ=st.private&&st.auth?('&t='+encodeURIComponent(new URLSearchParams(location.search).get('t')||getKey())):'';
  const fpi=st.grid?60/st.grid.bpm*st.grid.bpi:2;
  document.getElementById('gridinfo').textContent=
    st.grid?`${st.grid.bpm} BPM \u00b7 a new loop every ${st.grid.bpi} beats (${Math.round(fpi*10)/10}s)`:'disconnected';
@@ -1822,9 +1906,9 @@ function render(st){
    ${fold?`<div class="meta">${p.length} musician${p.length===1?'':'s'} playing live \u00b7 nothing is recorded</div>`
         :`<div class="meta">${p.length} player${p.length===1?'':'s'} in the room right now \u00b7 ${st.live.intervals} loops recorded</div>`}
    ${p.length?`<div class="chips">${p.map(x=>`<span class="chip"><span class="dot"></span>${esc(x)}<button class="needs-host" title="remove from session" onclick="kickPlayer('${esc(x)}')">remove</button></span>`).join('')}</div>`:''}
-   ${fold?'':`
-   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}">download recording (.zip)</a>
-   <a class="btn sec" href="/tape/${encodeURIComponent(st.live.name)}" style="margin-left:8px">open the tape</a></div>
+   ${fold||st.private&&!st.auth?'':`
+   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(st.live.name)}${TQ}">download recording (.zip)</a>
+   <a class="btn sec" href="/tape/${encodeURIComponent(st.live.name)}${TQ}" style="margin-left:8px">open the tape</a></div>
    <div class="hint2">all tracks + the click, aligned &mdash; drop them into any DAW. folder: ${esc(st.live.name)}</div>
    <div class="row" style="margin-top:10px;gap:8px;display:flex;align-items:center;flex-wrap:wrap">
     <input id="bfile" type="file" accept=".wav" style="color:var(--mu);font-size:12.5px;max-width:220px">
@@ -1845,10 +1929,10 @@ function render(st){
   el.innerHTML=`<div class="name">${esc(s.name)}${tape?' <span class="badge" style="background:#e5484d">rehearsal tape</span>':''}</div>
    <div class="meta">${tape?`${(s.players||[]).length} tape${(s.players||[]).length===1?'':'s'}`:`${s.intervals} loops`} \u00b7 ${fmtDur(dur)} \u00b7 ${fmtSize(s.bytes)}${s.bpm?' \u00b7 '+s.bpm+' bpm':''}</div>
    <div class="chips">${(s.players||[]).map(p=>`<span class="chip">${esc(p)}</span>`).join('')}</div>
-   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(s.name)}">${tape?'download tapes (.zip)':'download recording'}</a>
-   <a class="btn sec" href="/tape/${encodeURIComponent(s.name)}">open the tape</a>
-   <a class="btn sec" href="/preview/${encodeURIComponent(s.name)}" target="_blank">preview \u25b6</a></div>
-   <audio controls preload="none" src="/preview/${encodeURIComponent(s.name)}"></audio>`;
+   <div class="row"><a class="btn" href="/bundle/${encodeURIComponent(s.name)}${TQ}">${tape?'download tapes (.zip)':'download recording'}</a>
+   <a class="btn sec" href="/tape/${encodeURIComponent(s.name)}${TQ}">open the tape</a>
+   <a class="btn sec" href="/preview/${encodeURIComponent(s.name)}${TQ}" target="_blank">preview \u25b6</a></div>
+   <audio controls preload="none" src="/preview/${encodeURIComponent(s.name)}${TQ}"></audio>`;
   box.appendChild(el);
  }
 }
@@ -2045,6 +2129,7 @@ mod ui_tests {
             false,
             false,
             false,
+            false,
         )
         .unwrap();
         let (status, _) = post(
@@ -2175,6 +2260,7 @@ mod ui_tests {
                 api: format!("http://127.0.0.1:{port}"),
             }),
             "https://jam.example".into(),
+            false,
             false,
             false,
             false,
@@ -2484,6 +2570,75 @@ mod ui_tests {
 
     async fn post(hub: &Hub, path: &str, body: &str) -> (u16, String) {
         post_ip(hub, path, body, "127.0.0.1:0").await
+    }
+
+    #[tokio::test]
+    async fn private_mode_puts_the_library_behind_the_key() {
+        use crate::build_hub_tg;
+        let dir = std::env::temp_dir()
+            .join(format!("jjpriv{}", now_millis()))
+            .to_string_lossy()
+            .to_string();
+        let hub = build_hub_tg(
+            &dir,
+            "sectok",
+            120.0,
+            4,
+            96_000,
+            None,
+            None,
+            String::new(),
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        // front door: a locked visitor sees the key page, the key unlocks
+        let r = route(&hub, "GET", "/", b"", "127.0.0.1:0", "t").await;
+        assert!(String::from_utf8_lossy(&r.2).contains("this jam is private"));
+        let r = route(&hub, "GET", "/?t=sectok", b"", "127.0.0.1:0", "t").await;
+        assert!(!String::from_utf8_lossy(&r.2).contains("this jam is private"));
+
+        // state: index withheld from locked callers, full for the key
+        let r = route(&hub, "GET", "/api/state", b"", "127.0.0.1:0", "t").await;
+        let j: serde_json::Value = serde_json::from_slice(&r.2).unwrap();
+        assert_eq!(j["private"], serde_json::json!(true));
+        assert_eq!(j["auth"], serde_json::json!(false));
+        assert_eq!(j["sessions"].as_array().unwrap().len(), 0);
+        let r = route(&hub, "GET", "/api/state?t=sectok", b"", "127.0.0.1:0", "t").await;
+        let j: serde_json::Value = serde_json::from_slice(&r.2).unwrap();
+        assert_eq!(j["auth"], serde_json::json!(true));
+
+        // downloads, tape pages and tape data all refuse a missing/wrong key
+        for p in [
+            "/bundle/somesess",
+            "/preview/somesess",
+            "/api/session/somesess",
+        ] {
+            let r = route(&hub, "GET", p, b"", "127.0.0.1:0", "t").await;
+            assert_eq!(r.0, 401, "{p} must refuse anonymous reads");
+            let r = route(&hub, "GET", &format!("{p}?t=nope"), b"", "127.0.0.1:0", "t").await;
+            assert_eq!(r.0, 401, "{p} must refuse a wrong key");
+        }
+        let r = route(&hub, "GET", "/tape/somesess", b"", "127.0.0.1:0", "t").await;
+        assert!(String::from_utf8_lossy(&r.2).contains("this jam is private"));
+        // but the right key gets real answers (404 = known path, past the gate)
+        let r = route(
+            &hub,
+            "GET",
+            "/bundle/somesess?t=sectok",
+            b"",
+            "127.0.0.1:0",
+            "t",
+        )
+        .await;
+        assert_ne!(r.0, 401);
+        // the live room itself is untouched: players join over WS with the
+        // key in the join message; the page and its assets stay public
+        let r = route(&hub, "GET", "/jam.js", b"", "127.0.0.1:0", "t").await;
+        assert_eq!(r.0, 200);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     async fn post_ip(hub: &Hub, path: &str, body: &str, ip: &str) -> (u16, String) {
