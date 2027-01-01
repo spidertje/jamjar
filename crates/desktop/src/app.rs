@@ -945,15 +945,14 @@ impl App {
             if self.cfg_auto != a0 {
                 self.save_cfg();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "devices + gate apply on next Join - SPACE mute, 1-6 deck, 0 stop, C chat",
-                    )
+            // inline label, NOT a nested right-to-left layout: when the bar
+            // auto-sizes, r2l draws leftward over the device cluster (seen in
+            // the v0.3.2 doc shots at the default 860px width).
+            ui.label(
+                egui::RichText::new("SPACE mute - 1-6 deck - 0 stop - C chat")
                     .color(DIM)
                     .size(11.0),
-                );
-            });
+            );
         });
     }
 }
