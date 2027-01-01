@@ -1448,14 +1448,21 @@ const JOINPAGE: &str = r##"<!doctype html>
 <h2 class="sec" id="sStandalone"><b>2</b> &middot; Standalone app &mdash; no DAW needed</h2>
 <div class="card" id="cMac">
  <div class="name">macOS</div>
- <div class="hint">One-time, one Terminal line (same as above &mdash; builds the window app,
-  registers invite links, puts <code>jamjar</code> on your PATH; after that every invite link
-  just works, including the green button):</div>
+ <div class="hint"><b>1.</b> download the jamjar app (free &mdash; Intel &amp; Apple&nbsp;Silicon
+  builds run the same):
+  <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-macos-x86_64.zip">jamjar-macos.zip</a><br>
+ <b>2.</b> unzip and drag <b>jamjar-desktop.app</b> wherever you like. First launch:
+  <b>right-click &rarr; Open &rarr; Open</b> &mdash; Gatekeeper grumbles once because nobody
+  paid Apple for a notarization ticket, never again after.<br>
+ <b>3.</b> double-click the app and fill the three fields &mdash; or paste this one Terminal
+  line to join <u>this</u> session directly:</div>
  <pre id="cmdA"></pre>
- <button onclick="copy('cmdA',this)">copy join command</button>
- <div class="hint" style="margin-top:6px">opens jamjar&rsquo;s own window &mdash; mic in,
-  jam out, no DAW. to play inside REAPER instead, swap the verb:
-  <code>jamjar reaper &hellip;</code></div></div>
+ <button onclick="copy('cmdA',this)">copy</button>
+ <div class="hint" style="margin-top:6px">want invite links and the green button to open this
+  app by themselves? one-time Terminal line:
+  <code>git clone https://github.com/spidertje/jamjar ~/jamjar &amp;&amp; ~/jamjar/tools/macos/jamjar install</code>
+  &mdash; it also puts <code>jamjar</code> on your PATH; playing inside REAPER is then one
+  verb away: <code>jamjar reaper &hellip;</code></div></div>
 <div class="card" id="cWin">
  <div class="name">Windows 10/11</div>
  <div class="hint"><b>1.</b> download the jamjar player (free &mdash; nothing to install):
@@ -1501,7 +1508,8 @@ function render(){
  const n=document.getElementById('pname').value.trim()||NAME||'me';
  document.getElementById('openbtn').href='jamjar://join?u='+encodeURIComponent(wsurl())+'&t='+CODE+'&n='+encodeURIComponent(n);
  document.getElementById('cmdA').textContent=
-   'jamjar app --url '+wsurl()+' --token *** --name '+n;
+  'open ~/Downloads/jamjar-desktop.app --args --url '
+  +wsurl()+' --token *** --name '+n;
  document.getElementById('cmdB').textContent=
   'cd Downloads\\jamjar-windows\n.\\jamjar-desktop.exe --url '
   +wsurl()+' --token *** --name '+n

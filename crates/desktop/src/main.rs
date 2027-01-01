@@ -20,6 +20,7 @@ struct Args {
     url: String,
     token: String,
     name: String,
+    explicit: bool,
 }
 
 fn parse_args() -> Args {
@@ -30,14 +31,24 @@ fn parse_args() -> Args {
             .or_else(|_| std::env::var("JAMJAR_TOKEN"))
             .unwrap_or_else(|_| "letmein".into()),
         name: std::env::var("JAMJAR_NAME").unwrap_or_else(|_| "gui".into()),
+        explicit: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         match x.as_str() {
             "--probe" => a.probe = true,
-            "--url" => a.url = it.next().expect("--url"),
-            "--token" => a.token = it.next().expect("--token"),
-            "--name" => a.name = it.next().expect("--name"),
+            "--url" => {
+                a.url = it.next().expect("--url");
+                a.explicit = true;
+            }
+            "--token" => {
+                a.token = it.next().expect("--token");
+                a.explicit = true;
+            }
+            "--name" => {
+                a.name = it.next().expect("--name");
+                a.explicit = true;
+            }
             other => eprintln!("unknown arg: {other}"),
         }
     }
@@ -191,6 +202,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = parse_args();
     if a.probe {
         return probe(&a).map_err(|e| e.into());
+    }
+    // Flags are the window's config too (not only --probe's): the connect
+    // fields read the environment, so export what was parsed. Without this
+    // `jamjar app --url …` / `open app --args --url …` silently opened the
+    // loopback defaults instead of the session.
+    std::env::set_var("JAMJAR_URL", &a.url);
+    std::env::set_var("JAMJAR_TOKEN", &a.token);
+    std::env::set_var("JAMJAR_NAME", &a.name);
+    if a.explicit {
+        // an explicit --url/--token on the command line means "join this
+        // session", exactly what the invite page's line promises
+        std::env::set_var("JAMJAR_AUTOJOIN", "1");
     }
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
