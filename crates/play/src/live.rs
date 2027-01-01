@@ -5,6 +5,7 @@
 //! for sample-copy work only; encoding, crypto and decode live on the net
 //! thread. Counters are plain fields read under the same short lock.
 
+use crate::PeerMix;
 use jamjar_live::{DelayLine, FRAME_SAMPLES};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -14,6 +15,9 @@ use std::sync::{Arc, Mutex};
 pub struct LiveSource {
     pub name: String,
     pub line: DelayLine,
+    /// eased playback gain (toward `PeerMix::factor` each callback, so
+    /// slider moves never click)
+    pub g: f32,
 }
 
 /// Shared half: cheap handles for the UI, atomics for meters.
@@ -39,6 +43,13 @@ pub struct LiveAudio {
     pending: Mutex<Vec<f32>>,
     target_ms: u32,
     max_ms: u32,
+    /// per-player receive mix (the GUI holds the same Arc)
+    pub mix: Arc<PeerMix>,
+    /// input noise gate (None = off), applied after the mute check
+    gate: Mutex<Option<jamjar_engine::gate::Gate>>,
+    /// soundcheck echo: our own salt kept in `sources` as "you" while the
+    /// hub relays our packets back (Msg::LiveEcho)
+    echo: Mutex<Option<[u8; 4]>>,
 }
 
 impl LiveAudio {
@@ -59,6 +70,9 @@ impl LiveAudio {
             pending: Mutex::new(Vec::with_capacity(4 * FRAME_SAMPLES)),
             target_ms: target_ms.clamp(20, 200),
             max_ms: max_ms.max(target_ms),
+            mix: Arc::new(PeerMix::default()),
+            gate: Mutex::new(None),
+            echo: Mutex::new(None),
         }
     }
 
@@ -66,17 +80,47 @@ impl LiveAudio {
         self.handles.clone()
     }
 
+    /// Input noise gate at `db` dBFS (None = off).
+    pub fn set_gate(&self, db: Option<f64>) {
+        *self.gate.lock().unwrap_or_else(|p| p.into_inner()) =
+            db.map(|d| jamjar_engine::gate::Gate::new(d, 48_000));
+    }
+
+    /// Soundcheck echo: keep our own salt as an audible "you" source
+    /// (paired with `Msg::LiveEcho`; the hub starts returning our
+    /// packets). None removes it again.
+    pub fn set_echo(&self, salt: Option<[u8; 4]>) {
+        let old = *self.echo.lock().unwrap_or_else(|p| p.into_inner());
+        *self.echo.lock().unwrap_or_else(|p| p.into_inner()) = salt;
+        let mut src = self.sources.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = old {
+            if Some(s) != salt {
+                src.remove(&s);
+            }
+        }
+        if let Some(s) = salt {
+            src.entry(s).or_insert_with(|| LiveSource {
+                name: "you".into(),
+                line: DelayLine::new(self.target_ms, self.max_ms, 48_000),
+                g: 1.0,
+            });
+        }
+    }
+
     /// Roster from the hub: keep rings for salts that stay, add newcomers
     /// (pre-roll silence), drop leavers. Own salt is never a source —
     /// callers filter it before push_pcm, and roster builders filter too.
     pub fn apply_roster(&self, peers: &[(String, [u8; 4])]) {
         let mut src = self.sources.lock().unwrap();
-        src.retain(|salt, _| peers.iter().any(|(_, s)| s == salt));
+        // (the soundcheck echo stays while it is armed)
+        let echo = *self.echo.lock().unwrap_or_else(|p| p.into_inner());
+        src.retain(|salt, _| peers.iter().any(|(_, s)| s == salt) || echo == Some(*salt));
         for (name, salt) in peers {
             src.entry(*salt)
                 .or_insert_with(|| LiveSource {
                     name: name.clone(),
                     line: DelayLine::new(self.target_ms, self.max_ms, 48_000),
+                    g: 1.0,
                 })
                 .name = name.clone();
         }
@@ -95,6 +139,7 @@ impl LiveAudio {
         let s = src.entry(salt).or_insert_with(|| LiveSource {
             name: "(pending)".into(),
             line: DelayLine::new(self.target_ms, self.max_ms, 48_000),
+            g: 1.0,
         });
         s.line.push(chunk, now_ms);
     }
@@ -115,14 +160,26 @@ impl LiveAudio {
         let mut any = false;
         let mut drops = 0u64;
         for s in src.values_mut() {
+            // ease toward this player's mix factor: 0.2/callback at ~50
+            // callbacks/s settles a slider move in ~150 ms - instant
+            // enough to feel direct, smooth enough never to click
+            let target = self.mix.factor(&s.name);
+            s.g += (target - s.g) * 0.2;
+            if target == 0.0 && s.g < 0.001 {
+                s.g = 0.0;
+            } else if (target - s.g).abs() < 0.001 {
+                s.g = target;
+            }
             let ok = s.line.drain(&mut self.scratch);
             if ok {
                 any = true;
             } else {
                 drops += 1;
             }
-            for (o, x) in out.iter_mut().zip(self.scratch.iter()) {
-                *o += x;
+            if s.g > 0.0 {
+                for (o, x) in out.iter_mut().zip(self.scratch.iter()) {
+                    *o += x * s.g;
+                }
             }
         }
         for o in out.iter_mut() {
@@ -149,6 +206,16 @@ impl LiveAudio {
         if self.handles.muted.load(Relaxed) {
             return;
         }
+        // gate (when armed) rides between the mute and the queue: the same
+        // cheap envelope the grid path uses
+        let mut gated;
+        let mono_raw = if let Some(g) = &mut *self.gate.lock().unwrap_or_else(|p| p.into_inner()) {
+            gated = mono_raw.to_vec();
+            g.process(&mut gated);
+            gated.as_slice()
+        } else {
+            mono_raw
+        };
         // never block the audio callback beyond two memcpys: a full queue
         // means the net thread is behind — dropping mic frames is the
         // honest live-mode failure
@@ -332,4 +399,74 @@ fn fold_rows_sorted_and_named() {
     assert_eq!(rows[1].0, "zoe");
     assert!(rows[1].1 > 0, "zoe has audio buffered");
     assert_eq!(rows[0].1, 0, "amy silent");
+}
+
+#[test]
+fn fold_mix_mutes_and_solos() {
+    let mut la = LiveAudio::new(60, 200);
+    la.apply_roster(&[("a".into(), [1, 0, 0, 0]), ("b".into(), [2, 0, 0, 0])]);
+    la.push_pcm([1, 0, 0, 0], &[0.4f32; 960], 0);
+    la.push_pcm([2, 0, 0, 0], &[0.4f32; 960], 0);
+    // a delay line hands out what it holds once; keep feeding so every
+    // callback drains audio and the gain easing actually reaches the sum
+    let mut out = vec![0.0f32; 960];
+    la.push_pcm([1, 0, 0, 0], &[0.4f32; 960], 0);
+    la.push_pcm([2, 0, 0, 0], &[0.4f32; 960], 0);
+    la.play(&mut out);
+    assert!(out[0] > 0.5, "both audible at unity: {}", out[0]);
+    // mute a: drains must fade to silence while b stays
+    la.mix.toggle_mute("a");
+    for i in 0..40 {
+        la.push_pcm([1, 0, 0, 0], &[0.4f32; 960], i as u64 * 20);
+        la.push_pcm([2, 0, 0, 0], &[0.4f32; 960], i as u64 * 20);
+        la.play(&mut out);
+    }
+    assert!((out[0] - 0.4).abs() < 0.02, "b only: {}", out[0]);
+    la.mix.toggle_mute("a");
+    la.mix.toggle_solo("b");
+    for i in 40..80 {
+        la.push_pcm([1, 0, 0, 0], &[0.4f32; 960], i as u64 * 20);
+        la.push_pcm([2, 0, 0, 0], &[0.4f32; 960], i as u64 * 20);
+        la.play(&mut out);
+    }
+    assert!((out[0] - 0.4).abs() < 0.02, "solo b: {}", out[0]);
+    // heard still counts while others are muted (mute is not a dropout)
+    let st = la.stats();
+    assert!(st.heard > 0);
+}
+
+#[test]
+fn fold_echo_survives_roster() {
+    let mut la = LiveAudio::new(60, 200);
+    let mine = [7u8; 4];
+    la.set_echo(Some(mine));
+    la.apply_roster(&[("ella".into(), [1, 0, 0, 0])]);
+    {
+        let s = la.sources.lock().unwrap();
+        assert!(s.contains_key(&mine), "echo must outlive roster churn");
+        assert_eq!(s[&mine].name, "you");
+    }
+    la.push_pcm(mine, &[0.3f32; 960], 0);
+    let mut out = vec![0.0f32; 960];
+    la.play(&mut out);
+    assert!(out[0] > 0.1, "self must be audible during soundcheck");
+    la.set_echo(None);
+    la.apply_roster(&[("ella".into(), [1, 0, 0, 0])]);
+    assert!(!la.sources.lock().unwrap().contains_key(&mine));
+}
+
+#[test]
+fn fold_gate_silences_room_hiss() {
+    let la = LiveAudio::new(60, 200);
+    la.set_gate(Some(-50.0));
+    la.capture(&[0.001f32; FRAME_SAMPLES]); // -60 dBFS: gated away
+    let f = la.take_capture();
+    assert_eq!(f.len(), 1);
+    let peak = f[0].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+    assert!(peak < 0.0005, "hiss must attenuate, got {peak}");
+    la.set_gate(None);
+    la.capture(&[0.001f32; FRAME_SAMPLES]);
+    let f = la.take_capture();
+    assert_eq!(f.len(), 1);
+    assert!((f[0][0] - 0.001).abs() < 1e-9, "gate off is transparent");
 }

@@ -9,9 +9,9 @@
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::SampleFormat;
 use jamjar_engine::{click::render_click, Grid};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod live;
@@ -54,6 +54,92 @@ pub fn ca_config(path: &str) -> Result<Arc<rustls::ClientConfig>, String> {
     ))
 }
 
+/// Per-player receive mixer: volume, mute, solo. Wholly local — the mix
+/// you make never leaves your machine. One Arc is shared between the UI
+/// and whichever mixer is running (grid and fold both consult it by
+/// player name), so dragging a slider takes effect on the next render.
+#[derive(Default)]
+pub struct PeerMix {
+    inner: Mutex<PeerMixInner>,
+}
+
+#[derive(Default)]
+struct PeerMixInner {
+    gain: HashMap<String, f32>,
+    muted: HashSet<String>,
+    solo: HashSet<String>,
+}
+
+impl PeerMix {
+    /// what the mixers multiply this player by (unity when there is no
+    /// opinion; any active solo silences everyone else)
+    pub fn factor(&self, name: &str) -> f32 {
+        let i = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !i.solo.is_empty() && !i.solo.contains(name) {
+            return 0.0;
+        }
+        if i.muted.contains(name) {
+            return 0.0;
+        }
+        *i.gain.get(name).unwrap_or(&1.0)
+    }
+
+    pub fn set_gain(&self, name: &str, gain: f32) {
+        let mut i = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let gain = gain.clamp(0.0, 1.5);
+        if (gain - 1.0).abs() <= 0.01 {
+            i.gain.remove(name); // opinions default to unity
+        } else {
+            i.gain.insert(name.to_string(), gain);
+        }
+    }
+
+    pub fn gain(&self, name: &str) -> f32 {
+        let i = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        *i.gain.get(name).unwrap_or(&1.0)
+    }
+
+    pub fn toggle_mute(&self, name: &str) -> bool {
+        let mut i = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if i.muted.contains(name) {
+            i.muted.remove(name);
+            false
+        } else {
+            i.muted.insert(name.to_string());
+            true
+        }
+    }
+
+    pub fn toggle_solo(&self, name: &str) -> bool {
+        let mut i = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if i.solo.contains(name) {
+            i.solo.remove(name);
+            false
+        } else {
+            i.solo.insert(name.to_string());
+            true
+        }
+    }
+
+    pub fn is_muted(&self, name: &str) -> bool {
+        let i = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        i.muted.contains(name)
+    }
+
+    pub fn is_soloed(&self, name: &str) -> bool {
+        let i = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        i.solo.contains(name)
+    }
+
+    /// forget every opinion (new session, different band)
+    pub fn clear(&self) {
+        let mut i = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        i.gain.clear();
+        i.muted.clear();
+        i.solo.clear();
+    }
+}
+
 /// Session audio state, shared between the two cpal threads and the
 /// net loop. One mutex; blocks are small (P1 correctness first).
 /// `muted` and `peak` are atomics so a UI can toggle and meter without
@@ -81,6 +167,8 @@ pub struct AudioState {
 
     pub received: HashMap<(String, u64), Vec<f32>>,
     pub gate: Option<jamjar_engine::gate::Gate>,
+    /// per-player receive mix (the UI holds the same Arc)
+    pub mix: Arc<PeerMix>,
 
     /// transmit toggle (UI writes, capture callback reads)
     pub muted: Arc<AtomicBool>,
@@ -108,6 +196,7 @@ impl AudioState {
             dropouts: 0,
             received: HashMap::new(),
             gate: None,
+            mix: Arc::new(PeerMix::default()),
             muted: Arc::new(AtomicBool::new(false)),
             peak: Arc::new(AtomicU32::new(0)),
         }
@@ -203,11 +292,17 @@ impl AudioState {
             if n != prev {
                 continue;
             }
-            if let Some(pcm) = self.received.remove(&(player, n)) {
-                for (a, b) in self.render.iter_mut().zip(pcm.iter()) {
-                    *a += b;
-                }
+            let key = (player.clone(), n);
+            if let Some(pcm) = self.received.remove(&key) {
+                // the player was heard (counted even when mixed down: a
+                // deliberate mute must never read as a dropout)
                 any = true;
+                let g = self.mix.factor(&key.0);
+                if g > 0.0 {
+                    for (a, b) in self.render.iter_mut().zip(pcm.iter()) {
+                        *a += b * g;
+                    }
+                }
             }
         }
         if any {
@@ -432,5 +527,82 @@ mod tests {
         assert!(st.render.iter().any(|&s| s > 0.4)); // bob audible
         st.build_render(); // nothing arrived for interval 1
         assert_eq!(st.dropouts, 1);
+    }
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+
+    #[test]
+    fn peermix_rules() {
+        let m = PeerMix::default();
+        assert_eq!(m.factor("ella"), 1.0);
+        m.set_gain("ella", 0.5);
+        assert_eq!(m.factor("ella"), 0.5);
+        assert!(m.toggle_mute("ella"));
+        assert_eq!(m.factor("ella"), 0.0);
+        m.toggle_mute("ella");
+        assert_eq!(m.factor("ella"), 0.5);
+        // any solo silences everyone else
+        assert!(m.toggle_solo("john"));
+        assert_eq!(m.factor("ella"), 0.0);
+        assert_eq!(m.factor("john"), 1.0);
+        m.toggle_solo("john");
+        assert_eq!(m.factor("ella"), 0.5);
+        // unity opinions are forgotten, gain clamps
+        m.set_gain("zoe", 9.0);
+        assert_eq!(m.factor("zoe"), 1.5);
+        m.set_gain("zoe", 1.0);
+        assert_eq!(m.factor("zoe"), 1.0);
+        m.clear();
+        assert_eq!(m.factor("ella"), 1.0);
+    }
+
+    #[test]
+    fn grid_render_applies_mix() {
+        let grid = Grid {
+            bpm: 120.0,
+            bpi: 4,
+            sample_rate: 48000,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut st = AudioState::new(grid, tx);
+        let fpi = grid.frames_per_interval() as usize;
+        st.out_started = true;
+        st.out_next = grid.start_frame(1); // rendering interval 0's audio
+        st.received.insert(("ella".into(), 0u64), vec![0.2f32; fpi]);
+        st.received.insert(("john".into(), 0u64), vec![0.2f32; fpi]);
+        st.mix.set_gain("ella", 0.5);
+        st.mix.toggle_mute("john");
+        let mut out = vec![0.0f32; fpi];
+        st.play(&mut out);
+        // click is silent at sample 0 of the first real render? no: render
+        // = click + mixed audio; compare against a reference with full mix
+        let full = {
+            let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+            let mut st2 = AudioState::new(grid, tx2);
+            st2.out_started = true;
+            st2.out_next = grid.start_frame(1);
+            st2.received
+                .insert(("ella".into(), 0u64), vec![0.2f32; fpi]);
+            st2.received
+                .insert(("john".into(), 0u64), vec![0.2f32; fpi]);
+            let mut o = vec![0.0f32; fpi];
+            st2.play(&mut o);
+            o
+        };
+        // same click, minus half of ella (gain 0.5) minus all of john
+        for i in 0..fpi {
+            assert!(
+                (out[i] - (full[i] - 0.3)).abs() < 1e-6,
+                "sample {i}: {} vs {}",
+                out[i],
+                full[i] - 0.3
+            );
+        }
+        // consumed audio still counts as heard, never as a dropout
+        assert_eq!(st.heard, 1);
+        assert_eq!(st.dropouts, 0);
     }
 }
