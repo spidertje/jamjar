@@ -13,7 +13,9 @@ use jamjar_engine::{
     tape, Grid,
 };
 use jamjar_live::{Opener, Seal, HDR, TAG, V};
-use jamjar_play::{ca_config, live::LiveAudio, open_device, pick_config, unix_secs, AudioState};
+use jamjar_play::{
+    ca_config, live::LiveAudio, open_device, pick_config, unix_secs, AudioState, PeerMix,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +50,18 @@ pub struct JoinOpts {
     pub input: Option<String>,
     pub output: Option<String>,
     pub ca: Option<String>,
+    /// the app's per-player mix (shared Arc: sliders act immediately)
+    pub mix: Arc<PeerMix>,
+    /// input noise gate threshold dBFS (None = off)
+    pub gate_db: Option<f64>,
+}
+
+/// UI -> session thread commands (chat send, deck fire, soundcheck).
+pub enum UiCmd {
+    Chat(String),
+    Deck(u8),
+    /// soundcheck window in mono ms; 0 = stop now
+    Check(u64),
 }
 
 /// Hub-clock anchor: snapshot hub time ONCE at sync (same monotonic rule
@@ -99,6 +113,10 @@ pub struct Snap {
     pub bloom: AtomicBool,
     /// hub keeps a rehearsal tape (REC banner)
     pub tape: Mutex<bool>,
+    /// room chat tail (from, text) - transient, like the hub's
+    pub chat: Mutex<Vec<(String, String)>>,
+    /// tape deck board: slot labels + slot on the lane (255 = idle)
+    pub deck: Mutex<(Vec<Option<String>>, u8)>,
 }
 
 pub struct Handle {
@@ -106,6 +124,7 @@ pub struct Handle {
     audio: Arc<Mutex<Option<Arc<Mutex<AudioState>>>>>,
     live: Arc<Mutex<Option<LiveCell>>>,
     stop: Arc<AtomicBool>,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<UiCmd>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -116,11 +135,12 @@ impl Handle {
         let audio: Arc<Mutex<Option<Arc<Mutex<AudioState>>>>> = Arc::new(Mutex::new(None));
         let live: Arc<Mutex<Option<LiveCell>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<UiCmd>();
         snap.status.store(ST_CONNECTING, Ordering::SeqCst);
         let (s2, a2, l2, st2) = (snap.clone(), audio.clone(), live.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            let r = rt.block_on(run_session(&opts, &s2, &a2, &l2, &st2));
+            let r = rt.block_on(run_session(&opts, &s2, &a2, &l2, &st2, cmd_rx));
             let stopping = st2.load(Ordering::SeqCst);
             s2.status
                 .store(if stopping { ST_IDLE } else { ST_ERROR }, Ordering::SeqCst);
@@ -144,8 +164,31 @@ impl Handle {
             audio,
             live,
             stop,
+            cmd_tx,
             thread: Some(thread),
         })
+    }
+
+    /// fire a UI command at the session (chat/deck/check); no-op once gone
+    fn cmd(&self, c: UiCmd) {
+        self.cmd_tx.send(c).ok();
+    }
+
+    pub fn send_chat(&self, text: &str) {
+        let t = text.trim();
+        if !t.is_empty() {
+            self.cmd(UiCmd::Chat(t.to_string()));
+        }
+    }
+
+    pub fn deck(&self, slot: u8) {
+        self.cmd(UiCmd::Deck(slot));
+    }
+
+    /// "hear myself": grid plays own uploads for 8 s, fold asks the hub
+    /// to echo (8 s window, stop with false)
+    pub fn check(&self, on: bool) {
+        self.cmd(UiCmd::Check(if on { mono_ms() + 8000 } else { 0 }));
     }
 
     pub fn status(&self) -> u8 {
@@ -184,6 +227,7 @@ async fn run_session(
     audio_slot: &Arc<Mutex<Option<Arc<Mutex<AudioState>>>>>,
     live_slot: &Arc<Mutex<Option<LiveCell>>>,
     stop: &Arc<AtomicBool>,
+    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<UiCmd>,
 ) -> Result<(), String> {
     use tokio_tungstenite::tungstenite::Message;
     // ---------- connect + join + clock-sync ----------
@@ -236,7 +280,7 @@ async fn run_session(
     if mode == "jam" {
         let key = parse_hex_key(&live_key)?;
         return run_live_session(
-            opts, sink, src, snap, live_slot, stop, key, bitrate, live_tape,
+            opts, sink, src, snap, live_slot, stop, cmd_rx, key, bitrate, live_tape,
         )
         .await;
     }
@@ -309,6 +353,10 @@ async fn run_session(
         |base: f64| -> u64 { ((base * 1000.0 - t0_millis as f64).max(0.0) * 48.0) as u64 };
     let hub_secs = unix_secs() + sync.offset;
     let mut st = AudioState::new(grid, up_tx);
+    st.mix = opts.mix.clone();
+    st.gate = opts
+        .gate_db
+        .map(|d| jamjar_engine::gate::Gate::new(d, 48_000));
     st.in_anchor = now_frame(hub_secs);
     st.out_anchor = st.in_anchor;
     // Play one interval behind the hub clock. The TUI can afford zero
@@ -442,10 +490,26 @@ async fn run_session(
     let mut stop_ticker = tokio::time::interval(Duration::from_millis(200));
     let mut rtt_ms: f64 = sync.delay.max(0.0);
     let name = opts.name.clone();
+    // soundcheck: own previous interval plays back as "you" until here
+    let mut check_until = 0u64;
     let loop_res: Result<(), String> = loop {
         tokio::select! {
             _ = stop_ticker.tick() => {
                 if stop.load(Ordering::SeqCst) { break Ok(()); }
+            }
+            c = cmd_rx.recv() => {
+                match c {
+                    Some(UiCmd::Chat(text)) => {
+                        let m = Msg::Chat { from: String::new(), text };
+                        sink.send(Message::text(serde_json::to_string(&m).unwrap())).await.ok();
+                    }
+                    Some(UiCmd::Deck(slot)) => {
+                        let m = Msg::DeckPlay { slot };
+                        sink.send(Message::text(serde_json::to_string(&m).unwrap())).await.ok();
+                    }
+                    Some(UiCmd::Check(until)) => check_until = until,
+                    None => {}
+                }
             }
             up = up_rx.recv() => {
                 if let Some((n, pcm)) = up {
@@ -466,11 +530,23 @@ async fn run_session(
                         if let Ok(f) = frame::parse(&b) {
                             if f.kind == frame::KIND_DOWN {
                                 if let Some(other) = f.player {
-                                    if other != name {
+                                    // soundcheck lets our own upload back
+                                    // in (one interval of honest delay -
+                                    // exactly what the others hear)
+                                    let who = if other == name {
+                                        if mono_ms() < check_until {
+                                            Some("you".to_string())
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        Some(other.to_string())
+                                    };
+                                    if let Some(who) = who {
                                         let fpi = grid.frames_per_interval() as usize;
                                         match codec.decode_interval(&f.payload, fpi) {
                                             Ok(pcm) => {
-                                                lk(&audio).received.insert((other.to_string(), f.n), pcm);
+                                                lk(&audio).received.insert((who, f.n), pcm);
                                             }
                                             Err(e) => eprintln!("decode: {e}"),
                                         }
@@ -496,6 +572,16 @@ async fn run_session(
                                     }
                                 }
                                 Msg::Kick { why } => break Err(why),
+                                Msg::Chat { from, text } => {
+                                    let mut c = lk(&snap.chat);
+                                    c.push((from, text));
+                                    if c.len() > 60 {
+                                        c.remove(0);
+                                    }
+                                }
+                                Msg::DeckState { slots, playing } => {
+                                    *lk(&snap.deck) = (slots, playing);
+                                }
                                 _ => {}
                             }
                         }
@@ -607,13 +693,14 @@ fn ingest_live(
     dec: &mut opus::Decoder,
     decode_buf: &mut [f32],
     la: &LiveCell,
+    echo: bool,
 ) {
     if b.len() < HDR + TAG || b[0] != V {
         return;
     }
     let salt: [u8; 4] = b[1..5].try_into().unwrap();
-    if salt == own_salt {
-        return; // the hub echoes; the fold is not a monitor
+    if salt == own_salt && !echo {
+        return; // the fold is not a monitor - unless soundcheck armed it
     }
     let opened = {
         let op = openers
@@ -641,6 +728,7 @@ async fn run_live_session<S, R>(
     snap: &Arc<Snap>,
     live_slot: &Arc<Mutex<Option<LiveCell>>>,
     stop: &Arc<AtomicBool>,
+    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<UiCmd>,
     key: [u8; 32],
     bitrate: u32,
     tape_claim: Option<LiveTape>,
@@ -661,6 +749,11 @@ where
     use tokio_tungstenite::tungstenite::Message;
 
     let la: LiveCell = Arc::new(Mutex::new(LiveAudio::new(60, 200)));
+    {
+        let mut l = la.lock().unwrap();
+        l.mix = opts.mix.clone();
+        l.set_gate(opts.gate_db);
+    }
     *lk(live_slot) = Some(la.clone());
     let handles = lk(&la).handles();
     let err_fn = |e| eprintln!("audio stream error: {e}");
@@ -766,6 +859,9 @@ where
         streams.push(x);
     }
 
+    // soundcheck window (mono ms): hub echoes our packets back as "you"
+    let mut check_until = 0u64;
+
     // ---------- identity + carriers ----------
     let mut salt = [0u8; 4];
     getrandom::getrandom(&mut salt).map_err(|e| e.to_string())?;
@@ -841,6 +937,27 @@ where
             _ = stop_ticker.tick() => {
                 if stop.load(Ordering::SeqCst) { break Ok(()); }
             }
+            c = cmd_rx.recv() => {
+                let m = match c {
+                    Some(UiCmd::Chat(text)) => Some(Msg::Chat { from: String::new(), text }),
+                    Some(UiCmd::Deck(slot)) => Some(Msg::DeckPlay { slot }),
+                    Some(UiCmd::Check(until)) => {
+                        if until > 0 {
+                            check_until = until;
+                            lk(&la).set_echo(Some(salt));
+                            Some(Msg::LiveEcho { on: true })
+                        } else {
+                            check_until = 0;
+                            lk(&la).set_echo(None);
+                            Some(Msg::LiveEcho { on: false })
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(m) = m {
+                    sink.send(Message::text(serde_json::to_string(&m).unwrap())).await.ok();
+                }
+            }
             _ = feed.tick() => {
                 let frames = lk(&la).take_capture();
                 for f in frames {
@@ -874,17 +991,29 @@ where
             r = async { match &udp { Some(u) => u.recv(&mut rbuf).await, None => std::future::pending().await } }, if udp.is_some() => {
                 if let Ok(n) = r {
                     let pkt: Vec<u8> = rbuf[..n].to_vec();
-                    ingest_live(&pkt, salt, &key, &mut openers, &mut dec, &mut decode_buf, &la);
+                    let echo_now = check_until > mono_ms();
+                    ingest_live(&pkt, salt, &key, &mut openers, &mut dec, &mut decode_buf, &la, echo_now);
                 }
             }
             msg = src.next() => {
                 match msg {
                     Some(Ok(Message::Binary(b))) => {
-                        ingest_live(&b, salt, &key, &mut openers, &mut dec, &mut decode_buf, &la);
+                        let echo_now = check_until > mono_ms();
+                        ingest_live(&b, salt, &key, &mut openers, &mut dec, &mut decode_buf, &la, echo_now);
                     }
                     Some(Ok(Message::Text(t))) => {
                         if let Ok(m) = serde_json::from_str::<Msg>(&t) {
                             match m {
+                                Msg::Chat { from, text } => {
+                                    let mut c = lk(&snap.chat);
+                                    c.push((from, text));
+                                    if c.len() > 60 {
+                                        c.remove(0);
+                                    }
+                                }
+                                Msg::DeckState { slots, playing } => {
+                                    *lk(&snap.deck) = (slots, playing);
+                                }
                                 Msg::LiveRoster { peers } => {
                                     let named: Vec<(String, [u8; 4])> = peers.iter()
                                         .filter(|p| p.salt != salt)
@@ -956,6 +1085,13 @@ where
                 }
             }
             _ = fold_ticker.tick() => {
+                if check_until > 0 && mono_ms() > check_until {
+                    check_until = 0;
+                    lk(&la).set_echo(None);
+                    sink.send(Message::text(
+                        serde_json::to_string(&Msg::LiveEcho { on: false }).unwrap(),
+                    )).await.ok();
+                }
                 let (rows, st) = {
                     let g = lk(&la);
                     let rows: Vec<FoldRow> = g

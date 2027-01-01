@@ -76,6 +76,8 @@ fn probe(a: &Args) -> Result<(), String> {
         input: None,
         output: None,
         ca: std::env::var("JAMJAR_CA").ok().filter(|s| !s.is_empty()),
+        mix: std::sync::Arc::new(jamjar_play::PeerMix::default()),
+        gate_db: None,
     });
     let started = Instant::now();
     let mut take_start = None;

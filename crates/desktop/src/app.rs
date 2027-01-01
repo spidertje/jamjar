@@ -8,6 +8,7 @@
 use crate::session::lk;
 use crate::session::{Card, FoldRow, Handle, JoinOpts, ST_CONNECTED, ST_CONNECTING, ST_ERROR};
 use eframe::egui::{self, Color32, FontId, Frame, Margin, Pos2, Rect, Stroke, Vec2};
+use jamjar_play::PeerMix;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +36,20 @@ fn rtt_color(ms: f64) -> Color32 {
     }
 }
 
+/// pre-flight line probe outcome: (average ms, jitter ms) or why not
+type PrefResult = Result<(f64, f64), String>;
+
+/// input noise gate ladder; index 0 = off (applies on the next Join)
+const GATES: [(&str, Option<f64>); 7] = [
+    ("gate off", None),
+    ("gate -70", Some(-70.0)),
+    ("gate -60", Some(-60.0)),
+    ("gate -50", Some(-50.0)),
+    ("gate -45", Some(-45.0)),
+    ("gate -40", Some(-40.0)),
+    ("gate -35", Some(-35.0)),
+];
+
 /// dBFS from linear peak, clamped for meters.
 fn dbfs(peak: f32) -> f32 {
     (20.0 * peak.max(1e-7f32).log10()).clamp(-60.0, 0.0)
@@ -49,6 +64,28 @@ pub struct App {
     in_sel: usize, // index into inputs; 0 = system default
     out_sel: usize,
     sess: Option<Arc<Handle>>,
+    /// per-player local mix, shared with the session thread (survives a
+    /// Leave/Join of the same band)
+    mix: Arc<PeerMix>,
+    cfg_gate: usize,
+    cfg_auto: bool,
+    /// last jams, newest first: (url, token, name)
+    recents: Vec<(String, String, String)>,
+    chat_in: String,
+    /// stable widget id (egui 0.38: unique once, kept for the app's life)
+    chat_id: egui::Id,
+    /// set by the C key; consumed the frame the chat box grabs focus
+    chat_focus: bool,
+    /// "hear myself" window end (soundcheck button + countdown)
+    check_end: Option<std::time::Instant>,
+    /// auto-reconnect: backoff attempt count + next retry instant
+    attempt: u32,
+    retry_at: Option<std::time::Instant>,
+    /// pressing Leave opts out of reconnecting until the next Join
+    user_left: bool,
+    /// pre-flight line test
+    pref_busy: bool,
+    pref: Arc<std::sync::Mutex<Option<PrefResult>>>,
     /// Headless frame grab: JAMJAR_SHOT=/path writes a PNG of the window via
     /// GL readback `JAMJAR_SHOT_AFTER` seconds after launch. For docs and CI
     /// artifacts on machines with a window server but no interactive
@@ -81,6 +118,19 @@ impl App {
             in_sel: 0,
             out_sel: 0,
             sess: None,
+            mix: Arc::new(PeerMix::default()),
+            cfg_gate: 0,
+            cfg_auto: true,
+            recents: Vec::new(),
+            chat_in: String::new(),
+            chat_id: egui::Id::unique("jamjar-chat"),
+            chat_focus: false,
+            check_end: None,
+            attempt: 0,
+            retry_at: None,
+            user_left: true,
+            pref_busy: false,
+            pref: Arc::new(std::sync::Mutex::new(None)),
             shot_path: std::env::var("JAMJAR_SHOT")
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -92,6 +142,23 @@ impl App {
             born: std::time::Instant::now(),
             shot_done: false,
         };
+        // remembered jams + settings from ~/.jamjar/desktop.cfg
+        let (recents, gate, auto) = Self::load_cfg();
+        app.recents = recents;
+        app.cfg_gate = gate.min(GATES.len() - 1);
+        app.cfg_auto = auto;
+        if app.name.trim().is_empty() {
+            if let Some(r) = app.recents.first() {
+                // last time, unless the environment said otherwise
+                if std::env::var("JAMJAR_URL").is_err() {
+                    app.url = r.0.clone();
+                }
+                if std::env::var("JAMJAR_TOKEN").is_err() {
+                    app.token = r.1.clone();
+                }
+                app.name = r.2.clone();
+            }
+        }
         app.rescan();
         // zero-click bandmate flow: with JAMJAR_AUTOJOIN=1 (and URL/TOKEN
         // env, e.g. from ~/.jamjar/config.env) the window joins on launch.
@@ -166,14 +233,132 @@ impl App {
             self.inputs.get(self.in_sel.saturating_sub(1)).cloned(),
             self.outputs.get(self.out_sel.saturating_sub(1)).cloned(),
         );
+        let url = self.url.trim().to_string();
+        // remember this jam (newest first, deduped) - reconnecting to a
+        // band should never mean retyping an invite
+        self.recents.retain(|r| !(r.0 == url && r.2 == name));
+        self.recents
+            .insert(0, (url.clone(), self.token.clone(), name.clone()));
+        self.recents.truncate(8);
+        self.save_cfg();
+        self.user_left = false;
+        self.attempt = 0;
+        self.retry_at = None;
+        self.check_end = None;
         self.sess = Some(Handle::join(JoinOpts {
-            url: self.url.trim().to_string(),
+            url,
             token: self.token.clone(),
             name,
             input: clean(inp),
             output: clean(outp),
             ca: std::env::var("JAMJAR_CA").ok().filter(|s| !s.is_empty()),
+            mix: self.mix.clone(),
+            gate_db: GATES[self.cfg_gate].1,
         }));
+    }
+
+    /// ~/.jamjar/desktop.cfg - plain tabs, best effort both ways: a
+    /// broken file must never keep the app from opening.
+    fn cfg_path() -> Option<std::path::PathBuf> {
+        let home = std::env::var("HOME").ok()?;
+        Some(
+            std::path::PathBuf::from(home)
+                .join(".jamjar")
+                .join("desktop.cfg"),
+        )
+    }
+
+    fn load_cfg() -> (Vec<(String, String, String)>, usize, bool) {
+        let mut out = (Vec::new(), 0usize, true);
+        let Some(path) = Self::cfg_path() else {
+            return out;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return out;
+        };
+        for line in text.lines() {
+            let mut f = line.split('\t');
+            match f.next() {
+                Some("recent") => {
+                    if let (Some(u), Some(k), Some(n)) = (f.next(), f.next(), f.next()) {
+                        out.0.push((u.to_string(), k.to_string(), n.to_string()));
+                    }
+                }
+                Some("gate") => out.1 = f.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                Some("auto") => out.2 = f.next() != Some("0"),
+                _ => {}
+            }
+        }
+        out.0.truncate(8);
+        out
+    }
+
+    fn save_cfg(&self) {
+        let Some(path) = Self::cfg_path() else { return };
+        if path.parent().is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).ok();
+        }
+        let mut text = String::new();
+        for (u, k, n) in &self.recents {
+            // tabs/newlines inside a field would desync the file
+            let clean = |s: &String| s.replace(['\t', '\n', '\r'], " ");
+            text.push_str(&format!(
+                "recent\t{}\t{}\t{}\n",
+                clean(u),
+                clean(k),
+                clean(n)
+            ));
+        }
+        text.push_str(&format!(
+            "gate\t{}\nauto\t{}\n",
+            self.cfg_gate, self.cfg_auto as u8
+        ));
+        std::fs::write(path, text).ok();
+    }
+
+    /// line probe: TCP RTT x5 to the hub (no join). TLS adds one more
+    /// handshake roundtrip on wss; the number shown is the floor.
+    fn start_preflight(&mut self) {
+        if self.pref_busy {
+            return;
+        }
+        self.pref_busy = true;
+        *self.pref.lock().unwrap() = None;
+        let url = self.url.trim().to_string();
+        let out = self.pref.clone();
+        std::thread::spawn(move || {
+            let r = (|| -> Result<(f64, f64), String> {
+                let rest = url.split("://").nth(1).ok_or("no scheme in url")?;
+                let hostport = rest.split(['/']).next().unwrap_or(rest);
+                let (host, port) = match hostport.split_once(':') {
+                    Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "bad port")?),
+                    None => (
+                        hostport.to_string(),
+                        if url.starts_with("wss") { 443 } else { 80 },
+                    ),
+                };
+                let addrs = {
+                    use std::net::ToSocketAddrs;
+                    (host.as_str(), port)
+                        .to_socket_addrs()
+                        .map_err(|e| format!("dns: {e}"))?
+                        .next()
+                        .ok_or("no address")?
+                };
+                let mut rtts = Vec::new();
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    let _ = std::net::TcpStream::connect_timeout(&addrs, Duration::from_secs(2))
+                        .map_err(|e| format!("hub unreachable: {e}"))?;
+                    rtts.push(t.elapsed().as_secs_f64() * 1000.0);
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
+                let jitter = rtts.iter().map(|r| (r - avg).abs()).fold(0.0f64, f64::max);
+                Ok((avg, jitter))
+            })();
+            *out.lock().unwrap() = Some(r);
+        });
     }
 
     /// The big unmistakable transmit state; also SPACE (when not typing).
@@ -419,12 +604,17 @@ impl App {
                                 RED,
                             );
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !card.you {
+                                self.mix_controls(ui, &card.name);
+                            }
+                        });
                     });
                 }
             });
     }
 
-    fn idle_help(&self, ui: &mut egui::Ui) {
+    fn idle_help(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(24.0);
             ui.label(
@@ -459,6 +649,252 @@ impl App {
                 .color(DIM)
                 .size(12.0),
             );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if !self.recents.is_empty() {
+                    egui::ComboBox::from_id_salt("recents")
+                        .selected_text("last jams")
+                        .show_ui(ui, |ui| {
+                            let picks: Vec<(String, String, String)> = self.recents.clone();
+                            for (u, k, n) in picks {
+                                if ui
+                                    .selectable_label(false, format!("{n} @ {u}"))
+                                    .clicked()
+                                {
+                                    self.url = u;
+                                    self.token = k;
+                                    self.name = n;
+                                }
+                            }
+                        });
+                }
+            });
+            // pre-flight: measure the line before committing a name to a room
+            ui.horizontal(|ui| {
+                if self.pref_busy {
+                    ui.spinner();
+                    let done = self.pref.lock().unwrap().clone();
+                    if let Some(r) = done {
+                        self.pref_busy = false;
+                        match r {
+                            Ok((avg, jitter)) => {
+                                let col = if avg < 80.0 {
+                                    GREEN
+                                } else if avg < 250.0 {
+                                    YELLOW
+                                } else {
+                                    RED
+                                };
+                                let verdict = if avg < 80.0 {
+                                    "fine for grid jams"
+                                } else if avg < 250.0 {
+                                    "fine for LIVE; grid takes are slower"
+                                } else {
+                                    "use LIVE and expect slow takes"
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "hub line: {avg:.0} ms avg, jitter {jitter:.0} ms - {verdict}"
+                                    ))
+                                    .color(col)
+                                    .size(12.0),
+                                );
+                            }
+                            Err(e) => {
+                                ui.label(egui::RichText::new(e).color(RED).size(12.0));
+                            }
+                        }
+                    }
+                } else if ui
+                    .button("test my line")
+                    .on_hover_text("measures round-trip to the hub before you join")
+                    .clicked()
+                {
+                    self.start_preflight();
+                }
+            });
+        });
+    }
+
+    /// per-player local mix row: mute, solo, volume. Local only - this is
+    /// what YOU hear, nobody else's mix changes.
+    fn mix_controls(&self, ui: &mut egui::Ui, name: &str) {
+        let muted = self.mix.is_muted(name);
+        let soloed = self.mix.is_soloed(name);
+        if ui
+            .button(
+                egui::RichText::new(if muted { "M" } else { "m" })
+                    .color(if muted { RED } else { DIM })
+                    .size(12.0),
+            )
+            .on_hover_text("mute this player in your ears only")
+            .clicked()
+        {
+            self.mix.toggle_mute(name);
+        }
+        if ui
+            .button(
+                egui::RichText::new(if soloed { "S" } else { "s" })
+                    .color(if soloed { YELLOW } else { DIM })
+                    .size(12.0),
+            )
+            .on_hover_text("solo: hear this player alone")
+            .clicked()
+        {
+            self.mix.toggle_solo(name);
+        }
+        let mut g = self.mix.gain(name);
+        let r = ui.add_sized(
+            Vec2::new(80.0, 16.0),
+            egui::Slider::new(&mut g, 0.0..=1.5)
+                .show_value(false)
+                .text(""),
+        );
+        if r.changed() || r.drag_stopped() {
+            self.mix.set_gain(name, g);
+        }
+        let pct = (g * 100.0) as i32;
+        if pct != 100 {
+            ui.label(egui::RichText::new(format!("{pct}%")).color(DIM).size(11.0));
+        }
+    }
+
+    /// shared tape deck: everyone in the room fires the same slots (keys
+    /// 1-6, 0 stops). Loading lives on the host console.
+    fn deck_bar(&self, ui: &mut egui::Ui) {
+        let Some(sess) = &self.sess else { return };
+        let (labels, playing) = lk(&sess.snap.deck).clone();
+        if labels.iter().all(|l| l.is_none()) {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("TAPE DECK")
+                    .strong()
+                    .color(YELLOW)
+                    .size(12.0),
+            );
+            for (i, label) in labels.iter().enumerate() {
+                let Some(label) = label else { continue };
+                let hot = playing as usize == i;
+                let resp = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new(format!("{} - {}", i + 1, label))
+                            .color(if hot { BG } else { TEXT })
+                            .size(12.0),
+                    )
+                    .fill(if hot { YELLOW } else { PANEL }),
+                );
+                if resp.clicked() {
+                    sess.deck(i as u8);
+                }
+            }
+            if playing != 255 && ui.button("stop").clicked() {
+                sess.deck(255);
+            }
+            ui.label(
+                egui::RichText::new("keys 1-6 fire, 0 stops")
+                    .color(DIM)
+                    .size(11.0),
+            );
+        });
+    }
+
+    /// "hear myself": 8 s where the room's path plays you back to yourself
+    /// (grid: your last take; fold: the hub echoes your packets). This is
+    /// what the others hear - not your mic.
+    fn soundcheck_button(&mut self, ui: &mut egui::Ui) {
+        let Some(sess) = &self.sess else { return };
+        let left = self
+            .check_end
+            .map(|e| {
+                e.saturating_duration_since(std::time::Instant::now())
+                    .as_secs_f32()
+            })
+            .unwrap_or(0.0);
+        if left > 0.5 {
+            self.check_end = Some(self.check_end.unwrap());
+            ui.label(
+                egui::RichText::new(format!("listening to yourself... {left:.0}s"))
+                    .color(PINK)
+                    .size(12.0),
+            );
+            if ui.button("stop").clicked() {
+                self.check_end = None;
+                sess.check(false);
+            }
+            return;
+        }
+        if self.check_end.is_some() {
+            self.check_end = None;
+        }
+        if ui
+            .button(
+                egui::RichText::new("hear myself (8 s)")
+                    .color(DIM)
+                    .size(12.0),
+            )
+            .on_hover_text("play back your own audio exactly as the room hears it")
+            .clicked()
+        {
+            self.check_end = Some(std::time::Instant::now() + Duration::from_secs(8));
+            sess.check(true);
+        }
+    }
+
+    fn chat_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(sess) = &self.sess else { return };
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(
+            egui::RichText::new("ROOM CHAT")
+                .strong()
+                .color(DIM)
+                .size(12.0),
+        );
+        let log = lk(&sess.snap.chat).clone();
+        egui::ScrollArea::vertical()
+            .max_height(110.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                if log.is_empty() {
+                    ui.label(
+                        egui::RichText::new("say hi - chat lives only in this jam")
+                            .color(DIM)
+                            .italics()
+                            .size(12.0),
+                    );
+                }
+                for (from, text) in &log {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{from}:"))
+                                .strong()
+                                .color(PINK)
+                                .size(12.0),
+                        );
+                        ui.label(egui::RichText::new(text).size(12.0));
+                    });
+                }
+            });
+        ui.horizontal(|ui| {
+            let te = egui::TextEdit::singleline(&mut self.chat_in)
+                .hint_text("say something  (press C)")
+                .desired_width(ui.available_width() - 52.0)
+                .id(self.chat_id);
+            let r = ui.add(te);
+            if self.chat_focus {
+                r.request_focus();
+                self.chat_focus = false;
+            }
+            let fired = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || ui.button("send").clicked();
+            if fired && !self.chat_in.trim().is_empty() {
+                sess.send_chat(&self.chat_in);
+                self.chat_in.clear();
+            }
         });
     }
 
@@ -493,11 +929,29 @@ impl App {
             if ui.button("rescan").clicked() {
                 self.rescan();
             }
+            let before = self.cfg_gate;
+            egui::ComboBox::from_id_salt("gate")
+                .selected_text(GATES[self.cfg_gate].0)
+                .show_ui(ui, |ui| {
+                    for (i, (label, _)) in GATES.iter().enumerate() {
+                        ui.selectable_value(&mut self.cfg_gate, i, *label);
+                    }
+                });
+            if self.cfg_gate != before {
+                self.save_cfg();
+            }
+            let a0 = self.cfg_auto;
+            ui.checkbox(&mut self.cfg_auto, "auto-reconnect");
+            if self.cfg_auto != a0 {
+                self.save_cfg();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    egui::RichText::new("device changes apply on the next Join")
-                        .color(DIM)
-                        .size(11.0),
+                    egui::RichText::new(
+                        "devices + gate apply on next Join - SPACE mute, 1-6 deck, 0 stop, C chat",
+                    )
+                    .color(DIM)
+                    .size(11.0),
                 );
             });
         });
@@ -507,6 +961,55 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let busy = self.sess.is_some();
+        // global keys, never while typing in a box
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        if busy && !typing {
+            if ui.input(|i| i.key_pressed(egui::Key::C)) {
+                self.chat_focus = true;
+            }
+            if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::D)) {
+                if let Some(sess) = self.sess.take() {
+                    sess.leave();
+                }
+                self.user_left = true;
+            }
+            let deck_key = ui.input(|i| {
+                [
+                    (egui::Key::Num1, 0u8),
+                    (egui::Key::Num2, 1),
+                    (egui::Key::Num3, 2),
+                    (egui::Key::Num4, 3),
+                    (egui::Key::Num5, 4),
+                    (egui::Key::Num6, 5),
+                    (egui::Key::Num0, 255),
+                ]
+                .iter()
+                .find(|(k, _)| i.key_pressed(*k))
+                .map(|(_, s)| *s)
+            });
+            if let Some(slot) = deck_key {
+                if let Some(sess) = &self.sess {
+                    sess.deck(slot);
+                }
+            }
+        }
+        // auto-reconnect: a dropped jam retries with backoff, Leave opts out
+        if let Some(s) = self.sess.clone() {
+            let st = s.status();
+            if st == ST_ERROR && self.cfg_auto && !self.user_left && self.retry_at.is_none() {
+                self.attempt += 1;
+                let secs = 2u64.pow(self.attempt.min(5)).clamp(2, 30);
+                self.retry_at = Some(std::time::Instant::now() + Duration::from_secs(secs));
+            } else if st == ST_CONNECTED && (self.retry_at.is_some() || self.attempt > 0) {
+                self.attempt = 0;
+                self.retry_at = None;
+            }
+        }
+        if let Some(at) = self.retry_at {
+            if std::time::Instant::now() >= at {
+                self.join();
+            }
+        }
         let live = busy
             && matches!(
                 self.sess.as_ref().map(|s| s.status()),
@@ -575,6 +1078,8 @@ impl eframe::App for App {
                             .clicked()
                         {
                             self.sess = None; // Drop stops + joins the session thread
+                            self.user_left = true;
+                            self.retry_at = None;
                         }
                     }
                 });
@@ -607,11 +1112,29 @@ impl eframe::App for App {
                         .and_then(|s| lk(&s.snap.err).clone())
                         .unwrap_or_else(|| "connection lost".into());
                     ui.label(egui::RichText::new(format!("lost the jam: {err}")).color(RED));
-                    ui.label(
-                        egui::RichText::new("press Leave, then Join again to retry")
+                    if self.cfg_auto && !self.user_left {
+                        let wait = self
+                            .retry_at
+                            .map(|at| {
+                                at.saturating_duration_since(std::time::Instant::now())
+                                    .as_secs()
+                            })
+                            .unwrap_or(0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "reconnecting in {wait} s (try {}) - press Leave to stop",
+                                self.attempt
+                            ))
                             .color(DIM)
                             .size(12.0),
-                    );
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("press Leave, then Join again to retry")
+                                .color(DIM)
+                                .size(12.0),
+                        );
+                    }
                     return;
                 }
                 if st == ST_CONNECTING {
@@ -622,6 +1145,7 @@ impl eframe::App for App {
                 self.pulse(ui);
                 ui.add_space(2.0);
                 self.mic_meter(ui);
+                self.soundcheck_button(ui);
                 ui.add_space(10.0);
                 ui.separator();
                 ui.label(
@@ -632,6 +1156,8 @@ impl eframe::App for App {
                 );
                 self.room_rows(ui);
                 self.fold_panel(ui);
+                self.deck_bar(ui);
+                self.chat_panel(ui);
             });
 
         if !self.shot_done {
