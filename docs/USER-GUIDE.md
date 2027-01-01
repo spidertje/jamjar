@@ -266,11 +266,18 @@ Hand it to whoever mixes. That's the whole pipeline.
   interface mic, guitar straight into an interface, even a software
   instrument on that track. Stereo sources are folded to mono (you jam as
   one stem).
-- **Standalone / desktop:** your computer's **default input** is used
-  automatically — usually "the microphone you just plugged in". Want
-  another one? The terminal client **asks you to pick from a numbered
-  list** on first start (Enter keeps the default), and `--in "Focusrite"`
-  (name substring) or `--in 2` works non-interactively
+- **Standalone / desktop app:** the **bottom bar** of the window picks
+  everything: **in:** lists your system default plus every microphone /
+  interface your OS reports, **out:** does the same for playback, and
+  **rescan** re-reads the list when you hot-plug an interface. Pick your
+  source *before* you press Join — the label reminds you: *device changes
+  apply on the next Join*. Same on macOS, Windows and Linux.
+
+  ![the app's device bar: input, output, rescan](img/macos-device-bar.png)
+
+  The terminal client offers the same choice as a **numbered picker** on
+  first start (Enter keeps the default), and `--in "Focusrite"` (name
+  substring) or `--in 2` works non-interactively
   (`jamjar-client --devices` lists everything).
 - **In the browser:** whatever the browser microphone permission points
   at — the OS input setting picks which that is.
