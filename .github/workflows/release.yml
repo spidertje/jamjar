@@ -30,10 +30,15 @@ jobs:
 
           window app:
             ./jamjar-desktop --url wss://HOST:9443 --token SESSIONKEY --name yourname
-          headless player (same flags, no window):
+          headless player (same flags, no window; first run asks you to
+          pick a mic from a numbered list, or pass --in 2 / --in "Focusrite"):
             ./jamjar-client --url wss://HOST:9443 --token SESSIONKEY --name yourname
           host a session on this machine:
             ./jamjar-hub --addr 0.0.0.0:9443 --http 0.0.0.0:9444 --dir ./jj-hub --token CHOOSE
+
+          your mic: the app's bottom bar - "in:" lists every input device
+          (+ system default), "out:" picks playback, "rescan" after
+          hot-plugging; device changes apply on the next Join.
 
           Easiest: open the invite link your host sent - it fills all of
           this in. Headphones are a hard requirement; mic needs https/wss.
@@ -64,10 +69,17 @@ jobs:
           @(
             'jamjar - internet jam room (aligned interval loop jamming)',
             '',
+            'first run: Windows may warn "unknown publisher" (nobody paid',
+            'Microsoft for a signature) - More info > Keep. Never again.',
+            '',
             'window app (double-click it, or use the invite link):',
             '  .\jamjar-desktop.exe --url wss://HOST:9443 --token SESSIONKEY --name yourname',
             'headless player (same flags, no window):',
             '  .\jamjar-client.exe --url wss://HOST:9443 --token SESSIONKEY --name yourname',
+            '',
+            'your mic: the app''s bottom bar - "in:" lists every input device',
+            '(+ system default), "out:" picks playback, "rescan" after',
+            'hot-plugging; device changes apply on the next Join.',
             '',
             'Easiest: open the invite link your host sent - it fills all of',
             'this in. Headphones are a hard requirement; mic needs https/wss.'
