@@ -825,9 +825,14 @@ function deckState(slots, playing) {
   bar.innerHTML = '<b>deck</b> ';
   deckSlots.forEach((s, i) => {
     if (!s) return;
+    // hub labels are plain strings ("slot 1 (2.0s)"); the console board
+    // uses {label} objects - accept both
+    const nm = typeof s === 'string'
+      ? s.replace(/^slot \d+ /, '')
+      : (s.label || 'slot');
     const b = document.createElement('button');
     b.className = 'deckb' + (playing === i ? ' on' : '');
-    b.textContent = (i + 1) + ' ' + (s.label || 'slot');
+    b.textContent = (i + 1) + ' ' + nm;
     b.onclick = () => deckFire(i);
     bar.append(b);
   });

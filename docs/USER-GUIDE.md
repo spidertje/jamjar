@@ -291,6 +291,54 @@ interface input gives you clean stems and volume control.
 
 ---
 
+## In the jam room — your controls
+
+The browser page and the jamjar app both grew a small mixing desk while
+you jam. None of it is recorded anywhere — your mix, your chat, your ears.
+
+**Your own mixer.** Every bandmate has a row with their name: slide to
+change **their volume in your ears**, and tick the box (the web page) to
+**mute just them**. In the app each row carries two small buttons: **m**
+mutes that player, **s** solos them — hear one player alone. Nobody
+else's mix changes, ever.
+
+![the browser jam room: mixer rows, deck buttons, chat](img/web-room-marco.png)
+
+**Room chat.** A small text box under the mixer — press **C** to jump to
+it, Enter to send. Names can't be faked (the hub writes them itself) and
+nothing is stored: chat lives only while the jam is up.
+
+**The shared tape deck.** The host can load up to six short WAV clips
+(count-ins, click tracks, a reference mix) from the dashboard. **Anyone**
+in the room can fire them — buttons, or number keys **1-6** (**0** stops) —
+and everyone hears it at the same moment. The button glows while a slot
+runs.
+
+**Hear myself.** The *hear myself (8 s)* button plays your own audio back
+to you for eight seconds, delayed and processed exactly like your
+bandmates hear it — the honest way to check your sound before the take.
+
+**Keys (both clients).** SPACE or the big button: mute your mic (**m** on
+the web page) · **1-6** fire deck slots, **0** stops · **C** jump to chat ·
+the app adds **Cmd/Ctrl+D** to leave. Hotkeys sleep while you're typing.
+
+**Test my line.** Before you join, the *test my line* button measures the
+round trip to the hub and tells you honestly whether live fold or record
+mode will feel better from where you sit.
+
+**It comes back.** Close the tab by accident, or lose wifi mid-take: the
+browser rejoins the invite by itself; the app retries with growing pauses
+(press Leave to stop it, and *last jams* fills the join bar next time you
+open it). On the app the noise-gate ladder sits in the bottom bar too —
+one knob that keeps room bleed and talkback out of everyone's ears.
+
+**Phone?** On https hubs the jam page installs like an app (browser menu →
+*Add to Home screen*) and opens with your last invite ready.
+
+![the same room from the other side](img/web-room-polo.png)
+
+---
+
 ## If something's wrong
 
 | What you see/hear | What to do |
