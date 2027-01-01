@@ -156,6 +156,15 @@ struct Hub {
     guard: std::sync::Arc<guard::RateGuard>,
     /// uploaded track streamed as the virtual player `backing`
     backing: Mutex<Backing>,
+    /// shared tape deck: fixed slots of WAV triggers that fire the backing
+    /// lane; any room member may fire them (hotkeys 1-6 in the clients)
+    deck: Mutex<Vec<Option<DeckSlot>>>,
+    /// slot last fired (255 = never/idle); the natural lane end does not
+    /// reset it, the dashboard reads `backing.playing` for the truth
+    deck_playing: std::sync::atomic::AtomicU8,
+    /// latest room chat lines (time ms, from, text) for the dashboard only;
+    /// transient by design, never written to disk
+    chat: Mutex<std::collections::VecDeque<(u64, String, String)>>,
     /// live-fold room (docs/LIVE-WIRE.md): relay is blind, identity is salt
     jam: bool,
     /// fold or grid per join: the web page's big buttons decide (Join.live)
@@ -187,6 +196,10 @@ struct Hub {
 struct LiveMember {
     salt: Option<[u8; 4]>,
     udp: Option<std::net::SocketAddr>,
+    /// soundcheck: include this sender's own UDP packets in its fan-out
+    /// (the WS relay already reaches everyone; the client decides what to
+    /// play). Set by Msg::LiveEcho.
+    echo: bool,
 }
 
 impl Hub {
@@ -925,6 +938,9 @@ fn build_hub_tg(
         public_url,
         guard: std::sync::Arc::new(guard::RateGuard::new()),
         backing: Mutex::new(Backing::default()),
+        deck: Mutex::new(vec![None; DECK_SLOTS]),
+        deck_playing: std::sync::atomic::AtomicU8::new(255),
+        chat: Mutex::new(std::collections::VecDeque::new()),
         jam,
         both,
         live: Mutex::new(std::collections::HashMap::new()),
@@ -965,19 +981,41 @@ where
     };
     let (mut sink, mut src) = ws.split();
 
-    // --- join handshake (text JSON): first frame must be Join ---
-    let first = match tokio::time::timeout(std::time::Duration::from_secs(15), src.next()).await {
-        Ok(Some(Ok(Message::Text(t)))) => t,
-        _ => return,
-    };
-    let (room_name, tok, name, live) = match serde_json::from_str::<Msg>(&first) {
-        Ok(Msg::Join {
-            room,
-            token,
-            name,
-            live,
-        }) => (room, token, name, live),
-        _ => return,
+    // --- join handshake (text JSON): first *join* frame within 15 s of
+    // the last message; bare Pings are answered on the spot so a client
+    // can measure the line before committing a name to the room (total
+    // loitering cap: 60 s) ---
+    let hs_start = std::time::Instant::now();
+    let (room_name, tok, name, live) = loop {
+        if hs_start.elapsed() > std::time::Duration::from_secs(60) {
+            return;
+        }
+        let t = match tokio::time::timeout(std::time::Duration::from_secs(15), src.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => t,
+            _ => return,
+        };
+        match serde_json::from_str::<Msg>(&t) {
+            Ok(Msg::Join {
+                room,
+                token,
+                name,
+                live,
+            }) => break (room, token, name, live),
+            Ok(Msg::Ping { t0 }) => {
+                let t1 = unix_secs();
+                let t2 = unix_secs();
+                let pong = Msg::Pong { t0, t1, t2 };
+                if !send(
+                    &mut sink,
+                    Message::text(serde_json::to_string(&pong).unwrap()),
+                )
+                .await
+                {
+                    return;
+                }
+            }
+            _ => return,
+        }
     };
     // names feed filesystem paths (stem dirs) and the wire: reject anything
     // that is not a plain ASCII slug before it is ever used
@@ -1079,12 +1117,18 @@ where
     if !send(&mut sink, Message::text(welcome)).await {
         return;
     }
+    // deck board snapshot for the new member (six empties stay invisible)
+    let deck_msg = deck_state_msg(&hub).await;
+    if !send(&mut sink, Message::text(deck_msg)).await {
+        return;
+    }
     write_manifest(&hub);
     println!("player joined: {name}");
 
     let mut codec = Codec::new().expect("opus");
     // rehearsal-tape lane state for this connection
     let mut tape_ok: Option<String> = None;
+    let mut chat_last = 0.0f64;
     let mut tape_chunks = 0u64;
 
     loop {
@@ -1185,6 +1229,49 @@ where
                                     serde_json::to_string(&Msg::RoomStats { players: v }).unwrap();
                                 r.tx.send(Message::text(msg)).ok();
                             }
+                            Ok(Msg::Chat { text, .. }) => {
+                                // one line per 250 ms per connection; the
+                                // relay always carries the AUTHENTICATED
+                                // name, control junk stripped, 300 chars max
+                                let now = unix_secs();
+                                if now - chat_last < 0.25 {
+                                    continue;
+                                }
+                                chat_last = now;
+                                let clean: String = text
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(300)
+                                    .collect();
+                                let clean = clean.trim();
+                                if clean.is_empty() {
+                                    continue;
+                                }
+                                let m = serde_json::to_string(&Msg::Chat {
+                                    from: name.clone(),
+                                    text: clean.to_string(),
+                                })
+                                .unwrap();
+                                hub.room.lock().await.tx.send(Message::text(m)).ok();
+                                // dashboard feed only: the last lines, ever
+                                // in RAM, gone when the hub restarts
+                                let mut c = hub.chat.lock().await;
+                                c.push_back(((now * 1000.0) as u64, name.clone(), clean.to_string()));
+                                while c.len() > 80 {
+                                    c.pop_front();
+                                }
+                            }
+                            Ok(Msg::DeckPlay { slot }) => {
+                                if let Err(e) = deck_trigger(&hub, slot).await {
+                                    send_err(&mut sink, &e).await;
+                                }
+                                deck_broadcast(&hub).await;
+                            }
+                            Ok(Msg::LiveEcho { on }) if hub.fold_for(live) => {
+                                if let Some(m) = hub.live.lock().await.get_mut(&name) {
+                                    m.echo = on;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1247,7 +1334,7 @@ where
                             if let Some(u) = hub.udp.get() {
                                 let lv = hub.live.lock().await;
                                 for m in lv.values() {
-                                    if m.salt == Some(salt) {
+                                    if m.salt == Some(salt) && !m.echo {
                                         continue;
                                     }
                                     if let Some(a) = m.udp {
@@ -1477,6 +1564,100 @@ fn tg_send(hub: &Hub, text: String) {
             Err(e) => eprintln!("telegram push failed: {e}"),
         }
     });
+}
+
+/// A loaded tape-deck trigger: what the dashboard put in a slot.
+#[derive(Clone)]
+pub(crate) struct DeckSlot {
+    pub label: String,
+    pub samples: std::sync::Arc<Vec<f32>>,
+}
+
+/// fixed deck width: hotkeys 1..6, no growing rosters of buttons
+pub(crate) const DECK_SLOTS: usize = 6;
+
+pub(crate) async fn deck_load(
+    hub: &Hub,
+    slot: usize,
+    bytes: &[u8],
+) -> Result<serde_json::Value, String> {
+    if slot >= DECK_SLOTS {
+        return Err(format!("deck has slots 0..{}", DECK_SLOTS - 1));
+    }
+    let (sr, pcm) = jamjar_engine::wav::parse(bytes)?;
+    let samples = std::sync::Arc::new(jamjar_engine::wav::to_48k(sr, pcm));
+    if samples.is_empty() {
+        return Err("the wav has no samples".into());
+    }
+    let label = format!(
+        "slot {} ({:.1}s)",
+        slot + 1,
+        samples.len() as f64 / 48_000.0
+    );
+    hub.deck.lock().await[slot] = Some(DeckSlot {
+        label: label.clone(),
+        samples,
+    });
+    deck_broadcast(hub).await;
+    Ok(serde_json::json!({"ok": true, "slot": slot, "label": label}))
+}
+
+pub(crate) async fn deck_clear(hub: &Hub, slot: usize) -> bool {
+    let mut d = hub.deck.lock().await;
+    let Some(s) = d.get_mut(slot) else {
+        return false;
+    };
+    *s = None;
+    drop(d);
+    deck_broadcast(hub).await;
+    true
+}
+
+/// fire a deck slot onto the backing lane (255 = stop the lane). Any room
+/// member may fire: an invite already means "band".
+pub(crate) async fn deck_trigger(hub: &Hub, slot: u8) -> Result<(), String> {
+    if slot == 255 {
+        backing_stop(hub).await;
+        hub.deck_playing
+            .store(255, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    let i = slot as usize;
+    let samples = hub
+        .deck
+        .lock()
+        .await
+        .get(i)
+        .and_then(|s| s.as_ref())
+        .map(|d| d.samples.clone());
+    let Some(samples) = samples else {
+        return Err(format!("deck slot {} is empty", i + 1));
+    };
+    // the lane may carry the dashboard's long track: deck triggers take
+    // it over cleanly (PlayerLeft then a fresh PlayerJoined)
+    backing_stop(hub).await;
+    hub.backing.lock().await.samples = samples;
+    hub.deck_playing
+        .store(slot, std::sync::atomic::Ordering::Relaxed);
+    backing_start(hub).await
+}
+
+/// push the deck board (labels + what last fired) to the whole room
+pub(crate) async fn deck_broadcast(hub: &Hub) {
+    let msg = deck_state_msg(hub).await;
+    hub.room.lock().await.tx.send(Message::text(msg)).ok();
+}
+
+pub(crate) async fn deck_state_msg(hub: &Hub) -> String {
+    let slots: Vec<Option<String>> = hub
+        .deck
+        .lock()
+        .await
+        .iter()
+        .map(|s| s.as_ref().map(|d| d.label.clone()))
+        .collect();
+    let playing = hub.deck_playing.load(std::sync::atomic::Ordering::Relaxed);
+    serde_json::to_string(&Msg::DeckState { slots, playing }).unwrap()
 }
 
 /// Load a WAV into the backing lane (replaces any previous take and stops
@@ -3020,5 +3201,159 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(stem.exists(), "stem {} never written", stem.display());
+    }
+
+    fn tiny_wav() -> Vec<u8> {
+        let mut v = Vec::new();
+        let data: Vec<u8> = (0..100i16)
+            .flat_map(|i| (i * 100i16).to_le_bytes())
+            .collect();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // pcm
+        v.extend_from_slice(&1u16.to_le_bytes()); // mono
+        v.extend_from_slice(&48000u32.to_le_bytes());
+        v.extend_from_slice(&96000u32.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&16u16.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&data);
+        v
+    }
+
+    #[tokio::test]
+    async fn deck_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "jjdeck-{}-{}",
+            std::process::id(),
+            std::fs::read_dir(std::env::temp_dir())
+                .map(|d| d.count())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub = build_hub(&dir.to_string_lossy(), "k", 120.0, 4).unwrap();
+        // slot range is checked before any parsing
+        assert!(deck_load(&hub, DECK_SLOTS, &tiny_wav()).await.is_err());
+        // an empty slot cannot be fired
+        assert!(deck_trigger(&hub, 0).await.is_err());
+        deck_load(&hub, 0, &tiny_wav()).await.unwrap();
+        let st: Msg = serde_json::from_str(&deck_state_msg(&hub).await).unwrap();
+        match st {
+            Msg::DeckState { slots, playing } => {
+                assert!(slots[0].as_deref().unwrap_or("").starts_with("slot 1"));
+                assert_eq!(playing, 255);
+            }
+            _ => panic!("deck_state expected"),
+        }
+        // fire it: the lane takes the slot and announces itself
+        deck_trigger(&hub, 0).await.unwrap();
+        let st: Msg = serde_json::from_str(&deck_state_msg(&hub).await).unwrap();
+        assert!(matches!(st, Msg::DeckState { playing: 0, .. }));
+        deck_trigger(&hub, 255).await.unwrap(); // stop
+        assert!(deck_clear(&hub, 0).await);
+        assert!(!deck_clear(&hub, 99).await);
+        // garbage in the slot is refused, loudly
+        assert!(deck_load(&hub, 1, b"not a wav").await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chat_relay_rewrites_name_and_throttles() {
+        let (addr, dir) = hub().await;
+        async fn join_grid(addr: String, name: &str) -> Client {
+            let (mut ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+            let j = Msg::Join {
+                room: "session".into(),
+                token: "testtok".into(),
+                name: name.into(),
+                live: false,
+            };
+            ws.send(Message::text(serde_json::to_string(&j).unwrap()))
+                .await
+                .unwrap();
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Text(t)))
+                        if serde_json::from_str::<Msg>(&t)
+                            .map(|m| matches!(m, Msg::Welcome { .. }))
+                            .unwrap_or(false) =>
+                    {
+                        break ws;
+                    }
+                    Some(_) => continue,
+                    None => panic!("closed before welcome"),
+                }
+            }
+        }
+        let mut a = join_grid(addr.clone(), "caller").await;
+        let mut b = join_grid(addr.clone(), "listnr").await;
+        // pre-join Pong already proved the handshake loop; now chat:
+        a.send(Message::text(
+            serde_json::to_string(&Msg::Chat {
+                from: "impersonator".into(), // must be ignored and rewritten
+                text: "he\u{7}llo\r\n".into(),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        let mut got = None;
+        for _ in 0..8 {
+            if let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), b.next()).await
+            {
+                if let Ok(Msg::Chat { from, text }) = serde_json::from_str::<Msg>(&t) {
+                    got = Some((from, text));
+                    break;
+                }
+            }
+        }
+        let (from, text) = got.expect("chat must arrive");
+        assert_eq!(from, "caller", "hub rewrites the name to the auth one");
+        assert_eq!(text, "hello", "control junk stripped and trimmed");
+        // same-instant second line: rate-limited away
+        a.send(Message::text(
+            serde_json::to_string(&Msg::Chat {
+                from: String::new(),
+                text: "spam".into(),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(120), b.next())
+                .await
+                .is_err(),
+            "second line inside the throttle window must not relay"
+        );
+        // after the window the next line flows again
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        a.send(Message::text(
+            serde_json::to_string(&Msg::Chat {
+                from: String::new(),
+                text: "later".into(),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+        let mut got2 = false;
+        for _ in 0..8 {
+            if let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), b.next()).await
+            {
+                if let Ok(Msg::Chat { text, .. }) = serde_json::from_str::<Msg>(&t) {
+                    assert_eq!(text, "later");
+                    got2 = true;
+                    break;
+                }
+            }
+        }
+        assert!(got2, "chat must resume after the throttle window");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

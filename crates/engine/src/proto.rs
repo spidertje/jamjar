@@ -99,6 +99,33 @@ pub enum Msg {
     TapeError {
         why: String,
     },
+    /// Text chat for the room. Clients send `text` with `from` empty; the
+    /// hub rewrites `from` to the *authenticated* name (no spoofing),
+    /// strips control chars, caps length, rate-limits per connection, and
+    /// relays to everyone. Transient by design: never written to disk.
+    Chat {
+        #[serde(default)]
+        from: String,
+        text: String,
+    },
+    /// Any room member may fire the shared tape deck (dashboard loads the
+    /// slots). `slot` 255 = stop whatever the lane is playing.
+    DeckPlay {
+        slot: u8,
+    },
+    /// Hub broadcast: label of each loaded deck slot (fixed count) plus
+    /// the slot currently on the lane (255 = idle).
+    DeckState {
+        slots: Vec<Option<String>>,
+        playing: u8,
+    },
+    /// fold soundcheck ask: the hub starts relaying this client's own fold
+    /// packets back to it (everyone else already receives them; clients
+    /// normally skip their own salt). Absent `on` = off.
+    LiveEcho {
+        #[serde(default)]
+        on: bool,
+    },
 }
 
 /// Rehearsal-tape announcement carried in `Welcome` for fold members.
@@ -152,6 +179,31 @@ mod tests {
             Msg::Ping { t0 } => assert_eq!(t0, 1.5),
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn chat_and_deck_frames() {
+        let j = serde_json::to_string(&Msg::Chat {
+            from: "ella".into(),
+            text: "one more take?".into(),
+        })
+        .unwrap();
+        assert!(j.contains("\"chat\""));
+        let back: Msg = serde_json::from_str(&j).unwrap();
+        assert!(matches!(back, Msg::Chat { ref from, .. } if from == "ella"));
+        // clients send chat without a name; the hub fills it in
+        let open: Msg = serde_json::from_str("{\"type\":\"chat\",\"text\":\"hi\"}").unwrap();
+        assert!(matches!(open, Msg::Chat { ref from, .. } if from.is_empty()));
+        let d: Msg = serde_json::from_str("{\"type\":\"deck_play\",\"slot\":3}").unwrap();
+        assert!(matches!(d, Msg::DeckPlay { slot: 3 }));
+        let s = serde_json::to_string(&Msg::DeckState {
+            slots: vec![Some("count-in.wav".into()), None],
+            playing: 255,
+        })
+        .unwrap();
+        assert!(s.contains("deck_state"));
+        let e: Msg = serde_json::from_str("{\"type\":\"live_echo\"}").unwrap();
+        assert!(matches!(e, Msg::LiveEcho { on: false }));
     }
 
     #[test]

@@ -144,7 +144,8 @@ async fn handle<S>(
                     .and_then(|v| v.trim().parse::<usize>().ok())
             })
             .unwrap_or(0);
-        let cap = if path.starts_with("/api/backing/upload") {
+        let cap = if path.starts_with("/api/backing/upload") || path.starts_with("/api/deck/upload")
+        {
             64 * 1024 * 1024
         } else {
             8192
@@ -262,6 +263,31 @@ pub async fn route(
             }
             hub.guard.ok(ip);
             return match crate::backing_upload(hub, body).await {
+                Ok(v) => (200, "application/json", v.to_string().into_bytes()),
+                Err(e) => (
+                    400,
+                    "application/json",
+                    serde_json::json!({ "error": e }).to_string().into_bytes(),
+                ),
+            };
+        }
+        // the tape deck is the same story: raw WAV body, key + slot ride the
+        // query; slots 1..6 match the hotkeys in the jam clients
+        if path == "/api/deck/upload" {
+            let key = url_param(query, "key");
+            if !crate::ct_eq(&key, &hub.room.lock().await.token) {
+                hub.guard.fail(ip);
+                return (
+                    401,
+                    "application/json",
+                    b"{\"error\":\"host key required\"}".to_vec(),
+                );
+            }
+            hub.guard.ok(ip);
+            let slot = url_param(query, "slot")
+                .parse::<usize>()
+                .unwrap_or(usize::MAX);
+            return match crate::deck_load(hub, slot, body).await {
                 Ok(v) => (200, "application/json", v.to_string().into_bytes()),
                 Err(e) => (
                     400,
@@ -516,6 +542,41 @@ async fn state_json(hub: &Hub, ws_hint: &str, authed: bool) -> Vec<u8> {
                     "seconds": (b.samples.len() as f64 / 48_000.0 * 10.0).round() / 10.0,
                 }),
             );
+            obj.insert(
+                "deck".into(),
+                serde_json::json!({
+                    "slots": hub
+                        .deck
+                        .lock()
+                        .await
+                        .iter()
+                        .map(|s| s.as_ref().map(|d| {
+                            serde_json::json!({
+                                "label": d.label,
+                                "seconds": (d.samples.len() as f64 / 48_000.0 * 10.0).round() / 10.0,
+                            })
+                        }))
+                        .collect::<Vec<_>>(),
+                    "playing": hub
+                        .deck_playing
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                }),
+            );
+            // chat lines reach the host dashboard read-only; players ride
+            // the live wire instead, and nothing of this hits the disk
+            if authed {
+                obj.insert(
+                    "chat".into(),
+                    serde_json::Value::Array(
+                        hub.chat
+                            .lock()
+                            .await
+                            .iter()
+                            .map(|(t, f, x)| serde_json::json!({"t": t, "from": f, "text": x}))
+                            .collect(),
+                    ),
+                );
+            }
         }
     }
     let grid = {
@@ -1220,6 +1281,32 @@ async fn admin(
         "/api/backing/stop" => {
             crate::backing_stop(hub).await;
             json(serde_json::json!({"ok": true}))
+        }
+        "/api/deck/play" => {
+            let slot = j.get("slot").and_then(|s| s.as_u64()).unwrap_or(255) as u8;
+            match crate::deck_trigger(hub, slot).await {
+                Ok(()) => {
+                    crate::deck_broadcast(hub).await;
+                    json(serde_json::json!({"ok": true}))
+                }
+                Err(e) => (
+                    409,
+                    "application/json",
+                    serde_json::json!({"error": e}).to_string().into_bytes(),
+                ),
+            }
+        }
+        "/api/deck/clear" => {
+            let slot = j.get("slot").and_then(|s| s.as_u64()).unwrap_or(u64::MAX) as usize;
+            if crate::deck_clear(hub, slot).await {
+                json(serde_json::json!({"ok": true}))
+            } else {
+                (
+                    404,
+                    "application/json",
+                    b"{\"error\":\"no such deck slot\"}".to_vec(),
+                )
+            }
         }
         _ => (
             404,
@@ -1934,6 +2021,15 @@ function render(st){
     ${(st.live.backing&&st.live.backing.loaded)?`<button class="btn needs-host" onclick="bToggle(${st.live.backing.playing})">${st.live.backing.playing?'stop':'start'} backing (${st.live.backing.seconds}s)</button>`:''}
    </div>
    <div class="hint2">shared click-track streamed on the grid as &lsquo;backing&rsquo; &mdash; everyone hears it, and it lands in the multitrack</div>`}
+   ${(st.live.deck&&st.live.deck.slots)?`<div class="row" style="margin-top:8px;gap:6px;display:flex;align-items:center;flex-wrap:wrap">
+    <input id="dfile" type="file" accept=".wav" style="color:var(--mu);font-size:12.5px;max-width:200px">
+    <select id="dslot" style="padding:6px">${st.live.deck.slots.map((s,i)=>`<option value="${i}">slot ${i+1}${s?' \u00b7 loaded':''}</option>`).join('')}</select>
+    <button class="btn sec needs-host" onclick="dUpload()">load deck slot</button>
+    ${st.live.deck.slots.map((s,i)=>s?`<button class="btn" onclick="dPlay(${i})" title="hotkeys 1-6 in jam clients">\u25b6 ${esc(s.label)}</button><button class="btn sec needs-host" onclick="dClear(${i})">\u2715</button>`:'').join('')}
+    ${(st.live.deck.playing!==255&&st.live.backing&&st.live.backing.playing)?`<button class="btn sec" onclick="dPlay(255)">stop deck</button>`:''}
+   </div>
+   <div class="hint2">shared tape deck \u2014 anyone in a jam can fire a slot (keys 1&ndash;6); it rides the click grid like the backing track</div>`:''}
+   ${(st.chat&&st.chat.length)?`<div style="margin-top:10px;max-height:130px;overflow:auto;border-left:2px solid var(--bd);padding-left:8px">${st.chat.slice(-14).map(m=>`<div style="font-size:12px;color:var(--mu);line-height:1.5"><b style="color:var(--fg)">${esc(m.from)}</b> ${esc(m.text)}</div>`).join('')}</div>`:''}
   </div>`;
  } else live.innerHTML='';
  const box=document.getElementById('sessions');
@@ -1971,6 +2067,14 @@ async function bUpload(){const f=document.getElementById('bfile').files[0];
  if(j.error)alert(j.error);else alert('backing loaded: '+j.seconds+' s');refresh()}
 async function bToggle(playing){const r=await api('/api/backing/'+(playing?'stop':'start'),{});
  if(r.error)alert(r.error);refresh()}
+async function dUpload(){const f=document.getElementById('dfile').files[0];
+ if(!f)return alert('pick a .wav first');
+ const s=document.getElementById('dslot').value;
+ const r=await fetch('/api/deck/upload?key='+encodeURIComponent(getKey())+'&slot='+s,{method:'POST',body:f});
+ const j=await r.json().catch(()=>({error:'upload failed'}));
+ if(j.error)alert(j.error);refresh()}
+async function dPlay(i){const r=await api('/api/deck/play',{slot:i});if(r.error)alert(r.error);refresh()}
+async function dClear(i){const r=await api('/api/deck/clear',{slot:i});if(r.error)alert(r.error);refresh()}
 async function mkinvite(){
  const nm=document.getElementById('iname').value.trim();
  if(!nm)return alert('give the player a name first');
