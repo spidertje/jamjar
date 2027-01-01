@@ -136,7 +136,7 @@ copy-button line, which opens the app already joined. Headphones on, press
 **Join**; "in the room" shows everyone with a live RTT pill (green ≤ 150 ms)
 and heard/sent/drop counts:
 
-![two players in a room, both transmitting](img/macos-app-injam.png)
+![two players in a room, both transmitting - the mixer slider and m/s sit on the other player's row](img/macos-app-injam.png)
 
 ### Windows / Linux — terminal (or build the app from source)
 

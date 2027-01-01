@@ -18,7 +18,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>com.spidertje.jamjar.desktop</string>
   <key>CFBundleName</key><string>jamjar-desktop</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.3.3</string>
+  <key>CFBundleShortVersionString</key><string>0.3.4</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSAppSleepDisabled</key><true/>
   <key>NSHighResolutionCapable</key><true/>

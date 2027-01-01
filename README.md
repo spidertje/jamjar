@@ -172,7 +172,7 @@ The hub terminal keeps a live log of joins, intervals and dropouts:
 | `jamjar-desktop` (egui GUI) | Linux/Windows/macOS | ✔ | ✔ (`JAMJAR_LIVE=1`) |
 | `jamjar-client` (terminal) | Linux/Windows/macOS | ✔ | ✔ (`--live`) |
 
-![the desktop GUI — connect, levels, meters](docs/img/desktop-gui-mac.png)
+![the desktop GUI mid-jam — room list, peer mixer, meters, device bar](docs/img/desktop-gui-mac.png)
 
 ![the terminal client mid-jam](docs/img/client-terminal.png)
 

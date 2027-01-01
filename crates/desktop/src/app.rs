@@ -947,9 +947,10 @@ impl App {
             }
             // inline label, NOT a nested right-to-left layout: when the bar
             // auto-sizes, r2l draws leftward over the device cluster (seen in
-            // the v0.3.2 doc shots at the default 860px width).
+            // the v0.3.2 doc shots at the default 860px width). Kept short so
+            // it never clips either (v0.3.3 shot clipped "C chat").
             ui.label(
-                egui::RichText::new("SPACE mute - 1-6 deck - 0 stop - C chat")
+                egui::RichText::new("1-6 deck - 0 stop - C chat")
                     .color(DIM)
                     .size(11.0),
             );

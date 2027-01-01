@@ -1955,7 +1955,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jamjar-desktop"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "cpal",
  "eframe",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "jamjar-engine"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "audiopus_sys",
  "hound",
@@ -1984,14 +1984,14 @@ dependencies = [
 
 [[package]]
 name = "jamjar-live"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "aes-gcm",
 ]
 
 [[package]]
 name = "jamjar-play"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "cpal",
  "jamjar-engine",
