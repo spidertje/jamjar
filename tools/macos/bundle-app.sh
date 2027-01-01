@@ -29,11 +29,11 @@ codesign -s - -f "$APP" 2>/dev/null || true
 cat > "$OUT/HOWTO.txt" <<'TXT'
 jamjar - internet jam room (aligned interval loop jamming)
 
-first run (nobody paid Apple for a signature, so macOS is cautious -
-this one-time approval, then never again):
-  right-click jamjar-desktop.app -> Open -> Open
-  (macOS 15+: double-click is blocked once - confirm anyway in
-   System Settings -> Privacy & Security, at the bottom)
+first run (nobody paid Apple for a signature, so macOS warns once -
+this one-time approval, then double-clicking just works):
+  double-click the app, accept the warning, then open
+  System Settings -> Privacy & Security and press "Open Anyway"
+  at the bottom (macOS 14 and older: right-click -> Open instead)
 or from a terminal once:
   xattr -dr com.apple.quarantine jamjar-desktop.app
 
