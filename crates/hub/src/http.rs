@@ -1451,9 +1451,12 @@ const JOINPAGE: &str = r##"<!doctype html>
  <div class="hint"><b>1.</b> download the jamjar app (free &mdash; Intel &amp; Apple&nbsp;Silicon
   builds run the same):
   <a class="inl" href="https://github.com/spidertje/jamjar/releases/latest/download/jamjar-macos-x86_64.zip">jamjar-macos.zip</a><br>
- <b>2.</b> unzip and drag <b>jamjar-desktop.app</b> wherever you like. First launch:
-  <b>right-click &rarr; Open &rarr; Open</b> &mdash; Gatekeeper grumbles once because nobody
-  paid Apple for a notarization ticket, never again after.<br>
+ <b>2.</b> unzip and drag <b>jamjar-desktop.app</b> wherever you like. The first
+  launch needs one-time approval (nobody paid Apple for a notarization ticket):
+  double-click it &rarr; <b>OK</b> on the warning, then <b>System Settings &rarr;
+  Privacy &amp; Security</b> &rarr; scroll to the bottom &rarr; <b>Open Anyway</b>.
+  After that, double-clicking just works (macOS 14 and older: right-click
+  &rarr; Open).<br>
  <b>3.</b> double-click the app and fill the three fields &mdash; or paste this one Terminal
   line to join <u>this</u> session directly:</div>
  <pre id="cmdA"></pre>

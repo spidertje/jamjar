@@ -100,12 +100,48 @@ GarageBand's transport. Play along to the click you hear — it's the
 authority for the recording grid either way, so your stems still line up
 with everyone else's.
 
-### Windows / Linux — desktop app or terminal
+### The jamjar app (macOS · Windows · Linux — no DAW needed)
 
-**Desktop app**: build from source (`crates/desktop`, see README), fill
-url/token/name, press Join. The room strip is live telemetry: RTT pill
-(green ≤ 150 ms, amber ≤ 400 ms) plus heard/sent/dropouts per player; the
-mic meter shows your input level; TRANSMITTING/MUTED toggles you.
+Grab it from the
+[latest release](https://github.com/spidertje/jamjar/releases/latest) — or
+use the download link on your invite page, which fills in the join line for
+you anyway.
+
+**Windows:** download `jamjar-windows.zip`, unzip, run **jamjar-desktop.exe**.
+Windows may warn "unknown publisher" (nobody paid Microsoft for a signature):
+**More info → Keep**, and that's the last time you'll see it.
+
+**Linux:** download `jamjar-linux.tar.gz`, unpack, run **./jamjar-desktop**.
+
+**macOS — one-time first run:** jamjar is signed by hand (ad-hoc), not
+notarized, so Gatekeeper stops the very first launch. That's an approval
+Apple asks paid developers for, not a problem with the app. Once and never
+again:
+
+1. Double-click **jamjar-desktop.app**. macOS says
+   *"jamjar-desktop" can't be opened because Apple cannot check it for
+   malicious software* → click **OK**.
+2. Open **System Settings → Privacy & Security**, scroll to the bottom:
+   *"jamjar-desktop" was blocked from use because it is not from an
+   identified developer* → click **Open Anyway** → confirm.
+3. The window opens for real — and from then on double-clicking just works.
+
+(On macOS 14 and older, the same one-time approval is **right-click the app
+→ Open → Open**.)
+
+![the jamjar window app before joining](img/macos-app-connect.png)
+
+Fill in url / key / name from your invite — or paste the invite page's
+copy-button line, which opens the app already joined. Headphones on, press
+**Join**; "in the room" shows everyone with a live RTT pill (green ≤ 150 ms)
+and heard/sent/drop counts:
+
+![two players in a room, both transmitting](img/macos-app-injam.png)
+
+### Windows / Linux — terminal (or build the app from source)
+
+**Building from source** (`crates/desktop`, see README) is only interesting
+if you want a patched build; everyone else should use the download above.
 
 **Terminal**:
 
