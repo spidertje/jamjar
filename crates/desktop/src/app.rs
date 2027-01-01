@@ -75,7 +75,7 @@ impl App {
         let mut app = Self {
             url: std::env::var("JAMJAR_URL").unwrap_or_else(|_| "ws://127.0.0.1:9443".into()),
             token: std::env::var("JAMJAR_TOKEN").unwrap_or_default(),
-            name: String::new(),
+            name: std::env::var("JAMJAR_NAME").unwrap_or_default(),
             inputs: Vec::new(),
             outputs: Vec::new(),
             in_sel: 0,
