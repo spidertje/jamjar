@@ -18,7 +18,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>com.spidertje.jamjar.desktop</string>
   <key>CFBundleName</key><string>jamjar-desktop</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.3.1</string>
+  <key>CFBundleShortVersionString</key><string>0.3.2</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSAppSleepDisabled</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -26,4 +26,34 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 codesign -s - -f "$APP" 2>/dev/null || true
-echo "bundled: $APP"
+cat > "$OUT/HOWTO.txt" <<'TXT'
+jamjar - internet jam room (aligned interval loop jamming)
+
+first run (nobody paid Apple for a signature, so macOS is cautious -
+this one-time approval, then never again):
+  right-click jamjar-desktop.app -> Open -> Open
+  (macOS 15+: double-click is blocked once - confirm anyway in
+   System Settings -> Privacy & Security, at the bottom)
+or from a terminal once:
+  xattr -dr com.apple.quarantine jamjar-desktop.app
+
+window app (double-click it, or use the invite link):
+  open jamjar-desktop.app --args --url wss://HOST:9443 --token SESSIONKEY --name yourname
+
+your mic: the app bottom bar lists every input device (+ system
+default), "out:" picks playback, "rescan" after hot-plugging;
+device changes apply on the next Join. The same bar holds the
+noise gate - it keeps room bleed out of everyone's ears.
+
+in the jam room: every bandmate has a mixer row (their volume in
+YOUR ears; m mutes one, s solos one - nobody else's mix changes);
+a chat box (C jumps there, Enter sends); deck buttons plus number
+keys 1-6 fire the host's count-ins and clicks (0 stops);
+"hear myself (8 s)" plays you exactly what the room hears;
+Cmd+D leaves, SPACE mutes your mic. If the wifi hiccups the app
+rejoins by itself, and last jams refill the join bar next time.
+
+Easiest: open the invite link your host sent - it fills all of
+this in. Headphones are a hard requirement; mic needs https/wss.
+TXT
+echo "bundled: $APP (HOWTO.txt beside it)"

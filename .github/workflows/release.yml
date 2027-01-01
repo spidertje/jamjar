@@ -38,7 +38,16 @@ jobs:
 
           your mic: the app's bottom bar - "in:" lists every input device
           (+ system default), "out:" picks playback, "rescan" after
-          hot-plugging; device changes apply on the next Join.
+          hot-plugging; device changes apply on the next Join. Same bar
+          holds the noise gate (keeps room bleed out of everyone's ears).
+
+          in the jam room: every bandmate has a mixer row (their volume in
+          YOUR ears, m to mute, s to solo - nobody else's mix changes);
+          chat box under it (C jumps there, Enter sends); deck buttons +
+          number keys 1-6 fire the host's count-ins/clicks (0 stops);
+          "hear myself (8 s)" plays you exactly what the room hears;
+          Cmd/Ctrl+D leaves, SPACE mutes your mic. If the wifi hiccups the
+          app rejoins by itself, and last jams refill the join bar.
 
           Easiest: open the invite link your host sent - it fills all of
           this in. Headphones are a hard requirement; mic needs https/wss.
@@ -79,7 +88,16 @@ jobs:
             '',
             'your mic: the app''s bottom bar - "in:" lists every input device',
             '(+ system default), "out:" picks playback, "rescan" after',
-            'hot-plugging; device changes apply on the next Join.',
+            'hot-plugging; device changes apply on the next Join. Same bar',
+            'holds the noise gate (keeps room bleed out of everyone''s ears).',
+            '',
+            'in the jam room: every bandmate has a mixer row (their volume in',
+            'YOUR ears, m to mute, s to solo - nobody else''s mix changes);',
+            'chat box under it (C jumps there, Enter sends); deck buttons +',
+            'number keys 1-6 fire the host''s count-ins/clicks (0 stops);',
+            '"hear myself (8 s)" plays you exactly what the room hears;',
+            'Ctrl+D leaves, SPACE mutes your mic. If the wifi hiccups the',
+            'app rejoins by itself, and last jams refill the join bar.',
             '',
             'Easiest: open the invite link your host sent - it fills all of',
             'this in. Headphones are a hard requirement; mic needs https/wss.'
