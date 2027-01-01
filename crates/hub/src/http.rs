@@ -357,6 +357,25 @@ pub async fn route(
             "text/javascript; charset=utf-8",
             include_str!("../assets/jam.js").as_bytes().to_vec(),
         ),
+        // PWA: installable on phones (the jam lives on a phone in the
+        // room more often than on a laptop) and usable offline-shell
+        "/manifest.webmanifest" => (
+            200,
+            "application/manifest+json",
+            include_str!("../assets/manifest.webmanifest")
+                .as_bytes()
+                .to_vec(),
+        ),
+        "/sw.js" => (
+            200,
+            "text/javascript; charset=utf-8",
+            include_str!("../assets/sw.js").as_bytes().to_vec(),
+        ),
+        "/icon.svg" => (
+            200,
+            "image/svg+xml",
+            include_str!("../assets/icon.svg").as_bytes().to_vec(),
+        ),
         "/jamjam.js" => (
             200,
             "text/javascript; charset=utf-8",
@@ -1374,7 +1393,19 @@ input[type=range]{accent-color:#7bd88f}
 .modeb.sel small{color:#28543a}
 @media(min-width:520px){#pick{grid-template-columns:1fr 1fr}}
 #pickhint{color:#9aa4ae;font-size:13px;margin-top:8px}
+#deck{margin-top:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;color:#9aa4ae;font-size:13px}
+.deckb{padding:4px 10px;font-size:13px;border-radius:8px;border:1px solid #2a303a;background:#1c2027;color:#e6e6e6}
+.deckb.on{background:#e8c051;color:#241d05;border-color:#e8c051}
+#chat{margin-top:10px;border-top:1px solid #2a303a;padding-top:8px}
+#chatlog{max-height:120px;overflow-y:auto;font-size:13.5px;color:#cdd6e0;text-align:left}
+.cline{margin:2px 0}.cline b{color:#7bd88f}.cline.me b{color:#e8c051}
+#chatin{width:70%;background:#14161a;border:1px solid #2a303a;border-radius:8px;color:#e6e6e6;padding:6px 10px;font:inherit;font-size:14px}
+#chatsend{padding:6px 12px;font-size:14px}
+.mini{margin-top:10px;display:flex;flex-wrap:wrap;gap:8px}
+.mini button{padding:6px 12px;font-size:13px;background:#1c2027;color:#cdd6e0;border:1px solid #2a303a;border-radius:8px}
 </style>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#14161a">
 </head>
 <body>
 <main>
@@ -1382,6 +1413,9 @@ input[type=range]{accent-color:#7bd88f}
  <p id="who">&hellip;</p>
  <button id="go">Join</button>
  <button id="stop" hidden>Leave</button>
+ <p style="margin:8px 0 0"><button id="pre" type="button"
+  style="padding:6px 12px;font-size:13px;background:#1c2027;color:#9aa4ae;border:1px solid #2a303a;border-radius:8px"
+  title="measure the round trip before you join">test my line</button></p>
  <div id="pick" hidden>
   <button id="mJam" class="modeb" type="button">🎸 Jam live
    <small>real-time together &mdash; nothing is recorded</small></button>
@@ -1402,6 +1436,15 @@ input[type=range]{accent-color:#7bd88f}
   <div class="mrow"><span>noise gate</span>
    <input id="gate" type="checkbox" title="mute the mic below -50 dBFS (room bleed stays out of the stems)"></div>
   <div id="mixer"></div>
+  <div class="mini">
+   <button id="micmute" type="button" title="silence your mic (m)">mic: live (m)</button>
+   <button id="chk" type="button" title="hear what the room hears (8 s)">hear myself (8 s)</button>
+  </div>
+  <div id="deck" hidden></div>
+  <div id="chat" hidden>
+   <div id="chatlog"></div>
+   <p style="margin:6px 0 0"><input id="chatin" maxlength="300" placeholder="say something (C)" autocomplete="off"><button id="chatsend">send</button></p>
+  </div>
  </div>
  <p id="late" hidden>catching up&hellip;</p>
  <p id="net"></p>
@@ -1409,6 +1452,11 @@ input[type=range]{accent-color:#7bd88f}
   <button id="livereset" hidden>reset buffer</button></p>
 </main>
 <script type="module" src="/jam.js"></script>
+<script>
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('/sw.js').catch(function () {});
+}
+</script>
 </body>
 </html>"##;
 

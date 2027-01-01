@@ -24,6 +24,7 @@ registerProcessor('jamcap', Cap);`;
 let jam, ws, ctx, master, revSend, rev;
 let offset = 0, t0 = 0, bpm = 120, bpi = 4, iv = 2, frames = 9600;
 let started = false, closed = false, pongs = [];
+let kicked = false, retries = 0;
 // interval handles (audit M4): exactly one of each, cleared on Leave
 let tickTimer = null, netTimer = null, tapeTimer = null;
 let capStream = null; // the getUserMedia stream, so Leave can free the mic
@@ -104,10 +105,15 @@ async function join() {
       }
       else if (m.type === 'room_stats') drawNet(m.players);
       else if (m.type === 'error') st.textContent = 'hub says: ' + m.why;
-      else if (m.type === 'kick') st.textContent = 'kicked: ' + (m.why || '');
+      else if (m.type === 'kick') {
+        kicked = true;
+        st.textContent = 'kicked: ' + (m.why || '');
+      }
       else if (m.type === 'live_roster') liveRoster(m.peers);
       else if (m.type === 'tape_ready') tapeReady();
       else if (m.type === 'tape_error') tapeRefused(m.why);
+      else if (m.type === 'chat') chatAdd(m.from, m.text, false);
+      else if (m.type === 'deck_state') deckState(m.slots, m.playing);
     } else if (MODE === 'jam') {
       liveIn(new Uint8Array(ev.data));
     } else if (started) {
@@ -115,7 +121,17 @@ async function join() {
       catch (e) { console.warn('decode', e); }
     }
   };
-  ws.onclose = () => { if (!closed) st.textContent = 'connection closed'; };
+  ws.onclose = () => {
+    if (closed) return;
+    if (kicked) { st.textContent = 'not reconnecting - the hub said no'; return; }
+    // the invite lives in the URL, so a reload IS a rejoin: retry with a
+    // gentle backoff until the hub or the person at the keyboard wins
+    retries++;
+    const wait = Math.min(500 * retries, 4000);
+    st.textContent = 'connection closed - rejoining in ' + (wait / 1000).toFixed(0) +
+      ' s (try ' + retries + ')';
+    setTimeout(() => { if (!closed) location.reload(); }, wait);
+  };
   ws.onerror = () => { st.textContent = 'cannot reach the hub at ' + ADDR; };
 }
 
@@ -140,6 +156,7 @@ async function onWelcome(m) {
     ' \u2014 play when the click starts';
   $('stop').hidden = false;
   $('ctl').hidden = false;
+  $('chat').hidden = false;
   // capture is best-effort: without it we still hear everyone (listen-only),
   // and a failure here must never strand the status text above.
   try { startCapture(); } catch (e) { micDenied(e); }
@@ -450,6 +467,7 @@ function gateChunk(f) {
 }
 
 function pushChunk(chunk) {
+  if (micMute) return; // m: silence leaves this machine, not just this mix
   gateChunk(chunk);
   if (MODE === 'jam') return liveFifoPush(chunk);
   const cur = bucketIndex();
@@ -471,6 +489,11 @@ function flush(n) {
     jam.setBitrate(bitrate);
     ws.send(jam.encodeFrame(micBucket, n));
     sent++;
+    if (checking) {
+      // what the room hears right now: this take, scheduled exactly like
+      // any arriving upload (one interval of honest delay)
+      play({ n, player: 'you', pcm: micBucket.slice(0) });
+    }
   } catch (e) {
     console.warn('encode', e);
   }
@@ -504,6 +527,7 @@ async function startLive(m) {
   $('ctl').hidden = false;
   $('stop').hidden = false;
   $('livepanel').hidden = false;
+  $('chat').hidden = false;
   $('livereset').addEventListener('click', () => {
     for (const s of liveSrc.values()) { s.target = 2880; s.bloomed = false; }
     drawLive();
@@ -627,10 +651,15 @@ async function liveSend(payload) {
 async function liveIn(pkt) {
   if (!liveKey || pkt.length < 29 || pkt[0] !== 1) return;
   const key = saltKey(pkt.subarray(1, 5));
-  if (key === saltKey(ourSalt)) return; // hub echoes; fold is not a monitor
+  if (key === saltKey(ourSalt) && !checking) return; // fold is not a monitor
   const dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
   const seq = dv.getBigUint64(5, false);
+  const own = key === saltKey(ourSalt);
   const s = liveSrc.get(key) || liveAdd(key);
+  if (own && s.name !== 'you') {
+    s.name = 'you'; // appears in drawLive while the check runs
+    echoSrc = s;
+  }
   // replay window, same shape as jamjar_live::Opener
   if (s.newest < 0n || seq > s.newest) {
     const shift = s.newest < 0n ? 1 : Number(seq - s.newest);
@@ -704,6 +733,7 @@ function liveDrain(s, e) {
 function liveRoster(peers) {
   const names = new Map((peers || []).map((p) => [saltKey(p.salt), p.name]));
   for (const [key, s] of liveSrc) {
+    if (key === saltKey(ourSalt) && checking) continue; // soundcheck echo
     if (!names.has(key)) {
       try { s.node.disconnect(); } catch (e) {}
       liveSrc.delete(key);
@@ -752,6 +782,141 @@ function drawLive() {
   $('livereset').hidden = !bloom;
 }
 
+// ---- room chat: transient text, the hub rewrites names (no spoofing) ----
+function chatAdd(from, text, mine) {
+  $('chat').hidden = false;
+  const line = document.createElement('div');
+  line.className = 'cline' + (mine ? ' me' : '');
+  const a = document.createElement('b');
+  a.textContent = from + ': ';
+  line.append(a, document.createTextNode(text));
+  $('chatlog').append(line);
+  $('chatlog').scrollTop = $('chatlog').scrollHeight;
+}
+let lastSent = { text: '', at: 0 };
+function chatSend() {
+  const v = $('chatin').value.trim();
+  if (!v || !ws || ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ type: 'chat', text: v }));
+  lastSent = { text: v, at: Date.now() }; // swallow our own relay echo
+  chatAdd(NAME, v, true);
+  $('chatin').value = '';
+}
+const _chatAdd = chatAdd;
+chatAdd = function (from, text, mine) {
+  // the hub always rewrites `from` to the authenticated name: a local echo
+  // and the relay echo are the same line - show it once, but NEVER eat a
+  // genuine repeat ("more!", "more!") from anyone
+  if (!mine && from === NAME && text === lastSent.text &&
+      Date.now() - lastSent.at < 3000) {
+    lastSent.at = 0;
+    return;
+  }
+  _chatAdd(from, text, mine);
+};
+
+// ---- shared tape deck: any member fires, the host console loads ----
+let deckSlots = [];
+function deckState(slots, playing) {
+  deckSlots = slots || [];
+  const bar = $('deck');
+  if (!deckSlots.some((s) => s)) { bar.hidden = true; return; }
+  bar.hidden = false;
+  bar.innerHTML = '<b>deck</b> ';
+  deckSlots.forEach((s, i) => {
+    if (!s) return;
+    const b = document.createElement('button');
+    b.className = 'deckb' + (playing === i ? ' on' : '');
+    b.textContent = (i + 1) + ' ' + (s.label || 'slot');
+    b.onclick = () => deckFire(i);
+    bar.append(b);
+  });
+  if (playing !== 255) {
+    const stp = document.createElement('button');
+    stp.className = 'deckb stop';
+    stp.textContent = 'stop (0)';
+    stp.onclick = () => deckFire(255);
+    bar.append(stp);
+  }
+}
+function deckFire(slot) {
+  if (ws && ws.readyState === 1)
+    ws.send(JSON.stringify({ type: 'deck_play', slot }));
+}
+
+// ---- soundcheck: hear exactly what the room hears ----
+let checking = false, checkTimer = 0;
+function toggleCheck() {
+  if (!ws || ws.readyState !== 1) return;
+  checking = !checking;
+  $('chk').textContent = checking ? 'listening to yourself\u2026' : 'hear myself (8 s)';
+  if (MODE === 'jam') {
+    ws.send(JSON.stringify({ type: 'live_echo', on: checking }));
+  }
+  clearTimeout(checkTimer);
+  if (checking) {
+    checkTimer = setTimeout(() => { if (checking) toggleCheck(); }, 8000);
+  } else if (echoSrc) {
+    try { echoSrc.node.disconnect(); } catch (e) {}
+    liveSrc.delete(echoSrc.key);
+    echoSrc = null;
+  }
+}
+let echoSrc = null;
+
+// ---- pre-flight: ping the hub over a throwaway socket before joining ----
+function preflight(btn) {
+  btn.disabled = true;
+  btn.textContent = 'testing\u2026';
+  const done = (txt, col) => {
+    btn.disabled = false;
+    btn.textContent = 'test my line';
+    st.textContent = txt;
+    st.style.color = col;
+    setTimeout(() => { st.style.color = ''; }, 4000);
+  };
+  let sock;
+  try { sock = new WebSocket(wsUrl()); } catch (e) { return done('bad hub url', '#ff7b72'); }
+  sock.binaryType = 'arraybuffer';
+  const t = [];
+  let seq = 0;
+  const send = () => sock.send(JSON.stringify({ type: 'ping', t0: Date.now() / 1000 }));
+  const timer = setTimeout(() => { try { sock.close(); } catch (e) {} done(t.length ? verdict(t) : 'hub does not answer pings', t.length ? '' : '#ff7b72'); }, 6000);
+  sock.onopen = send;
+  sock.onmessage = (ev) => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'pong') {
+        const rtt = (Date.now() / 1000 - m.t0) * 1000;
+        t.push(rtt);
+        if (t.length < 4) setTimeout(send, 220);
+        else { clearTimeout(timer); try { sock.close(); } catch (e) {} done(verdict(t), ''); }
+      }
+    } catch (e) {}
+  };
+  sock.onerror = () => { clearTimeout(timer); done('hub unreachable from this browser', '#ff7b72'); };
+}
+function verdict(t) {
+  const avg = t.reduce((a, b) => a + b, 0) / t.length;
+  const jit = Math.max(...t.map((x) => Math.abs(x - avg)));
+  const col = avg < 80 ? 'fine for live jams' : avg < 250 ? 'live works; grid is safer' : 'use grid mode (live will fight you)';
+  return 'hub line: ' + avg.toFixed(0) + ' ms (jitter ' + jit.toFixed(0) + ' ms) - ' + col;
+}
+
+// ---- keyboard: bandmates never touch the mouse mid-take ----
+document.addEventListener('keydown', (e) => {
+  if (e.target && /INPUT|TEXTAREA/.test(e.target.tagName)) {
+    if (e.target.id === 'chatin' && e.key === 'Enter') { e.preventDefault(); chatSend(); }
+    return; // typing beats hotkeys, always
+  }
+  if (!started) return;
+  if (e.key >= '1' && e.key <= '6') deckFire(+e.key - 1);
+  else if (e.key === '0') deckFire(255);
+  else if (e.key === 'c' || e.key === 'C') $('chatin').focus();
+  else if (e.key === 'm' || e.key === 'M') { micMute = !micMute; $('micmute').textContent = micMute ? 'mic: MUTED (m)' : 'mic: live (m)'; }
+});
+let micMute = false;
+
 // mode picker: the whole entry is two big cards, no jargon, one tap each
 const PICK = $('pick'), PICKH = $('pickhint');
 function pickMode(m) {
@@ -777,6 +942,13 @@ $('mJam').addEventListener('click', () => pickMode('jam'));
 $('mRec').addEventListener('click', () => pickMode('record'));
 
 $('go').addEventListener('click', join);
+$('pre').addEventListener('click', (e) => preflight(e.target));
+$('chatsend').addEventListener('click', chatSend);
+$('chk').addEventListener('click', toggleCheck);
+$('micmute').addEventListener('click', () => {
+  micMute = !micMute;
+  $('micmute').textContent = micMute ? 'mic: MUTED (m)' : 'mic: live (m)';
+});
 $('stop').addEventListener('click', () => {
   closed = true;
   started = false; // parks tick() and pumpNet() until a rejoin
